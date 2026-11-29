@@ -214,6 +214,7 @@ O386_NORETURN void cpu_raise_gp0(CPU *cpu) {
     cpu_raise_exception(cpu, EXC_GP, 0);
     abort();
 }
+/* Route the deliver event to the appropriate cpu_mode */
 void cpu_deliver_event(CPU *cpu, u8 vector, enum event_source source, bool has_error_code, u32 error_code) {
     // An interrupt wakes HLT, pushes IP = after halt
     if(cpu->halted) cpu->halted = false;
@@ -225,6 +226,11 @@ void cpu_deliver_event(CPU *cpu, u8 vector, enum event_source source, bool has_e
         default: LOG(LOG_ERROR, LOGC_CPU, "vector 0x%X %s. invalid cpu mode", vector, exception_name(vector)); break;
     }
 }
+/* 
+ * Deliver exception in real mode. Check the entry if within the IDTR limit.
+ * Read the IVT entry then push to stack frame.
+ * Commit the flags, eip, and segment.
+ */
 void cpu_deliver_real_mode(CPU *cpu, u8 vector) {
     // Check if entry is outside the idtr limit
     u32 entry = (u32) vector * 4;
@@ -364,7 +370,36 @@ void cpu_push_interrupt_frame(CPU *cpu, bool to_32bit_gate, bool privilege_chang
     O386_STUB_TODO(M2); 
 }
 void cpu_iret(CPU *cpu, u8 opsize) {
-    O386_STUB_TODO(M1);
+    switch(cpu->mode) {
+        case CPU_MODE_REAL: {
+            // Read the IVT entry
+            u32 new_ip      = cpu_stack_peek(cpu, 0, opsize);
+            u32 new_cs      = cpu_stack_peek(cpu, opsize, opsize) & 0xFFFF;
+            u32 new_flags   = cpu_stack_peek(cpu, opsize*2, opsize);
+
+            // Check if it is within CS bounds
+            if(new_ip > cpu->seg[SEG_CS].limit) cpu_raise_exception(cpu, EXC_GP, 0);
+
+            // Commit to the cpu
+            cpu->gpr[REG_ESP] = opsize*3;          // ESP advances by opsize*3
+            segment_load_real_mode(cpu, SEG_CS, new_cs);    // update the code segment
+            cpu->eip = new_ip;
+            cpu_set_eflags(cpu, new_flags, flags_popf_writable_mask(cpu, opsize));
+            cpu->nmi_masked = false;
+            break;
+        }
+        case CPU_MODE_PROTECTED:
+            // Protected rules
+            O386_STUB_TODO(M2);
+            break;
+        case CPU_MODE_V8086:
+            // V86 rules
+            O386_STUB_TODO(M2);
+            break;
+        default:
+            LOG(LOG_ERROR, LOGC_CPU, "flags_popf_writable_mask cpu mode unknown, currently set to %d", cpu->mode);
+            break;
+    }
 }
 bool exception_is_contributory(enum x86_exception vector) {
     return (vector == EXC_DE || vector == EXC_TS || vector == EXC_NP || vector == EXC_SS || vector == EXC_GP);
@@ -441,7 +476,7 @@ const char *exception_name(u8 vector) {
     return "External Interrupt";
 }
 bool cpu_service_pending_events(CPU *cpu) {
-    O386_STUB_TODO(M1);
+    O386_STUB_TODO(M2);
     // Call the cpu_dispatch_event directly
     return false;
 }

@@ -14,11 +14,12 @@ u32 cpu_get_eflags(CPU *cpu) {
     return cpu->eflags | EFLAGS_RSVD1;
 }
 void cpu_set_eflags(CPU *cpu, u32 value, u32 mask) {
-    O386_STUB_TODO(M1);
-    // Materialize
-    // Apply the mask
-    // Force bit 1 on
+    flags_materialize(cpu);                                 // Materialize
+    cpu->eflags = (cpu->eflags & ~mask) | (value & mask);   // Apply the mask
+    cpu->eflags = (cpu->eflags | EFLAGS_RSVD1);             // Force bit 1 on
     // Clear lazy.op
+    cpu->lazy.op = FLAGOP_NONE; // eflags now holds the status flag
+    // Bits 3, 5 and 15 are reserved and read as 0. They stay 0 as long as no caller puts them in a mask.
 }
 void flags_set_lazy(CPU *cpu, enum flag_op op, u8 size, u32 src1, u32 src2, u32 result, u32 aux) {
     O386_STUB_TODO(M1);
@@ -58,6 +59,26 @@ bool flags_parity_even(u8 value) {
     return false;
 }
 u32 flags_popf_writable_mask(const CPU *cpu, u8 opsize) {
-    O386_STUB_TODO(M2);
+    switch(cpu->mode) {
+        case CPU_MODE_REAL: {
+            // Real mode runs at CPL 0, so IOPL and IF are writable
+            u32 mask = (EFLAGS_STATUS_MASK | EFLAGS_TF | EFLAGS_IF | EFLAGS_DF | EFLAGS_IOPL_MASK | EFLAGS_NT);
+            if(opsize == 4) mask |= EFLAGS_RF;
+            // post-386 bits (AC, ID)
+            // Add only if the model has the feature
+            break;
+        }
+        case CPU_MODE_PROTECTED:
+            // Protected rules
+            O386_STUB_TODO(M2);
+            break;
+        case CPU_MODE_V8086:
+            // V86 rules
+            O386_STUB_TODO(M2);
+            break;
+        default:
+            LOG(LOG_ERROR, LOGC_CPU, "flags_popf_writable_mask cpu mode unknown, currently set to %d", cpu->mode);
+            break;
+    }
     return 0;
 }

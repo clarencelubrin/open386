@@ -102,7 +102,7 @@ void op_into(CPU *cpu, X86Insn *insn) {
         cpu_request_event(cpu, 4, EVENT_INTO, false, 0);
 }
 void op_iret(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
+    cpu_iret(cpu, insn->opsize);
 }
 void op_bound(CPU *cpu, X86Insn *insn) {
     // Read lower/upper bounds from memory, index from register (needs operand decoding)
