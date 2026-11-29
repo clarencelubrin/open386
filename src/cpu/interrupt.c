@@ -370,9 +370,9 @@ void cpu_push_interrupt_frame(CPU *cpu, bool to_32bit_gate, bool privilege_chang
     O386_STUB_TODO(M2); 
 }
 void cpu_iret(CPU *cpu, u8 opsize) {
-    switch(cpu->mode) {
+    switch(cpu_current_mode(cpu)) {
         case CPU_MODE_REAL: {
-            // Read the IVT entry
+            // Read the stack frame
             u32 new_ip      = cpu_stack_peek(cpu, 0, opsize);
             u32 new_cs      = cpu_stack_peek(cpu, opsize, opsize) & 0xFFFF;
             u32 new_flags   = cpu_stack_peek(cpu, opsize*2, opsize);
@@ -381,7 +381,7 @@ void cpu_iret(CPU *cpu, u8 opsize) {
             if(new_ip > cpu->seg[SEG_CS].limit) cpu_raise_exception(cpu, EXC_GP, 0);
 
             // Commit to the cpu
-            cpu->gpr[REG_ESP] = opsize*3;          // ESP advances by opsize*3
+            cpu_stack_adjust(cpu, opsize*3);                // ESP advances by opsize*3
             segment_load_real_mode(cpu, SEG_CS, new_cs);    // update the code segment
             cpu->eip = new_ip;
             cpu_set_eflags(cpu, new_flags, flags_popf_writable_mask(cpu, opsize));
@@ -394,10 +394,10 @@ void cpu_iret(CPU *cpu, u8 opsize) {
             break;
         case CPU_MODE_V8086:
             // V86 rules
-            O386_STUB_TODO(M2);
+            O386_STUB_TODO(M5);
             break;
         default:
-            LOG(LOG_ERROR, LOGC_CPU, "flags_popf_writable_mask cpu mode unknown, currently set to %d", cpu->mode);
+            LOG(LOG_ERROR, LOGC_CPU, "cpu_iret cpu mode unknown, currently set to %d", cpu->mode);
             break;
     }
 }
@@ -476,7 +476,7 @@ const char *exception_name(u8 vector) {
     return "External Interrupt";
 }
 bool cpu_service_pending_events(CPU *cpu) {
-    O386_STUB_TODO(M2);
     // Call the cpu_dispatch_event directly
+    O386_STUB_TODO(M1);
     return false;
 }

@@ -69,7 +69,9 @@ u32 cpu_stack_mask(const CPU *cpu) {
     return cpu->seg[SEG_SS].db ? 0xFFFFFFFF : 0xFFFF;
 }
 void cpu_stack_adjust(CPU *cpu, s32 delta) {
-    O386_STUB_TODO(M1);
+    u32 mask = cpu_stack_mask(cpu);
+    u32 sp = cpu->gpr[REG_ESP] & mask;                                  
+    cpu->gpr[REG_ESP] = (cpu->gpr[REG_ESP] & ~mask) | ((sp + delta) & mask);
 }
 u32 cpu_logical_to_linear(CPU *cpu, u8 seg, u32 offset, u8 size, enum mem_access access) {
     SegCache *sc = &cpu->seg[seg];

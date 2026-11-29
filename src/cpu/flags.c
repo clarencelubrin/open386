@@ -59,14 +59,14 @@ bool flags_parity_even(u8 value) {
     return false;
 }
 u32 flags_popf_writable_mask(const CPU *cpu, u8 opsize) {
-    switch(cpu->mode) {
+    switch(cpu_current_mode(cpu)) {
         case CPU_MODE_REAL: {
             // Real mode runs at CPL 0, so IOPL and IF are writable
             u32 mask = (EFLAGS_STATUS_MASK | EFLAGS_TF | EFLAGS_IF | EFLAGS_DF | EFLAGS_IOPL_MASK | EFLAGS_NT);
             if(opsize == 4) mask |= EFLAGS_RF;
             // post-386 bits (AC, ID)
             // Add only if the model has the feature
-            break;
+            return mask;
         }
         case CPU_MODE_PROTECTED:
             // Protected rules
@@ -74,11 +74,9 @@ u32 flags_popf_writable_mask(const CPU *cpu, u8 opsize) {
             break;
         case CPU_MODE_V8086:
             // V86 rules
-            O386_STUB_TODO(M2);
-            break;
-        default:
-            LOG(LOG_ERROR, LOGC_CPU, "flags_popf_writable_mask cpu mode unknown, currently set to %d", cpu->mode);
+            O386_STUB_TODO(M5);
             break;
     }
-    return 0;
+    LOG(LOG_ERROR, LOGC_CPU, "flags_popf_writable_mask cpu mode unknown, currently set to %d", cpu->mode);
+    abort();
 }
