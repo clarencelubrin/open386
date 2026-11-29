@@ -61,7 +61,6 @@ bool paging_enabled(const CPU *cpu) {
     return (cpu->cr[CREG_CR0] & CR0_PG);
 }
 u32 paging_translate(CPU *cpu, u32 linear, enum mem_access access, bool user_mode) {
-    O386_STUB_TODO(M3);
     LOG(LOG_ERROR, LOGC_PAGING, "paging_translate not implemented yet.");
     abort();
     return linear;

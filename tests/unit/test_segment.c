@@ -24,7 +24,7 @@ TEST_CASE(null_selector_into_ss_faults_into_ds_defers) {
     TEST_SKIP(M2);
 }
 TEST_CASE(real_mode_load_keeps_limit_and_rights) {
-    fixture_init(0);
+    fixture_init(MEM_EXTENDED_BASE);
     cpu.seg[SEG_DS].limit = 0x12345;
     cpu.seg[SEG_DS].type = 0x2;
     cpu.seg[SEG_DS].dpl = 1;
@@ -42,8 +42,6 @@ TEST_CASE(real_mode_load_keeps_limit_and_rights) {
 }
 TEST_CASE(accessed_bit_written_on_every_load) {
     TEST_SKIP(M2);
-    exception_wrapper(NULL, NULL);
-
 }
 
 TEST_MAIN_BEGIN("segment")

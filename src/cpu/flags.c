@@ -32,7 +32,7 @@ void flags_materialize(CPU *cpu) {
     // so the old CF is in EFLAGS
 
     // UNIMPLEMENTED: log then abort
-    LOG(LOG_ERROR, LOGC_CPU, "flag_materialize opcode instruction not supported");
+    LOG(LOG_ERROR, LOGC_CPU, "flag_materialize opcode %d instruction not supported ", cpu->lazy.op);
     abort();
 
     u32 computed_bits = 0;

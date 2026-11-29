@@ -1,4 +1,4 @@
-/********************************************* Status Flag Tests *********************************************
+/********************************************* Flag Tests *********************************************
  * @file test_flags.c
  * @author Lubrin, Clarence, U.
  * @details Status-flag tests keyed to [i386 App. C p.419] (status flag summary), [i386 §2.3.4.1 p.34] flag definitions,
@@ -35,7 +35,7 @@ TEST_CASE(reserved_bit1_always_set_and_ac_id_not_writable_on_i386dx) {
     TEST_SKIP(M2);
 }
 TEST_CASE(flag_set_and_clear_touch_only_that_bit) {
-    fixture_init(0);
+    fixture_init(MEM_EXTENDED_BASE);
     cpu.eflags = 0x11223344;
     flags_set(&cpu, EFLAGS_IF, false);
     TEST_ASSERT_EQ_U32(cpu.eflags, (0x11223344 & ~EFLAGS_IF));
@@ -43,12 +43,14 @@ TEST_CASE(flag_set_and_clear_touch_only_that_bit) {
     cpu.eflags = 0x11223344;
     flags_set(&cpu, EFLAGS_TF, false);
     TEST_ASSERT_EQ_U32(cpu.eflags, (0x11223344 & ~EFLAGS_TF));
+    
     flags_set(&cpu, EFLAGS_TF, true);
+    TEST_ASSERT_EQ_U32(cpu.eflags, 0x11223344);
 
     fixture_destroy();
 }
 TEST_CASE(cpu_get_eflags_forces_reserved_bit1) {
-    fixture_init(0);
+    fixture_init(MEM_EXTENDED_BASE);
     cpu.eflags = 0;
     TEST_ASSERT_EQ_U32(cpu_get_eflags(&cpu), EFLAGS_RSVD1);
     fixture_destroy();

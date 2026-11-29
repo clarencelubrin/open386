@@ -177,6 +177,7 @@
  */
 #include <stdlib.h>
 #include "cpu/cpu.h"
+#include "cpu/memaccess.h"
 
 /* Raise exceptions for faults and aborts */
 O386_NORETURN void cpu_raise_exception(CPU *cpu, enum x86_exception vector, u32 error_code) {
@@ -225,7 +226,27 @@ void cpu_deliver_event(CPU *cpu, u8 vector, enum event_source source, bool has_e
     }
 }
 void cpu_deliver_real_mode(CPU *cpu, u8 vector) {
-    O386_STUB_TODO(M1);
+    // Check if entry is outside the idtr limit
+    u32 entry = (u32) vector * 4;
+    if(entry + 3 > cpu->idtr.limit) cpu_raise_exception(cpu, EXC_GP, 0);
+
+    // Read the IVT entry before any write
+    u32 new_ip = cpu_sys_read(cpu, cpu->idtr.base + entry, SIZE_WORD);      // get the new instruction pointer
+    u32 new_cs = cpu_sys_read(cpu, cpu->idtr.base + entry + 2, SIZE_WORD);  // get the new code segment
+
+    // Push the frame
+    // This section may raise #SS
+    cpu_push(cpu, cpu_get_eflags(cpu) & 0xFFFF, SIZE_WORD);
+    cpu_push(cpu, cpu->seg[SEG_CS].selector,    SIZE_WORD);
+    cpu_push(cpu, cpu->eip & 0xFFFF,            SIZE_WORD);
+
+    // Commit
+    // This section cannot fail
+    flags_set(cpu, EFLAGS_IF, false);
+    flags_set(cpu, EFLAGS_TF, false);
+    segment_load_real_mode(cpu, SEG_CS, new_cs);
+    cpu->eip = new_ip;
+
 }
 void cpu_deliver_protected_mode(CPU *cpu, u8 vector, enum event_source source, bool has_error_code, u32 error_code) { 
     O386_STUB_TODO(M2); 

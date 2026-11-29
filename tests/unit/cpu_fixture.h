@@ -24,7 +24,10 @@ static void shutdown_hook(void *ctx) {
 
 /* Fixture initialization */
 static void fixture_init(u32 ram_bytes) {
-    mem_init(&mem, ram_bytes);
+    if (mem_init(&mem, ram_bytes) != 0) {
+        LOG(LOG_ERROR, LOGC_MACHINE, "cpu fixture initialization failed on mem_init.");
+        abort();
+    }
     iobus_init(&io);
     hooks = (CPUHooks) {
         .ctx = NULL,
@@ -33,7 +36,10 @@ static void fixture_init(u32 ram_bytes) {
         .shutdown = shutdown_hook,
         .code_fetch_hook = NULL,
     };
-    if (!cpu_init(&cpu, &cpu_model_i386dx, &mem, &io, &hooks)) return;
+    if (cpu_init(&cpu, &cpu_model_i386dx, &mem, &io, &hooks) != 0) {
+        LOG(LOG_ERROR, LOGC_MACHINE, "cpu fixture initialization on cpu_init.");
+        abort();
+    }
     // Put the CPU in a known real-mode state
     segment_load_real_mode(&cpu, SEG_CS, 0);
     segment_load_real_mode(&cpu, SEG_SS, 0);
@@ -41,9 +47,10 @@ static void fixture_init(u32 ram_bytes) {
     // ESP, EFLAGS to known values
     cpu.gpr[REG_ESP] = 0;
     cpu.eflags = 0;
+    shutdown_calls = 0;
 }
 /* Fixture cleanup */
-static void fixture_destroy() {
+static void fixture_destroy(void) {
     mem_destroy(&mem);
 }
 __attribute__((unused)) static RaisedException exception_wrapper(void fn(CPU *, void *), void *args) {

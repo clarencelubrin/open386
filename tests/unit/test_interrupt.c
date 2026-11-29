@@ -7,7 +7,14 @@
  */
 #include "test.h"
 #include "cpu/cpu.h"
+#include "cpu/memaccess.h"
+#include "cpu_fixture.h"
 
+static void write_ivt_entry(CPU *cpu, u32 segment, u32 offset, u8 vector) {
+    u32 entry_address = cpu->idtr.base + vector * 4;
+    mem_write16(cpu->mem, entry_address,     offset);    // write to offset first
+    mem_write16(cpu->mem, entry_address+2,   segment);    // then write to segment
+}
 TEST_CASE(error_code_presence_matches_table_9_7) {
     TEST_SKIP(M2);
 }
@@ -15,10 +22,117 @@ TEST_CASE(exception_classes_match_table_9_6) {
     TEST_SKIP(M1);
 }
 TEST_CASE(real_mode_frame_is_flags_cs_ip) {
-    TEST_SKIP(M1);
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values
+    cpu.idtr.base = 0x0100;
+    cpu.idtr.limit = 0x2000;
+    cpu.eip = 0x0204;
+    cpu.seg[SEG_CS].selector = 0x1000;
+    cpu.gpr[REG_ESP] = 0x0100;
+
+    // Write to the IVT entry
+    write_ivt_entry(&cpu, 0x2000, 0x0100, 0x21);
+
+    // EFLAGS have IF and TF set
+    flags_set(&cpu, EFLAGS_IF, true);
+    flags_set(&cpu, EFLAGS_TF, true);
+    
+    // Dispatch EVENT_SOFTWARE_INT
+    cpu_dispatch_event(&cpu, 0x21, EVENT_SOFTWARE_INT, false, 0);
+
+    // Expected
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESP], 0x00FA);
+    TEST_ASSERT_EQ_U32(mem_read16(cpu.mem, 0x00FA),     0x0204);
+    TEST_ASSERT_EQ_U32(mem_read16(cpu.mem, 0x00FA + 2), 0x1000);
+    TEST_ASSERT_EQ_U32(mem_read16(cpu.mem, 0x00FA + 4), (EFLAGS_IF | EFLAGS_TF | EFLAGS_RESET_VALUE));
+    TEST_ASSERT(!flags_get(&cpu, EFLAGS_IF));
+    TEST_ASSERT(!flags_get(&cpu, EFLAGS_TF));
+
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_CS].selector, 0x2000);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_CS].base,     0x20000);
+    TEST_ASSERT_EQ_U32(cpu.eip, 0x0100);
+
+    // Check if guard is cleaned
+    TEST_ASSERT(!cpu.exc_jmp_valid);
+    TEST_ASSERT(!cpu.exc.pending);
+    fixture_destroy();
+}
+TEST_CASE(no_error_code_in_real_mode) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Dispatch #GP as EVENT_EXCEPTION with has_error_code = true
+    cpu.gpr[REG_ESP] = 0x0100;
+    cpu_dispatch_event(&cpu, EXC_GP, EVENT_EXCEPTION, true, 0);
+
+    // Expected
+    TEST_ASSERT_EQ_U32(0x0100 - cpu.gpr[REG_ESP], 6);   // SP drops by 6, not 8
+
+    // Check if guard is cleaned
+    TEST_ASSERT(!cpu.exc_jmp_valid);
+    TEST_ASSERT(!cpu.exc.pending);
+    fixture_destroy();
+}
+TEST_CASE(fault_during_int_reports_the_int) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values
+    cpu.idtr.limit = 0x3F;
+    cpu.cur.start_eip = 0x0100;
+    cpu.eip = 0x0102;
+
+    cpu.gpr[REG_ESP] = 0x0100;
+    write_ivt_entry(&cpu, 0x2000, 0x200, 0xD);
+
+    // Dispatch EVENT_SOFTWARE_INT
+    cpu_dispatch_event(&cpu, 0x21, EVENT_SOFTWARE_INT, false, 0);
+
+    // IVT[13] handler entered, pushed IP = 0x100
+    TEST_ASSERT_EQ_U32(mem_read16(cpu.mem, 0x00FA), 0x0100);
+    TEST_ASSERT_EQ_U32(cpu.eip, 0x200);
+
+    // Check if guard is cleaned
+    TEST_ASSERT(!cpu.exc_jmp_valid);
+    TEST_ASSERT(!cpu.exc.pending);
+    fixture_destroy();
+}
+TEST_CASE(gp_on_gp_becomes_df) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values
+    cpu.idtr.limit = 0x23;
+    write_ivt_entry(&cpu, 0x2000, 0x100, 0x8);
+
+    // Dispatch #GP as EVENT_EXCEPTION
+    cpu_dispatch_event(&cpu, EXC_GP, EVENT_EXCEPTION, false, 0);
+
+    // IVT[8] handler entered
+    TEST_ASSERT(shutdown_calls == 0);   // shutdown_calls == 0
+    TEST_ASSERT_EQ_U32(cpu.eip, 0x100);
+
+    // Check if guard is cleaned
+    TEST_ASSERT(!cpu.exc_jmp_valid);
+    TEST_ASSERT(!cpu.exc.pending);
+    fixture_destroy();
+}
+TEST_CASE(triple_fault) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values
+    cpu.idtr.limit = 0x0;
+    write_ivt_entry(&cpu, 0x2000, 0x100, EXC_GP);
+
+    // Dispatch #GP
+    bool exc_return = cpu_dispatch_event(&cpu, EXC_GP, EVENT_EXCEPTION, false, 0);
+
+    TEST_ASSERT(!exc_return);            // Expect return false
+    TEST_ASSERT(shutdown_calls == 1);    // shutdown_calls == 1
+    TEST_ASSERT(cpu.shutdown);           // cpu.shutdown must be set
+
+    // Check if guard is cleaned
+    TEST_ASSERT(!cpu.exc_jmp_valid);
+    TEST_ASSERT(!cpu.exc.pending);
+    fixture_destroy();
 }
 TEST_CASE(same_level_frame_with_and_without_error_code) {
     TEST_SKIP(M2);
+    // fixture_init(MEM_EXTENDED_BASE);
+    // fixture_destroy();
 }
 TEST_CASE(inter_level_frame_pushes_ss_esp_from_tss) {
     TEST_SKIP(M2);
@@ -43,7 +157,11 @@ TEST_MAIN_BEGIN("interrupt")
 TEST_RUN(error_code_presence_matches_table_9_7);
 TEST_RUN(exception_classes_match_table_9_6);
 TEST_RUN(real_mode_frame_is_flags_cs_ip);
+TEST_RUN(no_error_code_in_real_mode);
+TEST_RUN(gp_on_gp_becomes_df);
+TEST_RUN(triple_fault);
 TEST_RUN(same_level_frame_with_and_without_error_code);
+TEST_RUN(fault_during_int_reports_the_int);
 TEST_RUN(inter_level_frame_pushes_ss_esp_from_tss);
 TEST_RUN(v86_frame_pushes_gs_fs_ds_es);
 TEST_RUN(interrupt_gate_clears_if_trap_gate_keeps_if_both_clear_tf);

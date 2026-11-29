@@ -54,14 +54,14 @@ void cpu_push(CPU *cpu, u32 value, u8 size) {
 u32 cpu_pop(CPU *cpu, u8 size) {
     u32 mask = cpu_stack_mask(cpu);
     u32 sp = cpu->gpr[REG_ESP] & mask;                          // get the current ESP, mask by SS.B pointer width
-    u32 value = cpu_read(cpu, SEG_SS, sp, size);                // write to the new_sp stack
-    cpu->gpr[REG_ESP] = (cpu->gpr[REG_ESP] & ~mask) | ((sp + size) & mask);   // save the decremented ESP
+    u32 value = cpu_read(cpu, SEG_SS, sp, size);                // read from the new_sp stack
+    cpu->gpr[REG_ESP] = (cpu->gpr[REG_ESP] & ~mask) | ((sp + size) & mask);   // save the incremented ESP
     return value;
 }
 u32 cpu_stack_peek(CPU *cpu, u32 byte_offset, u8 size) {
     u32 mask = cpu_stack_mask(cpu);
-    u32 sp = cpu->gpr[REG_ESP] & mask;                          // get the current ESP, mask by SS.B pointer width
-    u32 value = cpu_read(cpu, SEG_SS, sp+byte_offset, size);                // write to the new_sp stack
+    u32 sp = cpu->gpr[REG_ESP] & mask;                                  // get the current ESP, mask by SS.B pointer width
+    u32 value = cpu_read(cpu, SEG_SS, (sp+byte_offset) & mask, size);   // read from the new_sp stack
     return value;
 }
 /* Calculate the mask. Pointer width comes from SS.B.*/
