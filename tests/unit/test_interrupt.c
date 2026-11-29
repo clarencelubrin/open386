@@ -15,6 +15,12 @@ static void write_ivt_entry(CPU *cpu, u32 segment, u32 offset, u8 vector) {
     mem_write16(cpu->mem, entry_address,     offset);   // write to offset first
     mem_write16(cpu->mem, entry_address+2,   segment);  // then write to segment
 }
+
+/* wrapper function for cpu_iret used for exception_wrapper func arg */
+static void cpu_iret_wrapper(CPU *cpu, void *_args) {
+    u8 *opsize = (u8*) _args;
+    cpu_iret(cpu, *opsize);
+}
 TEST_CASE(error_code_presence_matches_table_9_7) {
     TEST_SKIP(M2);
 }
@@ -112,7 +118,7 @@ TEST_CASE(gp_on_gp_becomes_df) {
     TEST_ASSERT(!cpu.exc.pending);
     fixture_destroy();
 }
-TEST_CASE(triple_fault) {
+TEST_CASE(triple_fault_causes_shutdown) {
     fixture_init(MEM_EXTENDED_BASE);
     // Initial values
     cpu.idtr.limit = 0x0;
@@ -129,12 +135,13 @@ TEST_CASE(triple_fault) {
     TEST_ASSERT(!cpu.exc.pending);
     fixture_destroy();
 }
-TEST_CASE(sp_wrap_case) {
+TEST_CASE(esp_wrap_when_overflow_for_interrupts) {
     fixture_init(MEM_EXTENDED_BASE);
     // Start at SP = 0x0002
     cpu.gpr[REG_ESP] = 0x0002;
-    segment_load_real_mode(&cpu, SEG_CS, 0x1000);
     cpu.eip = 0x0204;
+
+    segment_load_real_mode(&cpu, SEG_CS, 0x1000);
     flags_set(&cpu, EFLAGS_IF, true);
     
     cpu.idtr.limit = 0x2000;
@@ -151,6 +158,79 @@ TEST_CASE(sp_wrap_case) {
     // Check if guard is cleaned
     TEST_ASSERT(!cpu.exc_jmp_valid);
     TEST_ASSERT(!cpu.exc.pending);
+    fixture_destroy();
+}
+TEST_CASE(full_round_trip_int_to_iret) {
+    fixture_init(MEM_EXTENDED_BASE);
+    cpu.nmi_masked = true;
+    cpu.gpr[REG_ESP] = 0x0100;
+    cpu.eip = 0x0204;
+    
+    // frame test setup
+    cpu.idtr.limit = 0x2000;
+    write_ivt_entry(&cpu, 0x2000, 0x100, 0x21);
+    segment_load_real_mode(&cpu, SEG_CS, 0x1000);
+
+    // set the flags
+    flags_set(&cpu, EFLAGS_IF, true);
+    flags_set(&cpu, EFLAGS_TF, true);
+
+    // dispatch INT 0x21
+    cpu_dispatch_event(&cpu, 0x21, EVENT_SOFTWARE_INT, false, 0);
+    // IRET with opsize of 2
+    cpu_iret(&cpu, 2);
+
+    // Assert
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_CS].selector, 0x1000);   // CS=0x1000
+    TEST_ASSERT_EQ_U32(cpu.eip, 0x0204);                    // EIP=0x0204
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESP], 0x0100);           // SP=0x0100
+    TEST_ASSERT(flags_get(&cpu, EFLAGS_IF));                // IF and TF set again
+    TEST_ASSERT(flags_get(&cpu, EFLAGS_TF));
+    // Check cleanup
+    TEST_ASSERT(cpu.nmi_masked == false);
+    fixture_destroy();
+}
+TEST_CASE(reserved_bits_filtered) {
+    fixture_init(MEM_EXTENDED_BASE);
+    cpu.nmi_masked = true;
+    cpu.gpr[REG_ESP] = 0x0100;
+    cpu.eip = 0x0204;
+
+    // frame test setup
+    cpu.idtr.limit = 0x2000;
+    write_ivt_entry(&cpu, 0x2000, 0x100, 0x21);
+    segment_load_real_mode(&cpu, SEG_CS, 0x1000);
+    
+    // dispatch INT 0x21
+    cpu_dispatch_event(&cpu, 0x21, EVENT_SOFTWARE_INT, false, 0);
+    u32 address = cpu.seg[SEG_SS].base + 0x00FE;
+    mem_write16(cpu.mem, address, 0xFFFF);
+    // IRET with opsize of 2
+    cpu_iret(&cpu, 2);
+
+    // low 16 bits of EFLAG == 0x7FD7
+    TEST_ASSERT_EQ_U32(cpu_get_eflags(&cpu), 0x7FD7);
+    // Check cleanup
+    TEST_ASSERT(cpu.nmi_masked == false);
+    fixture_destroy();
+}
+TEST_CASE(faulting_iret_changes_nothing) {
+    fixture_init(MEM_EXTENDED_BASE);
+    cpu.nmi_masked = true;
+    cpu.gpr[REG_ESP] = 0xFFFF;
+    cpu.eip = 0x0204;
+    segment_load_real_mode(&cpu, SEG_CS, 0x1000);
+
+    // IRET with opsize of 2
+    u8 opsize = 2;
+    RaisedException exc = exception_wrapper(cpu_iret_wrapper, (void *) &opsize);
+
+    TEST_ASSERT(exc.raised);
+    TEST_ASSERT_EQ_U32(exc.vector, EXC_SS);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_CS].selector, 0x1000);   // CS=0x1000
+    TEST_ASSERT_EQ_U32(cpu.eip, 0x0204);                    // EIP=0x0204
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESP], 0xFFFF);           // SP=0xFFFF
+
     fixture_destroy();
 }
 TEST_CASE(same_level_frame_with_and_without_error_code) {
@@ -184,8 +264,11 @@ TEST_RUN(real_mode_frame_is_flags_cs_ip);
 TEST_RUN(no_error_code_in_real_mode);
 TEST_RUN(fault_during_int_reports_the_int);
 TEST_RUN(gp_on_gp_becomes_df);
-TEST_RUN(triple_fault);
-TEST_RUN(sp_wrap_case);
+TEST_RUN(triple_fault_causes_shutdown);
+TEST_RUN(esp_wrap_when_overflow_for_interrupts);
+TEST_RUN(full_round_trip_int_to_iret);
+TEST_RUN(reserved_bits_filtered);
+TEST_RUN(faulting_iret_changes_nothing);
 TEST_RUN(same_level_frame_with_and_without_error_code);
 TEST_RUN(inter_level_frame_pushes_ss_esp_from_tss);
 TEST_RUN(v86_frame_pushes_gs_fs_ds_es);

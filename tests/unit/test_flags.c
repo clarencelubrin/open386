@@ -55,7 +55,13 @@ TEST_CASE(cpu_get_eflags_forces_reserved_bit1) {
     TEST_ASSERT_EQ_U32(cpu_get_eflags(&cpu), EFLAGS_RSVD1);
     fixture_destroy();
 }
-
+TEST_CASE(cpu_set_eflags_honors_the_mask) {
+    fixture_init(MEM_EXTENDED_BASE);
+    cpu.eflags = 0;
+    cpu_set_eflags(&cpu, 0xFFFFFFFF, EFLAGS_IF);
+    TEST_ASSERT_EQ_U32(cpu_get_eflags(&cpu), (EFLAGS_IF | EFLAGS_RSVD1));
+    fixture_destroy();
+}
 TEST_MAIN_BEGIN("flags")
 TEST_RUN(add8_exhaustive_cf_pf_af_zf_sf_of);
 TEST_RUN(sub8_exhaustive_cf_pf_af_zf_sf_of);
@@ -68,4 +74,5 @@ TEST_RUN(popf_mask_iopl_only_at_cpl0_if_only_when_cpl_le_iopl);
 TEST_RUN(reserved_bit1_always_set_and_ac_id_not_writable_on_i386dx);
 TEST_RUN(flag_set_and_clear_touch_only_that_bit);
 TEST_RUN(cpu_get_eflags_forces_reserved_bit1);
+TEST_RUN(cpu_set_eflags_honors_the_mask);
 TEST_MAIN_END()

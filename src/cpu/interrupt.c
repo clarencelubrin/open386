@@ -245,7 +245,6 @@ void cpu_deliver_real_mode(CPU *cpu, u8 vector) {
     cpu_push(cpu, cpu_get_eflags(cpu) & 0xFFFF, SIZE_WORD);
     cpu_push(cpu, cpu->seg[SEG_CS].selector,    SIZE_WORD);
     cpu_push(cpu, cpu->eip & 0xFFFF,            SIZE_WORD);
-
     // Commit
     // This section cannot fail
     flags_set(cpu, EFLAGS_IF, false);
@@ -383,8 +382,9 @@ void cpu_iret(CPU *cpu, u8 opsize) {
             // Commit to the cpu
             cpu_stack_adjust(cpu, opsize*3);                // ESP advances by opsize*3
             segment_load_real_mode(cpu, SEG_CS, new_cs);    // update the code segment
-            cpu->eip = new_ip;
             cpu_set_eflags(cpu, new_flags, flags_popf_writable_mask(cpu, opsize));
+            
+            cpu->eip = new_ip;
             cpu->nmi_masked = false;
             break;
         }

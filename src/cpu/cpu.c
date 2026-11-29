@@ -161,7 +161,7 @@ bool cpu_is_user_mode(const CPU *cpu) {
 }
 u8 cpu_default_opsize(const CPU *cpu) {
     // For CPU_MODE_REAL and CPU_MODE_V8086, default is 16 bits
-    if(cpu->mode != CPU_MODE_PROTECTED) return SIZE_WORD;
+    if(cpu_current_mode(cpu) != CPU_MODE_PROTECTED) return SIZE_WORD;
     // For CPU_MODE_PROTECTED, every CS has a default operand-size attr
     // Attributes are selected with d (default size) flag in segment descriptor
     if(cpu->seg[SEG_CS].db) return SIZE_DWORD;
@@ -169,7 +169,7 @@ u8 cpu_default_opsize(const CPU *cpu) {
 }
 u8 cpu_default_addrsize(const CPU *cpu) {
     // For CPU_MODE_REAL and CPU_MODE_V8086, default is 16 bits
-    if(cpu->mode != CPU_MODE_PROTECTED) return SIZE_WORD;
+    if(cpu_current_mode(cpu) != CPU_MODE_PROTECTED) return SIZE_WORD;
     // For CPU_MODE_PROTECTED, every CS has a default address-size attr
     // Attributes are selected with d (default size) flag in segment descriptor
     if(cpu->seg[SEG_CS].db) return SIZE_DWORD;

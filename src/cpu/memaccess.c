@@ -32,16 +32,19 @@ void cpu_check_access(CPU *cpu, u8 seg, u32 offset, u32 len, enum mem_access acc
     O386_STUB_TODO(M1);
 }
 u8 cpu_fetch8(CPU *cpu) {
-    O386_STUB_TODO(M1);
-    return 0;
+    u32 value = cpu_read(cpu, SEG_CS, cpu->eip, SIZE_BYTE);
+    (cpu->eip) += SIZE_BYTE;
+    return value;
 }
 u16 cpu_fetch16(CPU *cpu) {
-    O386_STUB_TODO(M1);
-    return 0;
+    u32 value = cpu_read(cpu, SEG_CS, cpu->eip, SIZE_WORD);
+    (cpu->eip) += SIZE_WORD;
+    return value;
 }
 u32 cpu_fetch32(CPU *cpu) {
-    O386_STUB_TODO(M1);
-    return 0;
+    u32 value = cpu_read(cpu, SEG_CS, cpu->eip, SIZE_DWORD);
+    (cpu->eip) += SIZE_DWORD;
+    return value;
 }
 /* Push to SS:(E)SP */
 void cpu_push(CPU *cpu, u32 value, u8 size) {
