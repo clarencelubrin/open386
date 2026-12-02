@@ -22,7 +22,8 @@ enum x86_gpr {
     REG_EBP,
     REG_ESI,
     REG_EDI,
-    REG_GPR_COUNT
+    REG_GPR_COUNT,
+    REG_NONE
 };
 
 /* Byte-register encoding: 0-3 select the low byte of EAX..EBX, 4-7 select the high byte. */
