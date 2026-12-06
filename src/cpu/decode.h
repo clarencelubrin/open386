@@ -49,9 +49,10 @@ enum operand_kind {
     OPK_TREG,
     OPK_MEM,      // memory operand: seg:ea
     OPK_IMM,      // immediate
-    OPK_REL,      // relative branch target (already sign-extended)
+    OPK_REL,      // relative branch displacement (already sign-extended)
     OPK_FAR_PTR,  // ptr16:16 / ptr16:32 immediate (far_sel:imm)
-    OPK_MOFFS     // moffs8/16/32: direct offset without ModR/M (MOV A0-A3)
+    OPK_MOFFS,    // moffs8/16/32: direct offset without ModR/M (MOV A0-A3)
+    OPK_STRING,   // string type fixed operands, for X*/Y*
 };
 
 typedef struct operand {
@@ -100,7 +101,7 @@ typedef struct x86_insn {
     s32 disp;
     u8  disp_size;
     u32 imm;
-    u8  imm_size;
+    u8  imm_size;           // number of bytes fetched from the instruction stream
     u32 imm2;               // second immediate: ENTER level, far pointer selector
     u8  imm2_size;
 

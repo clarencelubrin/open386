@@ -122,7 +122,7 @@ TEST_CASE(sib_forms_match_table_17_4) {
     fixture_destroy();
 }
 TEST_CASE(default_segment_is_ss_for_bp_ebp_esp_bases) {
-    TEST_SKIP(M1);
+    
 }
 TEST_CASE(prefix_66_67_toggle_sizes) {
     TEST_SKIP(M1);

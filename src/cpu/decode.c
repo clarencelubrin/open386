@@ -78,6 +78,11 @@
 #include "cpu/exec.h"
 #include "cpu/memaccess.h"
 #include "util/log.h"
+
+/* Base and index encoding used for effective address on ModR/M 16-bits */
+static const u8 rm_16bit_base_encoding[REG_GPR_COUNT]  = {REG_EBX, REG_EBX, REG_EBP, REG_EBP, REG_ESI, REG_EDI, REG_EBP, REG_EBX};
+static const u8 rm_16bit_index_encoding[REG_GPR_COUNT] = {REG_ESI, REG_EDI, REG_ESI, REG_EDI, REG_NONE, REG_NONE, REG_NONE, REG_NONE};
+
 static u32 decode_fetch(CPU *cpu, X86Insn *insn, u8 size) {
     if((insn->len + size) > 15) cpu_raise_exception(cpu, EXC_GP, 0);
     u32 b = 0;
@@ -97,19 +102,11 @@ static u32 decode_fetch(CPU *cpu, X86Insn *insn, u8 size) {
     }
     return b;
 }
+
 static bool is_decode_prefix(u8 byte) {
-    return
-        byte == (PREFIX_LOCK)   ||
-        byte == (PREFIX_REPNE)  ||
-        byte == (PREFIX_REP)    ||
-        byte == (PREFIX_SEG_CS) ||
-        byte == (PREFIX_SEG_SS) ||
-        byte == (PREFIX_SEG_DS) ||
-        byte == (PREFIX_SEG_ES) ||
-        byte == (PREFIX_SEG_FS) ||
-        byte == (PREFIX_SEG_GS) ||
-        byte == (PREFIX_OPSIZE) ||
-        byte == (PREFIX_ADDRSIZE);
+    return byte == (PREFIX_LOCK) || byte == (PREFIX_REPNE) || byte == (PREFIX_REP) || byte == (PREFIX_SEG_CS) || 
+           byte == (PREFIX_SEG_SS) || byte == (PREFIX_SEG_DS) || byte == (PREFIX_SEG_ES) || byte == (PREFIX_SEG_FS) || 
+           byte == (PREFIX_SEG_GS) || byte == (PREFIX_OPSIZE) || byte == (PREFIX_ADDRSIZE); 
 }
 static void set_prefix_flag(X86Insn *insn, enum prefix_flags pf_flag) {
     insn->prefixes |= pf_flag;
@@ -143,9 +140,9 @@ static void decode_modrm_tail(CPU *cpu, X86Insn *insn) {
     // store disp (sign-extended) and disp size
     if(disp_size != 0) {
         // fetch disp_size bytes
-        u32 disp_raw = decode_fetch(cpu, insn, disp_size);
         // sign extend to 32 bits -> insn->disp
-        insn->disp = (s32) disp_raw;
+        u32 raw = decode_fetch(cpu, insn, disp_size);
+        insn->disp = exec_sign_extend(raw, disp_size, SIZE_DWORD);
     }
     insn->disp_size = disp_size;
 }
@@ -223,37 +220,33 @@ void decode_instruction(CPU *cpu, X86Insn *insn) {
     if(insn->prefixes & PFX_LOCK)
         if(!(insn->entry->flags & OPF_LOCKABLE) || insn->modrm.mod == 3)
             cpu_raise_exception(cpu, EXC_UD, 0);
+
+    decode_operands(cpu, insn);
 }
-static u8 rm_16bit_base_encoding[REG_GPR_COUNT]  = {REG_EBX, REG_EBX, REG_EBP, REG_EBP, REG_ESI, REG_EDI, REG_EBP, REG_EBX};
-static u8 rm_16bit_index_encoding[REG_GPR_COUNT] = {REG_ESI, REG_EDI, REG_ESI, REG_EDI, REG_NONE, REG_NONE, REG_NONE, REG_NONE};
 
 u32 decode_effective_address(CPU *cpu, const X86Insn *insn) {
     u32 base = 0, index = 0, ea = 0;
     // branch on the address size first
-    if(insn->addrsize == SIZE_WORD) {           // 16-bits
-        // If rm=6 and mod=0, which v=0 -> the disp16 is the whole address
-        if(insn->modrm.rm == 6 && insn->modrm.mod == 0)
-            return insn->disp & 0xFFFF;
-        // rm=3 means BP+DI under 16-bit addresing
-        base = cpu_get_reg(cpu,  rm_16bit_base_encoding[insn->modrm.rm], SIZE_WORD);
-        if(rm_16bit_index_encoding[insn->modrm.rm] != REG_NONE)
+    if(insn->addrsize == SIZE_WORD) {                                                   // 16-bits addressing mode
+        if(insn->modrm.rm == 6 && insn->modrm.mod == 0)                                 // if rm=6 and mod=0 -> disp16 is the whole address
+            return insn->disp & 0xFFFF;                                                 // mask the disp to 16-bits
+        base = cpu_get_reg(cpu,  rm_16bit_base_encoding[insn->modrm.rm], SIZE_WORD);    // Get the base from the value of the register
+        if(rm_16bit_index_encoding[insn->modrm.rm] != REG_NONE)                         // If the idx encoding is valid, get the value of the register
             index = cpu_get_reg(cpu, rm_16bit_index_encoding[insn->modrm.rm], SIZE_WORD);
-    } else if (insn->addrsize == SIZE_DWORD) {  // 32-bits
-        // rm=3 means EBX under 32-bit addresing
+    } else if (insn->addrsize == SIZE_DWORD) {                                          // 32-bits addressing mode
         if(insn->sib.present) {
             // sib.base and sib.index are the register numbers
+            // sib.base=5 and mod=0 means no base
             base = (insn->sib.base == 5 && insn->modrm.mod == 0) ? 0 : cpu->gpr[insn->sib.base];
-            if(insn->sib.index != 4)
+            if(insn->sib.index != 4)                                                    // sib.index=4 means no scaled index
                 index = cpu->gpr[insn->sib.index] << insn->sib.scale;
         } else {
-            // rm is the register number
+            // rm is the register number, no index in this form
             base = (insn->modrm.mod == 0 && insn->modrm.rm == 5) ? 0 : cpu->gpr[insn->modrm.rm];
-            // No index in this form
         }
     }
-    ea = base + index + insn->disp;
-    if(insn->addrsize == SIZE_WORD)
-        ea &= 0xFFFF;
+    ea = base + index + insn->disp;                 // calculate effective address
+    if(insn->addrsize == SIZE_WORD) ea &= 0xFFFF;   // mask to word size value
     return ea;
 }
 u8 decode_default_segment(const X86Insn *insn) {
@@ -274,12 +267,257 @@ u8 decode_default_segment(const X86Insn *insn) {
     // Override is applied later, where the operand is built
     return SEG_DS;
 }
+/* Get the operand size based on the operant type */
+static u8 spec_size(enum operand_spec opspec, X86Insn *insn) {
+    switch(opspec) {
+        case OPS_Eb:
+        case OPS_Gb:
+        case OPS_Ib:
+        case OPS_Jb:
+        case OPS_Ob:
+        case OPS_Xb:
+        case OPS_Yb:
+        case OPS_Zb:
+        case OPS_Ibs:
+            // b
+            return 1;
+        case OPS_Ew:
+        case OPS_Gw:
+        case OPS_Iw:
+        case OPS_Sw:
+            // w
+            return 2;
+        case OPS_Ed:
+        case OPS_Cd:
+        case OPS_Dd:
+        case OPS_Td:
+        case OPS_Rd:
+            // d
+            return 4;
+        case OPS_Ev:
+        case OPS_Gv:
+        case OPS_Iv:
+        case OPS_Jv:
+        case OPS_Ov:
+        case OPS_Xv:
+        case OPS_Yv:
+        case OPS_Zv:
+            // v
+            return insn->opsize;
+        default:
+            return 0;
+    }
+}
 void decode_operands(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
-    // Walk entry->opearnds[0..2] and fill one Operand per spec
+    // Reset imm, imm2, and op_count
+    insn->imm = 0;  insn->imm_size = 0;
+    insn->imm2 = 0; insn->imm2_size = 0;
+    insn->op_count = 0;
+    // Walk entry->operands[0..2] and fill one Operand per spec
     // Immediates are fetched, because they come after the displacement and in operand order
-    
-    // 
+    for(int i=0; i<3; i++) {
+        u8 spec = insn->entry->operands[i];
+        Operand *ops = &insn->ops[i];
+        *ops = (Operand) {0};     // clear ops
+        if(spec == OPS_NONE) return;
+        // build ops[i] from spec
+        switch(spec) {
+            case OPS_Eb:
+            case OPS_Ev:
+            case OPS_Ew:
+            case OPS_Ed: 
+            case OPS_M: 
+            case OPS_Ma:
+            case OPS_Mp: 
+            case OPS_Ms: 
+            case OPS_Mq: {
+                // r/m family
+                ops->size = spec_size(spec, insn);
+                if (insn->modrm.mod == 3) {
+                    // For OPS_E* specs
+                    if(spec == OPS_Eb || spec == OPS_Ev || spec == OPS_Ew || spec == OPS_Ed) {
+                        ops->kind = (ops->size == 1) ? OPK_REG8 : OPK_REG;
+                        ops->reg = insn->modrm.rm;
+                    } else {
+                    // For OPS_M* specs, it is memory only
+                        cpu_raise_exception(cpu, EXC_UD, 0);
+                    }
+                    break;
+                } 
+                ops->kind = OPK_MEM;
+                ops->ea = decode_effective_address(cpu, insn);
+                ops->seg = (insn->seg_override == SEG_NONE) ? decode_default_segment(insn) : insn->seg_override;
+                break;
+            }
+            case OPS_Sw:    
+            case OPS_Cd:    
+            case OPS_Dd:   
+            case OPS_Td:    
+            case OPS_Rd: 
+            case OPS_Gb:
+            case OPS_Gv:
+            case OPS_Gw: {
+                // Set the ops size
+                ops->size = spec_size(spec, insn);
+                // Special reg
+                // fill OPK_SREG / OPK_CREG / OPK_DREG / OPK_TREG
+                if(spec == OPS_Sw)      ops->kind = OPK_SREG;
+                else if(spec == OPS_Cd) ops->kind = OPK_CREG;
+                else if(spec == OPS_Dd) ops->kind = OPK_DREG;
+                else if(spec == OPS_Td) ops->kind = OPK_TREG;
+                // Ordinary reg fields
+                // OPS_Rd register only regardless of mod value
+                // OPS_G* register field
+                else                    ops->kind = (ops->size == 1) ? OPK_REG8 : OPK_REG;
+                ops->reg = insn->modrm.reg;
+                break;
+            }
+            case OPS_Zb:
+            case OPS_Zv: {
+                // Opcode reg
+                // fill register, reg = opcode & 7
+                ops->size = spec_size(spec, insn);
+                ops->kind = (ops->size == 1) ? OPK_REG8 : OPK_REG;
+                ops->reg = insn->opcode & 7;
+                break;
+            }
+            case OPS_Ib:
+            case OPS_Iv:
+            case OPS_Iw:
+            case OPS_Ibs: 
+            {
+                // immediate
+                // Fetch in operand order
+                // Each fetch goes through decode_fetch, so the 15-byte rule still applies
+                u8 size = spec_size(spec, insn);
+                u32 raw = decode_fetch(cpu, insn, size);
+                if(spec == OPS_Ibs) {
+                    // sign-extend raw byte
+                    raw = exec_sign_extend(raw, SIZE_BYTE, insn->opsize);
+                }
+                // First immediate goes to insn->imm/imm_size
+                if (insn->imm_size == 0) {
+                    insn->imm = raw; insn->imm_size = size;
+                }
+                // Second one goes into imm2/imm2_size
+                else {
+                    insn->imm2 = raw; insn->imm2_size = size;
+                }
+                // Copy the value into operands too
+                ops->imm = raw;
+                ops->size = (spec == OPS_Ibs) ? insn->opsize : size;
+                ops->kind = OPK_IMM;
+                break;
+            }
+            case OPS_Jb:
+            case OPS_Jv: {
+                // relative
+                // fetch, sign-extend, OPK_REL
+                u8 size = spec_size(spec, insn);
+                u32 raw = decode_fetch(cpu, insn, size);
+                u32 value = exec_sign_extend(raw, size, SIZE_DWORD);
+                
+                insn->imm = value;
+                insn->imm_size = size;
+
+                ops->kind = OPK_REL;
+                ops->imm = value;
+                ops->size = insn->opsize;
+                break;
+            }
+            case OPS_Ap: {
+                // far pointer
+                // fetch offset then selector, OPK_FAR_PTR
+                u32 offset = decode_fetch(cpu, insn, insn->opsize);
+                u32 selector = decode_fetch(cpu, insn, SIZE_WORD);
+
+                insn->imm = offset;     insn->imm_size = insn->opsize;
+                insn->imm2 = selector;  insn->imm2_size = SIZE_WORD;
+
+                ops->kind = OPK_FAR_PTR;
+                ops->imm = offset;
+                ops->far_sel = selector;
+                ops->size = insn->opsize;
+                break;
+            }
+            case OPS_Ob:
+            case OPS_Ov: {
+                // Memory offset
+                // fetch offset, OPK_MOFFS
+                u32 offset = decode_fetch(cpu, insn, insn->addrsize);
+
+                ops->kind = OPK_MOFFS;
+                ops->ea = offset;
+                ops->seg = (insn->seg_override == SEG_NONE) ? SEG_DS : insn->seg_override;
+                ops->size = spec_size(spec, insn);
+                break;
+            }
+            // fixed operands, nothing is fetched
+            case OPS_AL: 
+            case OPS_CL: {
+                ops->kind = OPK_REG8;
+                ops->size = SIZE_BYTE;
+                ops->reg = (spec == OPS_AL) ? REG_AL : REG_CL;
+                break;
+            }
+            case OPS_eAX: {
+                ops->kind = OPK_REG;
+                ops->size = insn->opsize;
+                ops->reg = REG_EAX;
+                break;
+            }
+            case OPS_DX: {
+                ops->kind = OPK_REG;
+                ops->size = SIZE_WORD;
+                ops->reg = REG_EDX;
+                break;
+            }
+            case OPS_1: {
+                ops->kind = OPK_IMM;
+                ops->size = SIZE_BYTE;
+                ops->imm = 1;
+                break;
+            }
+            case OPS_ES:
+            case OPS_CS:
+            case OPS_SS:
+            case OPS_DS:
+            case OPS_FS:
+            case OPS_GS:
+            {
+                ops->kind = OPK_SREG; 
+                ops->size = SIZE_WORD; 
+                if(spec == OPS_ES)      ops->reg = SEG_ES;
+                else if(spec == OPS_CS) ops->reg = SEG_CS;
+                else if(spec == OPS_SS) ops->reg = SEG_SS;
+                else if(spec == OPS_DS) ops->reg = SEG_DS;
+                else if(spec == OPS_FS) ops->reg = SEG_FS;
+                else if(spec == OPS_GS) ops->reg = SEG_GS;
+                break;
+            }
+            case OPS_Xb:
+            case OPS_Xv: {
+                // source, DS:(E)SI
+                ops->kind = OPK_STRING;
+                ops->size = spec_size(spec, insn);
+                ops->seg = (insn->seg_override == SEG_NONE) ? SEG_DS : insn->seg_override;
+                break;
+            }
+            case OPS_Yb:
+            case OPS_Yv: {
+                // destination, ES:(E)DI
+                ops->kind = OPK_STRING;
+                ops->size = spec_size(spec, insn);
+                ops->seg = SEG_ES;
+                break;
+            }
+            default: {
+                LOG(LOG_ERROR, LOGC_CPU, "decode_operands spec %d is invalid. aborting...", spec);
+                abort();
+            }
+        }
+        insn->op_count += 1;
+    }
 }
 int decode_from_bytes(const u8 *bytes, size_t len, u32 eip, bool opsize32, bool addrsize32, X86Insn *insn) {
     O386_STUB_TODO(M1);
