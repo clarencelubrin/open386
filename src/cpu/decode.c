@@ -145,6 +145,11 @@ static void decode_modrm_tail(CPU *cpu, X86Insn *insn) {
     }
     insn->disp_size = disp_size;
 }
+static bool entry_has_spec(X86Insn *insn, u8 spec) {
+    for(int i=0; i<3; i++)
+        if(insn->entry->operands[i] == spec) return true;
+    return false;
+}
 void decode_instruction(CPU *cpu, X86Insn *insn) {
     // Reset previous instruction values
     insn->len = 0;
@@ -206,6 +211,11 @@ void decode_instruction(CPU *cpu, X86Insn *insn) {
         insn->modrm.rm  = current_byte & 0x7;
         insn->modrm.raw = current_byte;
         insn->modrm.present = true;
+
+        // If entry has OPS_Rd operand, force modrm.mod=3
+        if(entry_has_spec(insn, OPS_Rd))
+            insn->modrm.mod = 3;
+
         decode_modrm_tail(cpu, insn);
     }
     // If the entry has OPF_GROUP, replace entry with opcode_groups[entry->group][modrm.reg].
@@ -395,11 +405,10 @@ void decode_operands(CPU *cpu, X86Insn *insn) {
                     raw = exec_sign_extend(raw, SIZE_BYTE, insn->opsize);
                 }
                 // First immediate goes to insn->imm/imm_size
+                // Second one goes into imm2/imm2_size
                 if (insn->imm_size == 0) {
                     insn->imm = raw; insn->imm_size = size;
-                }
-                // Second one goes into imm2/imm2_size
-                else {
+                } else {
                     insn->imm2 = raw; insn->imm2_size = size;
                 }
                 // Copy the value into operands too
