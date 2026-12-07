@@ -1,7 +1,7 @@
 /********************************************* System Operations *********************************************
  * @file exec_system.c
  * @author Lubrin, Clarence, U.
- * @details System instruction handlers [i386 §4.2 p.89; §6.3.5 p.122; Ch.17].
+ * @details System instruction handlers.
  */
 #include "cpu/cpu.h"
 #include "cpu/exec.h"

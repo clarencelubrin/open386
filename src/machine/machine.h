@@ -80,7 +80,7 @@ typedef struct machine {
 
 int machine_create(Machine *m, const Config *cfg);
 void machine_destroy(Machine *m);
-void machine_reset(Machine *m);                  /* power-on: CPU reset [i386 §10.1] + devices + BIOS POST */
+void machine_reset(Machine *m);                  /* power-on: CPU reset + devices + BIOS POST */
 int machine_run(Machine *m);                    /* until shutdown; returns exit code */
 u32 machine_step(Machine *m);                   /* one CPU step + device ticks */
 void machine_request_reset(void *ctx);

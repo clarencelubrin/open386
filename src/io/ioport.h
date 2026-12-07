@@ -3,8 +3,7 @@
  * @author Lubrin, Clarence, U.
  * @details 64 Ki port I/O space with per-port handler registration.
  *
- * @cite [i386 §8.1.1 p.145 I/O address space]; 
- * @cite [SDM 1 §20.3 p.435]. Unclaimed ports read all ones.
+ * Unclaimed ports read all ones.
  */
 #ifndef open386_IO_IOPORT_H
 #define open386_IO_IOPORT_H

@@ -2,12 +2,6 @@
  * @file paging.h
  * @author Lubrin, Clarence, U.
  * @details Page translation and the TLB.
- *
- * @cite [i386 §5.2 p.98-101: Fig 5-8 linear address, Fig 5-9 translation, Fig 5-10 PTE, Fig 5-11 not-present PTE,
- *       §5.2.5 TLB]; [i386 §6.4 p.126-128 page-level protection; §6.4.3 p.128 supervisor override];
- *      [i386 §9.8.14 p.169-171, Fig 9-8 error code, Fig 9-9 CR2]; [i386 §10.6 p.185-188 TLB test registers];
- *      [SDM 3A §5.3 p.3269 32-bit paging, Fig 5-4, Tables 5-3/5-5/5-6; §5.6 p.3293; §5.7 p.3297 Fig 5-12;
- *       §5.8 p.3299 A/D; §5.10 p.3301 TLB]; [SDM 3B §25.25 p.4143 reserved bits; §25.30 p.4153 WP].
  */
 #ifndef open386_CPU_PAGING_H
 #define open386_CPU_PAGING_H
@@ -36,12 +30,12 @@
 #define PTE_FRAME_MASK 0xFFFFF000u
 #define PTE_I386_RESERVED_MASK (PTE_PWT | PTE_PCD | PDE_PS | PTE_G) /* "reserved, 0" on the 386 */
 
-/* CR3 fields. [i386 Fig 4-2 p.88]; PWT/PCD are Intel486 [SDM 3B §25.21 p.4140] */
+/* CR3 fields; PWT/PCD are Intel486. */
 #define CR3_PDBR_MASK 0xFFFFF000u
 #define CR3_PWT       (1u << 3)
 #define CR3_PCD       (1u << 4)
 
-/* #PF error code. [i386 Fig 9-8 p.170; SDM 3A Fig 5-12 p.3297] */
+/* #PF error code. */
 #define PF_ERR_P    (1u << 0) /* 0 = not-present, 1 = protection violation */
 #define PF_ERR_WR   (1u << 1) /* 1 = write */
 #define PF_ERR_US   (1u << 2) /* 1 = user mode (CPL 3) */
@@ -90,10 +84,10 @@ u32 paging_translate(CPU *cpu, u32 linear, enum mem_access access, bool user_mod
 bool paging_translate_nofault(CPU *cpu, u32 linear, enum mem_access access, bool user_mode, u32 *phys_out);
 void paging_on_cr0_write(CPU *cpu, u32 old_cr0, u32 new_cr0);
 void paging_on_cr3_write(CPU *cpu, u32 new_cr3);
-/* Page-level protection decision for one access given combined PDE/PTE bits. [i386 §6.4.2 p.127] */
+/* Page-level protection decision for one access given combined PDE/PTE bits. */
 bool paging_access_allowed(const CPU *cpu, u32 combined_bits, enum mem_access access, bool user_mode);
 
-/* TLB test registers (386/486 only, gated CPUF_TEST_REGS). [i386 §10.6.2 p.185, Fig 10-3/10-4] */
+/* TLB test registers (386/486 only, gated CPUF_TEST_REGS). */
 void tlb_test_write_tr6(CPU *cpu, u32 value);
 void tlb_test_write_tr7(CPU *cpu, u32 value);
 u32 tlb_test_read_tr6(CPU *cpu);

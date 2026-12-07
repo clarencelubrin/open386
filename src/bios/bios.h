@@ -7,7 +7,6 @@
  * first bytes are a trap marker. When the CPU fetches an instruction at a registered entry point the machine
  * calls bios_trap(), which performs the service in C against the CPU's register image and then lets the stub's
  * IRET run. Services are those used by GRUB Legacy 0.92 stage1/stage2 and by ICS-OS through Multiboot.
- * Software-initialisation expectations: [i386 §10.2 p.175; SDM 3A §12.7 p.3528].
  */
 #ifndef open386_BIOS_BIOS_H
 #define open386_BIOS_BIOS_H

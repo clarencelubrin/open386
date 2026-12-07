@@ -3,7 +3,7 @@
  * @author Lubrin, Clarence, U.
  * @details 8259A programmable interrupt controller pair (master 20h/21h, slave A0h/A1h, cascade IRQ2).
  *
- * The CPU side: INTR assertion and the interrupt-acknowledge vector [i386 §9.1 p.152]. ICS-OS programs
+ * The CPU side: INTR assertion and the interrupt-acknowledge vector. ICS-OS programs
  * ICW1-ICW4 and masks in kernel/hardware/chips/irqhandlers.c; GRUB and the BIOS use the default vectors 08h/70h.
  */
 #ifndef open386_DEV_PIC8259_H

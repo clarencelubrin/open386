@@ -1,7 +1,7 @@
 /********************************************* String Operations *********************************************
  * @file exec_string.c
  * @author Lubrin, Clarence, U.
- * @details String operation handlers [i386 §3.6 p.69-72; REP p.375].
+ * @details String operation handlers.
  */
 #include "cpu/cpu.h"
 #include "cpu/exec.h"

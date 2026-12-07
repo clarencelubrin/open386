@@ -1,12 +1,12 @@
 /********************************************* CPU Features *********************************************
  * @file features.c
  * @author Lubrin, Clarence, U.
- * @details CPU models and feature gates. PLAN.md §4; [SDM 3B Ch.25].
+ * @details CPU models and feature gates. PLAN.md §4.
  *          Model tables carry their documented reset values; CPUID leaf tables are M3/M7 work.
  */
 #include "cpu/cpu.h"
 
-/* Strict 80386 DX, coprocessor socket empty: CR0.ET = 0. [i386 §10.1 Fig 10-1/10-2 p.175] */
+/* Strict 80386 DX, coprocessor socket empty: CR0.ET = 0. */
 const CPUModel cpu_model_i386dx = {
     .name = "i386dx",
     .description = "Intel 80386 DX as documented in the 1986 Programmer's Reference Manual (no coprocessor)",
@@ -41,7 +41,7 @@ const CPUModel cpu_model_i386_icsos = {
     .cpuid_leaves = NULL, .cpuid_leaf_count = 0, /* derived from the gates by cpuid.c (M3) */
 };
 
-/* Declared for M7; values to be taken from [SDM 3B §25.13-25.25]. */
+/* Declared for M7; values still to be filled in. */
 const CPUModel cpu_model_i486dx = { .name = "i486dx", .description = "Intel486 DX (M7)" };
 const CPUModel cpu_model_pentium = { .name = "pentium", .description = "Pentium (M7)" };
 

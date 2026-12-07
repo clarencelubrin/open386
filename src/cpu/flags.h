@@ -2,11 +2,6 @@
  * @file flags.h
  * @author Lubrin, Clarence, U.
  * @details EFLAGS layout, lazy status-flag evaluation and condition codes.
- *
- * @cite [i386 §2.3.4 p.33, Fig 2-8] EFLAGS; [i386 §4.1.1 p.85, Fig 4-1] system flags IOPL/NT/RF/VM;
- *      [i386 App. B p.417] flag cross-reference; [i386 App. C p.419] status flag summary;
- *      [i386 App. D p.421] condition codes; [SDM 1 §3.4.3 p.81, Fig 3-8] AC/VIF/VIP/ID (post-386);
- *      [SDM 2D §B.1.4.7 p.3024] tttn condition encoding.
  */
 #ifndef open386_CPU_FLAGS_H
 #define open386_CPU_FLAGS_H
@@ -38,7 +33,7 @@
 #define EFLAGS_I386_WRITABLE                                                                            \
     (EFLAGS_STATUS_MASK | EFLAGS_TF | EFLAGS_IF | EFLAGS_DF | EFLAGS_IOPL_MASK | EFLAGS_NT |          \
      EFLAGS_RF | EFLAGS_VM)
-#define EFLAGS_RESET_VALUE  0x00000002u /* [i386 §10.1 p.174] */
+#define EFLAGS_RESET_VALUE  0x00000002u
 
 /* Operations whose status flags are computed lazily from (src1, src2, result). */
 enum flag_op {
@@ -76,7 +71,7 @@ typedef struct lazy_flags {
     u32 aux;      // carry-in for ADC/SBB/RCx, shift count, etc.
 } LazyFlags;
 
-/* Condition codes (tttn) shared by Jcc, SETcc and (gated) CMOVcc. [i386 App. D p.421] */
+/* Condition codes (tttn) shared by Jcc, SETcc and (gated) CMOVcc. */
 enum x86_cond {
     COND_O = 0,
     COND_NO,
@@ -108,7 +103,7 @@ bool flags_get(CPU *cpu, u32 flag_bit);
 void flags_set(CPU *cpu, u32 flag_bit, bool value);
 bool cpu_test_condition(CPU *cpu, enum x86_cond cond);
 bool flags_parity_even(u8 value);
-/* Mask of EFLAGS bits that POPF/IRET may change for the current CPL/IOPL/mode. [i386 POPF p.366] */
+/* Mask of EFLAGS bits that POPF/IRET may change for the current CPL/IOPL/mode. */
 u32 flags_popf_writable_mask(const CPU *cpu, u8 opsize);
 extern const char *const x86_cond_names[16];
 

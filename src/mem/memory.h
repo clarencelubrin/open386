@@ -4,8 +4,8 @@
  * @details Physical address space: RAM, BIOS ROM (with its two aliases), MMIO windows, A20 mask.
  *
  * Platform facts (PLAN.md §2.3, §6.1): 640 KiB conventional RAM, VGA window A0000h-BFFFFh, ROM F0000h-FFFFFh
- * aliased at FFFF0000h so the reset vector FFFFFFF0h [SDM 3A §12.1.4 p.3525] works, extended RAM from 100000h.
- * The 386 can emit 21-bit real-mode addresses [i386 §14.1 p.207]; the board's A20 gate masks bit 20.
+ * aliased at FFFF0000h so the reset vector FFFFFFF0h works, extended RAM from 100000h.
+ * The 386 can emit 21-bit real-mode addresses; the board's A20 gate masks bit 20.
  */
 #ifndef open386_MEM_MEMORY_H
 #define open386_MEM_MEMORY_H

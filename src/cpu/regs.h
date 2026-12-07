@@ -2,11 +2,6 @@
  * @file regs.h
  * @author Lubrin, Clarence, U.
  * @details Register identifiers in *encoding* order so that ModR/M fields index them directly.
- *
- * @cite [i386 §2.3.1 p.29, Fig 2-5] general registers; [i386 Table 17-3 p.244] "reg" column order
- *      EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI; byte registers AL, CL, DL, BL, AH, CH, DH, BH;
- *      [SDM 2D §B.1.4.5 p.3023] sreg field: ES=0, CS=1, SS=2, DS=3, FS=4, GS=5;
- *      [i386 §4.1.3 p.87, Fig 4-2] CR0/CR2/CR3; [i386 §4.1.4 p.88] DR0-DR7; [i386 §4.1.5 p.89] TR6/TR7.
  */
 #ifndef open386_CPU_REGS_H
 #define open386_CPU_REGS_H
@@ -51,10 +46,10 @@ enum x86_sreg {
 
 enum x86_creg {
     CREG_CR0 = 0,
-    CREG_CR1, // reserved on the 386 [i386 Fig 4-2]
+    CREG_CR1, // reserved on the 386
     CREG_CR2,
     CREG_CR3,
-    CREG_CR4, // Pentium+ [SDM 3B §25.21 p.4140]
+    CREG_CR4, // Pentium+
     CREG_COUNT = 8
 };
 
@@ -63,7 +58,7 @@ enum x86_dreg {
     DREG_DR1,
     DREG_DR2,
     DREG_DR3,
-    DREG_DR4, // aliases DR6 on the 386 [SDM 3B §25.23.3 p.4142]
+    DREG_DR4, // aliases DR6 on the 386
     DREG_DR5, // aliases DR7 on the 386
     DREG_DR6,
     DREG_DR7,

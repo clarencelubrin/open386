@@ -2,8 +2,6 @@
  * @file debugregs.c
  * @author Lubrin, Clarence, U.
  * @details Debug registers.
- *
- * @cite [i386 Ch.12 p.195-203; SDM 3B §20.2-20.3].
  */
 #include "cpu/cpu.h"
 

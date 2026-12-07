@@ -2,12 +2,6 @@
  * @file interrupt.h
  * @author Lubrin, Clarence, U.
  * @details Exceptions, interrupts, IDT delivery and IRET.
- *
- * @cite [i386 Ch.9 p.152-173: Table 9-1 vectors, §9.1 classes, §9.2 masking, §9.3 priority Table 9-2,
- *       §9.4-9.5 IDT Fig 9-1/9-2/9-3, §9.6 procedures/tasks Fig 9-4/9-5/9-6, §9.7 error code Fig 9-7,
- *       §9.8 conditions, §9.9 Table 9-6, §9.10 Table 9-7];
- *      [i386 §14.3 p.209 real mode; §15.3.2 p.223 V86 entry Fig 15-3];
- *      [SDM 3A Ch.7 p.3351-3411: Table 7-1, Table 7-2, §7.12 Fig 7-3/7-4/7-6, §7.13 Fig 7-7, Table 7-5, Table 7-6].
  */
 #ifndef open386_CPU_INTERRUPT_H
 #define open386_CPU_INTERRUPT_H
@@ -18,7 +12,7 @@
 
 #define MAX_INTERRUPT_DELIVERY_ATTEMPTS 4
 
-/* Vector assignments. [i386 Table 9-1 p.153; SDM 3A Table 7-1 p.3351] */
+/* Vector assignments. */
 enum x86_exception {
     EXC_DE = 0,          // divide error (fault)
     EXC_DB = 1,          // debug (fault or trap)
@@ -53,7 +47,7 @@ enum exception_class {
     EXC_CLASS_ABORT,     // not restartable
 };
 
-/* Origin of an event, which decides EXT bit, DPL checks and inhibit rules. [i386 §3.5.3 p.68; §9.7 p.161] */
+/* Origin of an event, which decides EXT bit, DPL checks and inhibit rules. */
 enum event_source {
     EVENT_EXCEPTION = 0, // processor-detected
     EVENT_SOFTWARE_INT,  // INT n — gate DPL >= CPL check applies, EXT = 0
@@ -64,7 +58,7 @@ enum event_source {
     EVENT_NMI
 };
 
-/* Error-code format for selector-related faults. [i386 Fig 9-7 p.161; SDM 3A Fig 7-7 p.3369] */
+/* Error-code format for selector-related faults. */
 #define ERRCODE_EXT        (1u << 0)
 #define ERRCODE_IDT        (1u << 1)
 #define ERRCODE_TI         (1u << 2)
@@ -72,7 +66,7 @@ enum event_source {
 #define ERRCODE_SELECTOR(sel, ext)   (((sel) & 0xFFFCu) | ((ext) ? ERRCODE_EXT : 0u))
 #define ERRCODE_IDT_VECTOR(vec, ext) (((u32)(vec) << 3) | ERRCODE_IDT | ((ext) ? ERRCODE_EXT : 0u))
 
-/* Gate types accepted in the IDT. [i386 Fig 9-3 p.157] */
+/* Gate types accepted in the IDT. */
 #define IDT_GATE_IS_TASK(t)  ((t) == DESC_SYS_TASKGATE)
 #define IDT_GATE_IS_INT(t)   ((t) == DESC_SYS_INTGATE16 || (t) == DESC_SYS_INTGATE32)
 #define IDT_GATE_IS_TRAP(t)  ((t) == DESC_SYS_TRAPGATE16 || (t) == DESC_SYS_TRAPGATE32)
@@ -86,7 +80,7 @@ typedef struct pending_exception {
     enum event_source source;
 } PendingException;
 
-/* Real-mode IVT entry. [i386 §14.3 p.209] */
+/* Real-mode IVT entry. */
 typedef struct ivt_entry {
     u16 offset;
     u16 segment;
@@ -109,10 +103,10 @@ bool cpu_dispatch_event(CPU *cpu, u8 vector, enum event_source source, bool has_
 void cpu_deliver_real_mode(CPU *cpu, u8 vector);
 void cpu_deliver_protected_mode(CPU *cpu, u8 vector, enum event_source source, bool has_error_code,
                                 u32 error_code);
-/* Push the interrupt frame for a procedure gate (with optional stack switch / V86 extension). [i386 Fig 9-5, Fig 15-3] */
+/* Push the interrupt frame for a procedure gate (with optional stack switch / V86 extension). */
 void cpu_push_interrupt_frame(CPU *cpu, bool to_32bit_gate, bool privilege_change, bool from_v86,
                               u16 old_ss, u32 old_esp, bool has_error_code, u32 error_code);
-/* IRET in all its forms: real mode, same level, inter-level, return to V86, task return (NT=1). [i386 IRET p.311] */
+/* IRET in all its forms: real mode, same level, inter-level, return to V86, task return (NT=1). */
 void cpu_iret(CPU *cpu, u8 opsize);
 
 /* Double-fault / shutdown decision for a second exception raised while delivering the first. */
@@ -122,7 +116,7 @@ enum exception_class exception_class_of(enum x86_exception vector);
 bool exception_has_error_code(enum x86_exception vector); 
 const char *exception_name(u8 vector);
 
-/* Event-priority arbitration at an instruction boundary. [i386 §9.3 Table 9-2; SDM 3A §7.9 Table 7-2] */
+/* Event-priority arbitration at an instruction boundary. */
 bool cpu_service_pending_events(CPU *cpu);
 
 #endif  /* open386_CPU_INTERRUPT_H */

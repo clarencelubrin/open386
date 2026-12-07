@@ -3,10 +3,6 @@
  * @author Lubrin, Clarence, U.
  * @details Task state segments and hardware task switching.
  *
- * @cite [i386 §7.1 p.130-132, Fig 7-1 32-bit TSS]; [i386 §7.2 p.133 Fig 7-2 TSS descriptor]; [i386 §7.3 p.134 TR];
- *      [i386 §7.4 p.135 Fig 7-4 task gate]; [i386 §7.5 p.137-140 switch steps]; [i386 §7.6 p.141 busy bit, NT];
- *      [i386 §9.8.10 p.165 #TS conditions]; [SDM 3A §10.2.1 Fig 10-2; §10.3 p.3451 Tables 10-1/10-2;
- *       §10.4 p.3457 linking; §10.6 p.3460 Fig 10-10 16-bit TSS].
  * ICS-OS: ltr + `jmp TSS:0` (kernel/startup/asmlib.asm:548-563), task gates for IRQ0 and #PF
  * (kernel/hardware/chips/irqhandlers.c:258,369,413).
  */
@@ -16,7 +12,7 @@
 #include "types.h"
 #include "cpu/segment.h"
 
-/* Byte offsets inside a 32-bit TSS. [i386 Fig 7-1 p.131; SDM 3A Fig 10-2 p.3446] */
+/* Byte offsets inside a 32-bit TSS. */
 enum tss32_offset {
     TSS32_BACKLINK = 0,
     TSS32_ESP0 = 4,  TSS32_SS0 = 8,
@@ -29,13 +25,13 @@ enum tss32_offset {
     TSS32_ESP = 56, TSS32_EBP = 60, TSS32_ESI = 64, TSS32_EDI = 68,
     TSS32_ES = 72, TSS32_CS = 76, TSS32_SS = 80, TSS32_DS = 84, TSS32_FS = 88, TSS32_GS = 92,
     TSS32_LDT = 96,
-    TSS32_TRAP = 100,      // bit 0 = T (debug trap on task switch) [i386 §12.3.1.5 p.203]
+    TSS32_TRAP = 100,      // bit 0 = T (debug trap on task switch)
     TSS32_IOMAP_BASE = 102,
     TSS32_SIZE = 104,
-    TSS32_MIN_LIMIT = 103  // limit < 103 → #TS [i386 §9.8.10 p.165]
+    TSS32_MIN_LIMIT = 103  // limit < 103 → #TS
 };
 
-/* Byte offsets inside a 16-bit (80286) TSS. [SDM 3A Fig 10-10 p.3460] */
+/* Byte offsets inside a 16-bit (80286) TSS. */
 enum tss16_offset {
     TSS16_BACKLINK = 0,
     TSS16_SP0 = 2, TSS16_SS0 = 4,
@@ -63,7 +59,7 @@ typedef struct tss32 {
     u16 es, rsvd4, cs, rsvd5, ss, rsvd6, ds, rsvd7, fs, rsvd8, gs, rsvd9;
     u16 ldt, rsvd10;
     u16 trap;        // bit 0 = T
-    u16 iomap_base;  // offset of the I/O permission bit map [i386 §8.3.2 p.149]
+    u16 iomap_base;  // offset of the I/O permission bit map
 } TSS32;
 
 typedef struct tss16 {
@@ -75,7 +71,7 @@ typedef struct tss16 {
     u16 ldt;
 } TSS16;
 
-/* What triggered the switch — decides privilege checks and busy/NT/back-link handling. [SDM 3A Table 10-2] */
+/* What triggered the switch — decides privilege checks and busy/NT/back-link handling. */
 enum task_switch_reason {
     TASK_SWITCH_JMP = 0,  // old TSS → available, no link
     TASK_SWITCH_CALL,     // old stays busy, NT=1, back link = old TR
@@ -86,15 +82,15 @@ enum task_switch_reason {
 typedef struct cpu CPU;
 
 /* Perform a complete task switch to `new_tss_selector` whose descriptor the caller fetched.
- * Implements the numbered steps of [i386 §7.5 p.138-140] and the checks of [SDM 3A Table 10-1]. The
- * optional error code is pushed on the new task's stack for #PF/#GP/… through task gates [i386 §9.7 p.161]. */
+ * Implements the numbered task-switch steps and their checks. The optional error code is pushed on
+ * the new task's stack for #PF/#GP/… through task gates. */
 void task_switch(CPU *cpu, u16 new_tss_selector, const SegmentDescriptor *new_tss_desc,
                  u32 new_tss_desc_addr, enum task_switch_reason reason, bool has_error_code, u32 error_code);
 /* Validate the new task's segment selectors in architectural order after the state load. */
 void task_validate_segments(CPU *cpu, const TSS32 *tss);
-/* Read SSn:ESPn for an inter-level transfer. #TS(TR selector) when outside the TSS limit. [i386 Fig 6-8 p.120] */
+/* Read SSn:ESPn for an inter-level transfer. #TS(TR selector) when outside the TSS limit. */
 void task_get_privileged_stack(CPU *cpu, u8 privilege, u16 *ss_out, u32 *esp_out);
-/* I/O permission bit map check for `size` consecutive ports. [i386 §8.3.2 p.149-151; SDM 1 §20.5.2 p.438] */
+/* I/O permission bit map check for `size` consecutive ports. */
 bool task_io_permitted(CPU *cpu, u16 port, u8 size);
 void task_save_state(CPU *cpu, u32 tss_base, bool is_32bit);
 void task_load_state(CPU *cpu, u32 tss_base, bool is_32bit);

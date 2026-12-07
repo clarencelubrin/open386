@@ -2,11 +2,6 @@
  * @file decode.h
  * @author Lubrin, Clarence, U.
  * @details Instruction decoder types.
- *
- * @cite [i386 §17.2 p.240-246, Fig 17-1 instruction format, Fig 17-2 ModR/M & SIB,
- *       Tables 17-2 (16-bit ModR/M), 17-3 (32-bit ModR/M), 17-4 (SIB)];
- *      [i386 §17.1 p.239] operand-size / address-size attributes and 66h/67h prefixes;
- *      [SDM 2A §2.1 p.617-622, Tables 2-1/2-2/2-3]; [i386 §14.7 item 6 p.211] 15-byte limit → #GP.
  */
 #ifndef open386_CPU_DECODE_H
 #define open386_CPU_DECODE_H
@@ -16,7 +11,7 @@
 
 #define X86_MAX_INSN_LEN 15
 
-/* Prefix bytes. [i386 §17.2 p.241] */
+/* Prefix bytes. */
 #define PREFIX_LOCK      0xF0
 #define PREFIX_REPNE     0xF2
 #define PREFIX_REP       0xF3 /* REP / REPE / REPZ */
@@ -116,11 +111,11 @@ typedef struct x86_insn {
 typedef struct cpu CPU;
 
 /* Fetch and decode one instruction at CS:EIP. Raises #GP(0) past 15 bytes, #UD for invalid encodings
- * (including LOCK on a non-lockable form, [i386 LOCK p.336]). */
+ * (including LOCK on a non-lockable form). */
 void decode_instruction(CPU *cpu, X86Insn *insn);
-/* Compute the effective address for the ModR/M/SIB form in `insn`. [i386 §2.5.3.2 p.40, Fig 2-10] */
+/* Compute the effective address for the ModR/M/SIB form in `insn`. */
 u32 decode_effective_address(CPU *cpu, const X86Insn *insn);
-/* Default segment for a memory operand: SS for BP/EBP/ESP-based forms, else DS. [i386 §2.5.3.1 p.39] */
+/* Default segment for a memory operand: SS for BP/EBP/ESP-based forms, else DS. */
 u8 decode_default_segment(const X86Insn *insn);
 /* Resolve operand descriptors (App. A codes) into Operand entries. */
 void decode_operands(CPU *cpu, X86Insn *insn);

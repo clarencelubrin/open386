@@ -2,11 +2,6 @@
  * @file cpu.h
  * @author Lubrin, Clarence, U.
  * @details The 80386 processor model: architectural state and the step API.
- *
- * @cite [i386 Ch.2 p.22-44 basic programming model]; [i386 Ch.4 p.85-90 system registers];
- *      [i386 §5.1.4 p.97, Fig 5-7] segment registers with cached descriptor ("hidden part");
- *      [i386 Ch.10 p.174-175 reset state]; [i386 §9.2-9.3 p.153-155 interrupt masking and priority];
- *      [SDM 3A §2.2 p.3213, Fig 2-3 mode transitions; §12.1 Table 12-1 p.3522].
  */
 #ifndef open386_CPU_CPU_H
 #define open386_CPU_CPU_H
@@ -25,14 +20,14 @@
 #include "cpu/debugregs.h"
 #include "cpu/fpu.h"
 
-/* Operating mode, derived from CR0.PE and EFLAGS.VM. [i386 §14.4 p.209; §15.3 p.221; SDM 3A Fig 2-3] */
+/* Operating mode, derived from CR0.PE and EFLAGS.VM. */
 enum cpu_mode {
     CPU_MODE_REAL = 0,
     CPU_MODE_PROTECTED,
     CPU_MODE_V8086
 };
 
-/* CR0 bits. [i386 §4.1.3 p.87-88, Fig 4-2]; 486/Pentium bits per [SDM 3B §25.21 p.4140]. */
+/* CR0 bits. */
 #define CR0_PE (1u << 0)
 #define CR0_MP (1u << 1)
 #define CR0_EM (1u << 2)
@@ -47,7 +42,7 @@ enum cpu_mode {
 #define CR0_I386_WRITABLE (CR0_PE | CR0_MP | CR0_EM | CR0_TS | CR0_PG)
 #define CR0_MSW_MASK      (CR0_PE | CR0_MP | CR0_EM | CR0_TS) /* LMSW/SMSW operate on the low word; LMSW cannot clear PE */
 
-/* CR4 bits (Pentium+, gated by CPUF_CR4). [SDM 3B §25.21 p.4140; SDM 3A §2.5 Fig 2-7] */
+/* CR4 bits (Pentium+, gated by CPUF_CR4). */
 #define CR4_VME (1u << 0)
 #define CR4_PVI (1u << 1)
 #define CR4_TSD (1u << 2)
@@ -60,15 +55,15 @@ enum cpu_mode {
 #define CR4_OSFXSR (1u << 9)
 #define CR4_OSXMMEXCPT (1u << 10)
 
-/* Reset vector. [i386 §10.1 p.174; §14.8.2 p.216; SDM 3A §12.1.4 p.3525] */
+/* Reset vector. */
 #define CPU_RESET_EIP        0x0000FFF0u
 #define CPU_RESET_CS_SEL     0xF000u
 #define CPU_RESET_CS_BASE    0xFFFF0000u
 #define CPU_RESET_IDTR_LIMIT 0x03FFu
 #define CPU_RESET_DESC_LIMIT 0xFFFFu
-#define CPU_I386_COMPONENT_ID 0x03u /* DH after reset [i386 Fig 10-1 p.175] */
+#define CPU_I386_COMPONENT_ID 0x03u /* DH after reset */
 
-/* Cached ("hidden") part of a segment register plus its visible selector. [i386 Fig 5-7 p.97] */
+/* Cached ("hidden") part of a segment register plus its visible selector. */
 typedef struct seg_cache {
     u16  selector;
     u32  base;
@@ -111,14 +106,14 @@ typedef struct cpu {
     LazyFlags lazy;
     SegCache seg[SEG_COUNT];
 
-    /* System state. [i386 Ch.4] */
+    /* System state. */
     DescTableReg gdtr;
     DescTableReg idtr;
     SegCache ldtr;           // selector + cached LDT descriptor
     SegCache tr;             // selector + cached TSS descriptor
     u32 cr[CREG_COUNT];              // control registers
     u32 dr[DREG_COUNT];
-    u32 tr6, tr7;                    // TLB test registers [i386 §10.6]
+    u32 tr6, tr7;                    // TLB test registers
     X87State fpu;
     TLB tlb;
     DebugState dbg;
@@ -131,8 +126,8 @@ typedef struct cpu {
 
     bool intr_line;                  // INTR pin level
     bool nmi_pending;
-    bool nmi_masked;                 // set on NMI delivery until IRET [i386 §9.2.1 p.154]
-    u8   inhibit_interrupts;         // one-instruction shadow after MOV/POP SS and STI [i386 §9.2.4 p.154]
+    bool nmi_masked;                 // set on NMI delivery until IRET
+    u8   inhibit_interrupts;         // one-instruction shadow after MOV/POP SS and STI
     X86Insn cur;                     // instruction being executed
     jmp_buf exc_jmp;                 // longjmp target for cpu_raise_exception()
     bool exc_jmp_valid;
@@ -149,7 +144,7 @@ typedef struct cpu {
 } CPU;
 
 int cpu_init(CPU *cpu, const CPUModel *model, PhysicalMemory *mem, IOBus *io, const CPUHooks *hooks);
-void cpu_reset(CPU *cpu);                      /* [i386 §10.1] + model-specific values */
+void cpu_reset(CPU *cpu);                      /* architectural reset + model-specific values */
 /* Execute one instruction (or deliver one pending event). Returns cycles consumed. */
 u32 cpu_step(CPU *cpu);
 void cpu_set_intr(CPU *cpu, bool level);
@@ -159,9 +154,9 @@ enum cpu_mode cpu_current_mode(const CPU *cpu);
 u8 cpu_get_cpl(const CPU *cpu);
 void cpu_set_cpl(CPU *cpu, u8 cpl);
 bool cpu_is_user_mode(const CPU *cpu);         /* CPL == 3, for paging U/S checks */
-u8 cpu_default_opsize(const CPU *cpu);         /* 2 or 4 from CS.D [i386 §17.1.1 p.239] */
+u8 cpu_default_opsize(const CPU *cpu);         /* 2 or 4 from CS.D */
 u8 cpu_default_addrsize(const CPU *cpu);
-u8 cpu_stack_addrsize(const CPU *cpu);         /* from SS.B [i386 §17.1.3 p.240] */
+u8 cpu_stack_addrsize(const CPU *cpu);         /* from SS.B */
 void cpu_write_cr0(CPU *cpu, u32 value);       /* mode switch, paging on/off, reserved-bit policy */
 void cpu_write_cr3(CPU *cpu, u32 value);
 void cpu_write_cr4(CPU *cpu, u32 value);

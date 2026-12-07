@@ -1,7 +1,7 @@
 /********************************************* Logical Operations *********************************************
  * @file exec_logic.c
  * @author Lubrin, Clarence, U.
- * @details Logical, bit test/scan, shift, rotate, SETcc and TEST handlers [i386 §3.4 p.54-65; Ch.17].
+ * @details Logical, bit test/scan, shift, rotate, SETcc and TEST handlers.
  */
 #include "cpu/cpu.h"
 #include "cpu/exec.h"

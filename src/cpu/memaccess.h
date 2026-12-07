@@ -3,10 +3,9 @@
  * @author Lubrin, Clarence, U.
  * @details Logical, linear and stack memory access from the CPU core.
  *
- * Pipeline [i386 Fig 5-1 p.91]: selector:offset → limit/type check on the cached descriptor → linear →
- * (paging) → physical. Ref: [i386 §6.3.1.2 p.110 limit checking incl. expand-down];
- * [i386 §17.1.3 p.240; SDM 1 §6.2.3 p.161] stack address size from SS.B; [i386 §14.1 p.207] real-mode wrap faults;
- * [i386 §14.7 item 7 p.212] operand crossing offset 0/65535 → #GP (data) / #SS (stack).
+ * Pipeline: selector:offset → limit/type check on the cached descriptor → linear →
+ * (paging) → physical. Covers limit checking incl. expand-down, stack address size from SS.B,
+ * real-mode wrap faults, and operands crossing offset 0/65535 → #GP (data) / #SS (stack).
  */
 #ifndef open386_CPU_MEMACCESS_H
 #define open386_CPU_MEMACCESS_H

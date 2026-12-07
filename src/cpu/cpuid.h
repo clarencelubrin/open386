@@ -3,7 +3,6 @@
  * @author Lubrin, Clarence, U.
  * @details CPUID (IA-32 extension, gated by CPUF_CPUID).
  *
- * @cite [SDM 1 Ch.21 p.441; §21.3 p.446 leaves]; [SDM 2A CPUID]; [SDM 3B §25.13 Table 25-1 note 2 p.4127].
  * ICS-OS queries leaves 0, 1, 80000002h-80000004h (ics-os/ics-os/kernel/hardware/hardware.c:84-121).
  */
 #ifndef open386_CPU_CPUID_H
@@ -17,7 +16,7 @@
 #define CPUID_VENDOR_INTEL_EDX 0x49656E69u /* "ineI" */
 #define CPUID_VENDOR_INTEL_ECX 0x6C65746Eu /* "ntel" */
 
-/* Leaf 1 EDX feature bits (subset relevant to this project). [SDM 1 §21.3 "Feature Information"] */
+/* Leaf 1 EDX feature bits (subset relevant to this project). */
 #define CPUID_1_EDX_FPU  (1u << 0)
 #define CPUID_1_EDX_VME  (1u << 1)
 #define CPUID_1_EDX_DE   (1u << 2)

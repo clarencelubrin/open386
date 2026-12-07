@@ -2,7 +2,6 @@
  * @file decode.c
  * @author Lubrin, Clarence, U.
  * @details Instruction decoder.
- *          Ref: [i386 §17.2 p.240-246, Tables 17-2/17-3/17-4]; [SDM 2A §2.1 Tables 2-1/2-2/2-3]; [i386 §14.7 item 6 p.211].
  *
  * Operand-Size and Address-size attributes
  * - 16-bit addresses imply both the use of 16-bit displacement in the instruction and 16-bit offset.
