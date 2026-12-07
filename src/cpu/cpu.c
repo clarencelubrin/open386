@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "cpu/cpu.h"
+#include "cpu/exec.h"
 
 const char *const x86_gpr_names32[REG_GPR_COUNT] = {"EAX", "ECX", "EDX", "EBX", "ESP", "EBP", "ESI", "EDI"};
 const char *const x86_gpr_names16[REG_GPR_COUNT] = {"AX", "CX", "DX", "BX", "SP", "BP", "SI", "DI"};
@@ -34,6 +35,7 @@ int cpu_init(CPU *cpu, const CPUModel *model, PhysicalMemory *mem, IOBus *io, co
     cpu->io    = io;
     cpu->hooks = *hooks;
     cpu_reset(cpu);
+    exec_tables_init();
     return 0; 
 }
 /* Reset the cpu state */
