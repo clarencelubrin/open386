@@ -82,9 +82,35 @@
 static const u8 rm_16bit_base_encoding[REG_GPR_COUNT]  = {REG_EBX, REG_EBX, REG_EBP, REG_EBP, REG_ESI, REG_EDI, REG_EBP, REG_EBX};
 static const u8 rm_16bit_index_encoding[REG_GPR_COUNT] = {REG_ESI, REG_EDI, REG_ESI, REG_EDI, REG_NONE, REG_NONE, REG_NONE, REG_NONE};
 
+// These are set in the decode_from_bytes function
+// Used for buffered mode (no cpu-mode for testing)
+static const u8 *src_bytes;
+static size_t src_len;
+static jmp_buf src_fail;
+
+/* Handle #vector exception for non buffered mode. Longjmp to src_fail for buffered mode */
+static void decode_fail(CPU *cpu, enum x86_exception vector) {
+    if(cpu != NULL) cpu_raise_exception(cpu, vector, 0);
+    else            longjmp(src_fail, 1);
+}
+
 static u32 decode_fetch(CPU *cpu, X86Insn *insn, u8 size) {
-    if((insn->len + size) > 15) cpu_raise_exception(cpu, EXC_GP, 0);
-    u32 b = 0;
+    if((insn->len + size) > 15) decode_fail(cpu, EXC_GP);
+    // buffered mode when cpu is NULL
+    // this is used for decode_from_bytes function in order to
+    // decode from raw bytes without cpu struct
+    u32 b = 0, temp_byte = 0;
+    if(cpu == NULL) {
+        if((insn->len + size) > src_len) decode_fail(cpu, EXC_GP);
+        // Read size bytes from src_bytes[len...]
+        for(u8 i=0; i<size; i++) {
+            temp_byte = src_bytes[insn->len];
+            b |= (u32) temp_byte << (8*i);
+            insn->bytes[insn->len] = temp_byte;
+            insn->len += 1;
+        }
+        return b;
+    }
     switch(size) {
         case SIZE_BYTE:     b |= cpu_fetch8(cpu); break;
         case SIZE_WORD:     b |= cpu_fetch16(cpu); break;
@@ -150,7 +176,7 @@ static bool entry_has_spec(X86Insn *insn, u8 spec) {
         if(insn->entry->operands[i] == spec) return true;
     return false;
 }
-void decode_instruction(CPU *cpu, X86Insn *insn) {
+void decode_core(CPU *cpu, X86Insn *insn, u8 opsize_init, u8 addrsize_init) {
     // Reset previous instruction values
     insn->len = 0;
     insn->prefixes = 0;
@@ -163,8 +189,8 @@ void decode_instruction(CPU *cpu, X86Insn *insn) {
     // Set defaults
     insn->seg_override = SEG_NONE;
     // Sizes from cpu_default_opsize/cpu_default_addrsize
-    insn->opsize = cpu_default_opsize(cpu);
-    insn->addrsize = cpu_default_addrsize(cpu);
+    insn->opsize = opsize_init;
+    insn->addrsize = addrsize_init;
     // Prefix loop
     insn->prefix_count = 0;
     u8 current_byte = decode_fetch(cpu, insn, SIZE_BYTE);
@@ -224,13 +250,17 @@ void decode_instruction(CPU *cpu, X86Insn *insn) {
     }
     // If the entry has OPF_INVALID -> #UD. 
     if(insn->entry->flags & OPF_INVALID)
-        cpu_raise_exception(cpu, EXC_UD, 0);
+        decode_fail(cpu, EXC_UD);
     // If PFX_LOCK is set and the entry is not OPF_LOCKABLE, or mod == 3 -> #UD.
     if(insn->prefixes & PFX_LOCK)
         if(!(insn->entry->flags & OPF_LOCKABLE) || insn->modrm.mod == 3)
-            cpu_raise_exception(cpu, EXC_UD, 0);
+            decode_fail(cpu, EXC_UD);
 
     decode_operands(cpu, insn);
+}
+
+void decode_instruction(CPU *cpu, X86Insn *insn) {
+    decode_core(cpu, insn, cpu_default_opsize(cpu), cpu_default_addrsize(cpu));
 }
 
 u32 decode_effective_address(CPU *cpu, const X86Insn *insn) {
@@ -349,7 +379,7 @@ void decode_operands(CPU *cpu, X86Insn *insn) {
                         ops->reg = insn->modrm.rm;
                     } else {
                     // For OPS_M* specs, it is memory only
-                        cpu_raise_exception(cpu, EXC_UD, 0);
+                        decode_fail(cpu, EXC_UD);
                     }
                     break;
                 } 
@@ -528,6 +558,12 @@ void decode_operands(CPU *cpu, X86Insn *insn) {
     }
 }
 int decode_from_bytes(const u8 *bytes, size_t len, u32 eip, bool opsize32, bool addrsize32, X86Insn *insn) {
-    O386_STUB_TODO(M1);
-    return -1;
+    src_bytes = bytes;
+    src_len = len;
+    insn->start_eip = eip;
+
+    if(setjmp(src_fail) != 0) return -1;
+    decode_core(NULL, insn, opsize32 ? 4 : 2, addrsize32 ? 4 : 2);
+    
+    return insn->len;
 }
