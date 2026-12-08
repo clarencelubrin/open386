@@ -6,9 +6,13 @@
  */
 #include "test.h"
 #include "cpu/cpu.h"
+#include "cpu_fixture.h"
 
 TEST_CASE(step_with_no_exception_pending) {
-    TEST_SKIP(M1);
+    fixture_init(MEM_EXTENDED_BASE);
+    load_code(&cpu, 0x100, (u8[]){0x12}, 1);
+    cpu_step(&cpu);
+    fixture_destroy();
 }
 TEST_CASE(increment_eip_with_the_size_of_the_instruction) {
     TEST_SKIP(M1);

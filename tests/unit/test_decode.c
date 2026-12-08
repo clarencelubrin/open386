@@ -15,11 +15,6 @@
     .seg_override = SEG_NONE    \
 }
 
-static void load_code(CPU *cpu, u32 eip, u32 *bytes, u8 n) {
-    cpu->eip = eip;
-    for(u8 i=0; i<n; i++)
-        mem_write8(cpu->mem, eip+i, bytes[i]);
-}
 static void decode_operands_wrapper(CPU *cpu, void *args) {
     decode_operands(cpu, (X86Insn *) args);
 }
@@ -202,7 +197,7 @@ TEST_CASE(operands_immediates) {
     X86Insn insn = MAKE_INSN(&e, SIZE_WORD, SIZE_WORD);
     insn.modrm.mod = 3;
 
-    load_code(&cpu, 0, (u32[]){0xFE}, 1);
+    load_code(&cpu, 0, (u8[]){0xFE}, 1);
     decode_operands(&cpu, &insn);
     TEST_ASSERT_EQ_U32(insn.ops[1].kind, OPK_IMM);
     TEST_ASSERT_EQ_U32(insn.ops[1].imm, 0xFE);
@@ -213,7 +208,7 @@ TEST_CASE(operands_immediates) {
     insn = MAKE_INSN(&e, SIZE_WORD, SIZE_WORD);
     insn.modrm.mod = 3;
 
-    load_code(&cpu, 0, (u32[]){0x34, 0x12}, 2);
+    load_code(&cpu, 0, (u8[]){0x34, 0x12}, 2);
     decode_operands(&cpu, &insn);
     TEST_ASSERT_EQ_U32(insn.ops[1].kind, OPK_IMM);
     TEST_ASSERT_EQ_U32(insn.ops[1].imm, 0x1234);
@@ -223,7 +218,7 @@ TEST_CASE(operands_immediates) {
     insn = MAKE_INSN(&e, SIZE_DWORD, SIZE_DWORD);
     insn.modrm.mod = 3;
 
-    load_code(&cpu, 0, (u32[]){0x78, 0x56, 0x34, 0x12}, 4);
+    load_code(&cpu, 0, (u8[]){0x78, 0x56, 0x34, 0x12}, 4);
     decode_operands(&cpu, &insn);
     TEST_ASSERT_EQ_U32(insn.ops[1].kind, OPK_IMM);
     TEST_ASSERT_EQ_U32(insn.ops[1].imm, 0x12345678);
@@ -234,7 +229,7 @@ TEST_CASE(operands_immediates) {
     insn = MAKE_INSN(&e, SIZE_WORD, SIZE_WORD);
     insn.modrm.mod = 3;
 
-    load_code(&cpu, 0, (u32[]){0xFE}, 1);
+    load_code(&cpu, 0, (u8[]){0xFE}, 1);
     decode_operands(&cpu, &insn);
     TEST_ASSERT_EQ_U32(insn.ops[1].kind, OPK_IMM);
     TEST_ASSERT_EQ_U32(insn.ops[1].imm, 0xFFFE);
@@ -245,7 +240,7 @@ TEST_CASE(operands_immediates) {
     insn = MAKE_INSN(&e, SIZE_DWORD, SIZE_DWORD);
     insn.modrm.mod = 3;
 
-    load_code(&cpu, 0, (u32[]){0xFE}, 1);
+    load_code(&cpu, 0, (u8[]){0xFE}, 1);
     decode_operands(&cpu, &insn);
     TEST_ASSERT_EQ_U32(insn.ops[1].kind, OPK_IMM);
     TEST_ASSERT_EQ_U32(insn.ops[1].imm, 0xFFFFFFFE);
@@ -254,7 +249,7 @@ TEST_CASE(operands_immediates) {
     insn = MAKE_INSN(&e, SIZE_WORD, SIZE_WORD);
     insn.modrm.mod = 3;
 
-    load_code(&cpu, 0, (u32[]){0x7F}, 1);
+    load_code(&cpu, 0, (u8[]){0x7F}, 1);
     decode_operands(&cpu, &insn);
     TEST_ASSERT_EQ_U32(insn.ops[1].kind, OPK_IMM);
     TEST_ASSERT_EQ_U32(insn.ops[1].imm, 0x007F);
@@ -263,7 +258,7 @@ TEST_CASE(operands_immediates) {
     e = (OpcodeEntry) {.operands = {OPS_Iw, OPS_Ib, OPS_NONE}};
     insn = MAKE_INSN(&e, SIZE_WORD, SIZE_WORD);
 
-    load_code(&cpu, 0, (u32[]){0x10, 0x00, 0x02}, 3);
+    load_code(&cpu, 0, (u8[]){0x10, 0x00, 0x02}, 3);
     decode_operands(&cpu, &insn);
     TEST_ASSERT_EQ_U32(insn.imm, 0x10);
     TEST_ASSERT_EQ_U32(insn.imm2, 2);
@@ -276,7 +271,7 @@ TEST_CASE(operands_relative_and_far) {
     OpcodeEntry e = {.operands = {OPS_Jb, OPS_NONE}};
     X86Insn insn = MAKE_INSN(&e, SIZE_WORD, SIZE_WORD);
 
-    load_code(&cpu, 0, (u32[]){0xFE}, 1);
+    load_code(&cpu, 0, (u8[]){0xFE}, 1);
     decode_operands(&cpu, &insn);
     TEST_ASSERT_EQ_U32(insn.ops[0].kind, OPK_REL);
     TEST_ASSERT_EQ_U32(insn.ops[0].imm, 0xFFFFFFFE);
@@ -285,7 +280,7 @@ TEST_CASE(operands_relative_and_far) {
 
     insn = MAKE_INSN(&e, SIZE_WORD, SIZE_WORD);
 
-    load_code(&cpu, 0, (u32[]){0x7F}, 1);
+    load_code(&cpu, 0, (u8[]){0x7F}, 1);
     decode_operands(&cpu, &insn);
     TEST_ASSERT_EQ_U32(insn.ops[0].kind, OPK_REL);
     TEST_ASSERT_EQ_U32(insn.ops[0].imm, 0x0000007F);
@@ -295,7 +290,7 @@ TEST_CASE(operands_relative_and_far) {
     e = (OpcodeEntry) {.operands = {OPS_Jv, OPS_NONE}};
     insn = MAKE_INSN(&e, SIZE_WORD, SIZE_WORD);
 
-    load_code(&cpu, 0, (u32[]){0xFD, 0xFF}, 2);
+    load_code(&cpu, 0, (u8[]){0xFD, 0xFF}, 2);
     decode_operands(&cpu, &insn);
     TEST_ASSERT_EQ_U32(insn.ops[0].kind, OPK_REL);
     TEST_ASSERT_EQ_U32(insn.ops[0].imm, 0xFFFFFFFD);
@@ -305,7 +300,7 @@ TEST_CASE(operands_relative_and_far) {
     e = (OpcodeEntry) {.operands = {OPS_Ap, OPS_NONE}};
     insn = MAKE_INSN(&e, SIZE_WORD, SIZE_WORD);
 
-    load_code(&cpu, 0, (u32[]){0x34, 0x12, 0x00, 0x20}, 4);
+    load_code(&cpu, 0, (u8[]){0x34, 0x12, 0x00, 0x20}, 4);
     decode_operands(&cpu, &insn);
     TEST_ASSERT_EQ_U32(insn.ops[0].kind, OPK_FAR_PTR);
     TEST_ASSERT_EQ_U32(insn.ops[0].imm, 0x1234);
@@ -316,7 +311,7 @@ TEST_CASE(operands_relative_and_far) {
 
     insn = MAKE_INSN(&e, SIZE_DWORD, SIZE_DWORD);
 
-    load_code(&cpu, 0, (u32[]){0x78, 0x56, 0x34, 0x12, 0x00, 0x20}, 6);
+    load_code(&cpu, 0, (u8[]){0x78, 0x56, 0x34, 0x12, 0x00, 0x20}, 6);
     decode_operands(&cpu, &insn);
     TEST_ASSERT_EQ_U32(insn.ops[0].kind, OPK_FAR_PTR);
     TEST_ASSERT_EQ_U32(insn.ops[0].imm, 0x12345678);
@@ -330,7 +325,7 @@ TEST_CASE(operands_moffs_and_fixed) {
     OpcodeEntry e = {.operands = {OPS_eAX, OPS_Ov, OPS_NONE}};
     X86Insn insn = MAKE_INSN(&e, SIZE_WORD, SIZE_WORD);
 
-    load_code(&cpu, 0, (u32[]){0x34, 0x12}, 2);
+    load_code(&cpu, 0, (u8[]){0x34, 0x12}, 2);
     decode_operands(&cpu, &insn);
     TEST_ASSERT_EQ_U32(insn.ops[0].kind, OPK_REG);
     TEST_ASSERT_EQ_U32(insn.ops[0].reg, 0);
@@ -347,7 +342,7 @@ TEST_CASE(operands_moffs_and_fixed) {
     e = (OpcodeEntry) {.operands = {OPS_AL, OPS_Ob, OPS_NONE}};
     insn = MAKE_INSN(&e, SIZE_WORD, SIZE_WORD);
 
-    load_code(&cpu, 0, (u32[]){0x34, 0x12}, 2);
+    load_code(&cpu, 0, (u8[]){0x34, 0x12}, 2);
     decode_operands(&cpu, &insn);
     TEST_ASSERT_EQ_U32(insn.ops[1].kind, OPK_MOFFS);
     TEST_ASSERT_EQ_U32(insn.ops[1].ea, 0x1234);
@@ -431,31 +426,31 @@ TEST_CASE(prefix_66_67_toggle_sizes) {
     X86Insn insn = MAKE_INSN(NULL, SIZE_WORD, SIZE_WORD);
     set_distinct_regs(&cpu, 0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000, 0x7000, 0x8000);
     
-    load_code(&cpu, 0, (u32[]){0xB8, 0x34, 0x12}, 3);
+    load_code(&cpu, 0, (u8[]){0xB8, 0x34, 0x12}, 3);
     exception_wrapper(decode_instruction_wrapper, (void*) &insn);
     TEST_ASSERT_EQ_U32(insn.opsize, 2);
     TEST_ASSERT_EQ_U32(insn.len, 3);
     TEST_ASSERT_EQ_U32(insn.imm, 0x1234);
 
-    load_code(&cpu, 0, (u32[]){0x66, 0xB8, 0x78, 0x56, 0x34, 0x12}, 6);
+    load_code(&cpu, 0, (u8[]){0x66, 0xB8, 0x78, 0x56, 0x34, 0x12}, 6);
     exception_wrapper(decode_instruction_wrapper, (void*) &insn);
     TEST_ASSERT_EQ_U32(insn.opsize, 4);
     TEST_ASSERT_EQ_U32(insn.len, 6);
     TEST_ASSERT_EQ_U32(insn.imm, 0x12345678);
 
-    load_code(&cpu, 0, (u32[]){0x67, 0x8B, 0x00}, 3);
+    load_code(&cpu, 0, (u8[]){0x67, 0x8B, 0x00}, 3);
     exception_wrapper(decode_instruction_wrapper, (void*) &insn);
     TEST_ASSERT_EQ_U32(insn.addrsize, 4);
     TEST_ASSERT_EQ_U32(insn.len, 3);
     TEST_ASSERT_EQ_U32(insn.ops[1].ea, cpu.gpr[REG_EAX]); // memory with base EAX
 
-    load_code(&cpu, 0, (u32[]){0x8B, 0x00}, 2);
+    load_code(&cpu, 0, (u8[]){0x8B, 0x00}, 2);
     exception_wrapper(decode_instruction_wrapper, (void*) &insn);
     TEST_ASSERT_EQ_U32(insn.addrsize, 2);
     TEST_ASSERT_EQ_U32(insn.len, 2);
     TEST_ASSERT_EQ_U32(insn.ops[1].ea, cpu.gpr[REG_EBX]+cpu.gpr[REG_ESI]); // memory [BX+SI]
 
-    load_code(&cpu, 0, (u32[]){0x66, 0x66, 0xB8, 0x78, 0x56, 0x34, 0x12}, 7);
+    load_code(&cpu, 0, (u8[]){0x66, 0x66, 0xB8, 0x78, 0x56, 0x34, 0x12}, 7);
     exception_wrapper(decode_instruction_wrapper, (void*) &insn);
     TEST_ASSERT_EQ_U32(insn.opsize, 4);
     TEST_ASSERT_EQ_U32(insn.len, 7);
@@ -468,12 +463,12 @@ TEST_CASE(sixteen_bytes_of_prefixes_raise_gp) {
     X86Insn insn = MAKE_INSN(NULL, SIZE_WORD, SIZE_WORD);
     set_distinct_regs(&cpu, 0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000, 0x7000, 0x8000);
     
-    load_code(&cpu, 0, (u32[]){0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x90}, 15);
+    load_code(&cpu, 0, (u8[]){0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x90}, 15);
     RaisedException exc = exception_wrapper(decode_instruction_wrapper, (void*) &insn);
     TEST_ASSERT(!exc.raised);
     TEST_ASSERT_EQ_U32(insn.len, 15);
     
-    load_code(&cpu, 0, (u32[]){0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x90}, 15);
+    load_code(&cpu, 0, (u8[]){0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x90}, 15);
     exc = exception_wrapper(decode_instruction_wrapper, (void*) &insn);
     TEST_ASSERT(exc.raised);
     TEST_ASSERT(exc.error_code == 0);
@@ -487,9 +482,9 @@ TEST_CASE(reserved_opcode_82_aliases_80) {
     X86Insn insn2 = MAKE_INSN(NULL, SIZE_WORD, SIZE_WORD);
     set_distinct_regs(&cpu, 0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000, 0x7000, 0x8000);
     
-    load_code(&cpu, 0x10, (u32[]){0x80, 0xC0, 0x05}, 3);
+    load_code(&cpu, 0x10, (u8[]){0x80, 0xC0, 0x05}, 3);
     exception_wrapper(decode_instruction_wrapper, (void*) &insn);
-    load_code(&cpu, 0x20, (u32[]){0x82, 0xC0, 0x05}, 3);
+    load_code(&cpu, 0x20, (u8[]){0x82, 0xC0, 0x05}, 3);
     exception_wrapper(decode_instruction_wrapper, (void*) &insn2);
     
     TEST_ASSERT_EQ_U32(insn.ops[0].kind, insn2.ops[0].kind);
@@ -511,23 +506,23 @@ TEST_CASE(lock_on_non_lockable_form_raises_ud) {
     X86Insn insn = MAKE_INSN(NULL, SIZE_WORD, SIZE_WORD);
     set_distinct_regs(&cpu, 0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000, 0x7000, 0x8000);
     
-    load_code(&cpu, 0, (u32[]){0xF0, 0x01, 0x00}, 3);
+    load_code(&cpu, 0, (u8[]){0xF0, 0x01, 0x00}, 3);
     RaisedException exc = exception_wrapper(decode_instruction_wrapper, (void*) &insn);
     TEST_ASSERT(!exc.raised);
     
-    load_code(&cpu, 0, (u32[]){0xF0, 0x01, 0xC0}, 3);
+    load_code(&cpu, 0, (u8[]){0xF0, 0x01, 0xC0}, 3);
     exc = exception_wrapper(decode_instruction_wrapper, (void*) &insn);
     TEST_ASSERT(exc.raised);
     TEST_ASSERT(exc.error_code == 0);
     TEST_ASSERT(exc.vector == EXC_UD);
 
-    load_code(&cpu, 0, (u32[]){0xF0, 0x89, 0x00}, 3);
+    load_code(&cpu, 0, (u8[]){0xF0, 0x89, 0x00}, 3);
     exc = exception_wrapper(decode_instruction_wrapper, (void*) &insn);
     TEST_ASSERT(exc.raised);
     TEST_ASSERT(exc.error_code == 0);
     TEST_ASSERT(exc.vector == EXC_UD);
 
-    load_code(&cpu, 0, (u32[]){0xF0, 0x90}, 3);
+    load_code(&cpu, 0, (u8[]){0xF0, 0x90}, 3);
     exc = exception_wrapper(decode_instruction_wrapper, (void*) &insn);
     TEST_ASSERT(exc.raised);
     TEST_ASSERT(exc.error_code == 0);

@@ -73,4 +73,10 @@ __attribute__((unused)) static RaisedException exception_wrapper(void fn(CPU *, 
         };                     
     }
 }
+
+__attribute__((unused)) static void load_code(CPU *cpu, u32 eip, u8 *bytes, u8 n) {
+    cpu->eip = eip;
+    for(u8 i=0; i<n; i++)
+        mem_write8(cpu->mem, eip+i, bytes[i]);
+}
 #endif
