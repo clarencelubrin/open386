@@ -134,7 +134,8 @@ void flags_set(CPU *cpu, u32 flag_bit, bool value) {
 }
 bool cpu_test_condition(CPU *cpu, enum x86_cond cond) {
     flags_materialize(cpu); // materialize once
-    u32 r = 0, eflags = cpu->eflags;
+    bool r = false;
+    u32 eflags = cpu->eflags;
     bool of = (eflags & EFLAGS_OF) != 0;
     bool cf = (eflags & EFLAGS_CF) != 0;
     bool zf = (eflags & EFLAGS_ZF) != 0;
