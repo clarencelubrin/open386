@@ -134,7 +134,24 @@ TEST_CASE(cpu_shutdown_returns_zero) {
     TEST_ASSERT_EQ_U32(cpu_step(&cpu), 0);
     fixture_destroy();
 }
+TEST_CASE(cpu_whole_step_for_mov_instruction) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_code(&cpu, 0x100, (u8[]){0xB8, 0x34, 0x12}, 3);
+    cpu_set_reg(&cpu, REG_EAX, SIZE_DWORD, 0xAAAAAAAA);
 
+    TEST_ASSERT_EQ_U32(cpu_step(&cpu), 1);
+    TEST_ASSERT_EQ_U32(cpu.eip, 0x103);
+    TEST_ASSERT_EQ_U32(cpu_get_reg(&cpu, REG_EAX, SIZE_DWORD), 0xAAAA1234);
+
+    load_code(&cpu, 0x100, (u8[]){0x66, 0xB8, 0x78, 0x56, 0x34, 0x12}, 6);
+    cpu_set_reg(&cpu, REG_EAX, SIZE_DWORD, 0xAAAAAAAA);
+
+    TEST_ASSERT_EQ_U32(cpu_step(&cpu), 1);
+    TEST_ASSERT_EQ_U32(cpu.eip, 0x106);
+    TEST_ASSERT_EQ_U32(cpu_get_reg(&cpu, REG_EAX, SIZE_DWORD), 0x12345678);
+
+    fixture_destroy();
+}
 TEST_MAIN_BEGIN("cpu step")
 TEST_RUN(step_with_no_exception_pending);
 TEST_RUN(increment_eip_with_the_size_of_the_instruction);
@@ -144,4 +161,5 @@ TEST_RUN(vector_13_taken_pushed_ip_on_immediate);
 TEST_RUN(vector_6_raise_exception);
 TEST_RUN(cpu_halted_retain_eip_on_the_same_ptr);
 TEST_RUN(cpu_shutdown_returns_zero);
+TEST_RUN(cpu_whole_step_for_mov_instruction);
 TEST_MAIN_END()

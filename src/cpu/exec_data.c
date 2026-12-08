@@ -7,13 +7,14 @@
 #include "cpu/exec.h"
 
 void op_mov(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
+    u32 value = exec_read_operand(cpu, insn, &insn->ops[1]);    // get value from source
+    exec_write_operand(cpu, insn, &insn->ops[0], value);        // write to dest
 }
 void op_mov_sreg(CPU *cpu, X86Insn *insn) {
     O386_STUB_TODO(M1);
 }
 void op_mov_moffs(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
+    op_mov(cpu, insn);
 }
 void op_xchg(CPU *cpu, X86Insn *insn) {
     O386_STUB_TODO(M1);
