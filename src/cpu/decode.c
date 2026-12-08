@@ -264,6 +264,7 @@ void decode_instruction(CPU *cpu, X86Insn *insn) {
 }
 
 u32 decode_effective_address(CPU *cpu, const X86Insn *insn) {
+    if(cpu == NULL) return 0;
     u32 base = 0, index = 0, ea = 0;
     // branch on the address size first
     if(insn->addrsize == SIZE_WORD) {                                                   // 16-bits addressing mode

@@ -535,7 +535,26 @@ TEST_CASE(lock_on_non_lockable_form_raises_ud) {
 
     fixture_destroy();
 }
+TEST_CASE(decode_from_bytes_buffered_mode) {
+    X86Insn insn = MAKE_INSN(NULL, SIZE_WORD, SIZE_WORD);
+    TEST_ASSERT_EQ_U32(decode_from_bytes((u8[]) {0xB8, 0x34, 0x12}, 3, 0, false, false, &insn), 3);
+    TEST_ASSERT_EQ_U32(insn.imm, 0x1234);
 
+    insn = MAKE_INSN(NULL, SIZE_WORD, SIZE_WORD);
+    TEST_ASSERT_EQ_U32(decode_from_bytes((u8[]) {0xB8, 0x78, 0x56, 0x34, 0x12}, 5, 0, true, false, &insn), 5);
+    TEST_ASSERT_EQ_U32(insn.imm, 0x12345678);
+
+    insn = MAKE_INSN(NULL, SIZE_WORD, SIZE_WORD);
+    TEST_ASSERT_EQ_U32(decode_from_bytes((u8[]) {0xB8, 0x34}, 2, 0, false, false, &insn), -1);
+
+    insn = MAKE_INSN(NULL, SIZE_WORD, SIZE_WORD);
+    TEST_ASSERT_EQ_U32(decode_from_bytes((u8[]) {0xD6}, 1, 0, false, false, &insn), -1);
+
+    insn = MAKE_INSN(NULL, SIZE_WORD, SIZE_WORD);
+    TEST_ASSERT_EQ_U32(decode_from_bytes((u8[]) {0x8B, 0x46, 0xFE}, 3, 0, false, false, &insn), 3);
+    TEST_ASSERT_EQ_U32(insn.disp, 0xFFFFFFFE);
+    TEST_ASSERT_EQ_U32(insn.ops[1].ea, 0);
+}
 TEST_MAIN_BEGIN("decode")
 TEST_RUN(modrm_16bit_forms_match_table_17_2);
 TEST_RUN(modrm_32bit_forms_match_table_17_3);
@@ -550,4 +569,5 @@ TEST_RUN(prefix_66_67_toggle_sizes);
 TEST_RUN(sixteen_bytes_of_prefixes_raise_gp);
 TEST_RUN(reserved_opcode_82_aliases_80);
 TEST_RUN(lock_on_non_lockable_form_raises_ud);
+TEST_RUN(decode_from_bytes_buffered_mode);
 TEST_MAIN_END()
