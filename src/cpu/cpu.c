@@ -93,7 +93,6 @@ void cpu_reset(CPU *cpu) {
     cpu->cpl = 0;
 
     // TODO: TLB Flush, for paging
-
 }
 u32 cpu_step(CPU *cpu) {
     if(cpu->shutdown) return 0;
@@ -104,10 +103,13 @@ u32 cpu_step(CPU *cpu) {
     // call setjmp and branch on the result
     if(setjmp(cpu->exc_jmp) == 0) {  // Normal path
         cpu->exc_jmp_valid  = true;  // Set exc_jump_valid
-        // Fetch
-        // Decode the instruction at CS:EIP -> insn.len
-        // eip = start_eip + len            <- advance BEFORE execution
-        // Execute handler
+        if(!cpu->halted) {
+            // Decode the instruction at CS:EIP
+            // It implicitly increments eip via cpu_fetch8/16/32
+            decode_instruction(cpu, &cpu->cur);
+            // Execute handler
+            exec_instruction(cpu, &cpu->cur);
+        }
     } else {                         // Caught path (nonzero)
         switch(exception_class_of(cpu->exc.vector)) {   // Check exception_class_off(exc.vector)
             // If fault, set EIP back to cur.start_eip, restore whatever else step 1 snapshots

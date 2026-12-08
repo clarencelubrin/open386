@@ -7,11 +7,10 @@
 #include "cpu/exec.h"
 
 void op_nop(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
 }
 void op_wait(CPU *cpu, X86Insn *insn) {
     O386_STUB_TODO(M1);
 }
 void op_undefined(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
+    cpu_raise_exception(cpu, EXC_UD, 0);
 }
