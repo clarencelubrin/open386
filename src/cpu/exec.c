@@ -4,6 +4,7 @@
  * @details Executor entry and operand helpers.
  */
 #include "cpu/cpu.h"
+#include "cpu/memaccess.h"
 #include "cpu/exec.h"
 #include "util/log.h"
 
@@ -27,11 +28,66 @@ void exec_precheck(CPU *cpu, const X86Insn *insn) {
     // TODO: OPF_PRIVILEGED, OPF_IOPL_SENSITIVE, OPF_V86_SENSITIVE: protected-mode work, later
 }
 u32 exec_read_operand(CPU *cpu, const X86Insn *insn, const Operand *op) {
-    O386_STUB_TODO(M1);
-    return 0;
+    if(op->size != 1 && op->size != 2 && op->size != 4) {
+        LOG(LOG_ERROR, LOGC_CPU, "invalid exec size operand size %d for %s opcode %d", op->size, insn->entry->mnemonic, insn->opcode); 
+        abort();
+    }
+    switch(op->kind) {
+        case OPK_REG:
+            return cpu_get_reg(cpu, op->reg, op->size);
+        case OPK_REG8:
+            return cpu_get_reg(cpu, op->reg, SIZE_BYTE);
+        case OPK_MEM:
+        case OPK_MOFFS:
+            return cpu_read(cpu, op->seg, op->ea, op->size);
+        case OPK_IMM:
+        case OPK_REL:
+            return op->imm;
+        case OPK_SREG:
+            return cpu->seg[op->reg].selector;
+        case OPK_CREG:
+        case OPK_DREG:
+        case OPK_TREG:
+        case OPK_FAR_PTR:
+        case OPK_STRING: {
+            LOG(LOG_ERROR, LOGC_CPU, "invalid exec read operand %d for %s opcode %d", op->kind, insn->entry->mnemonic, insn->opcode); 
+            abort();
+        }
+        default: {
+            LOG(LOG_ERROR, LOGC_CPU, "unknown exec read operand %d for %s opcode %d", op->kind, insn->entry->mnemonic, insn->opcode); 
+            abort();
+        }
+    }
 }
 void exec_write_operand(CPU *cpu, const X86Insn *insn, const Operand *op, u32 value) {
-    O386_STUB_TODO(M1);
+    if(op->size != 1 && op->size != 2 && op->size != 4) {
+        LOG(LOG_ERROR, LOGC_CPU, "invalid exec write operand size %d for %s opcode %d", op->size, insn->entry->mnemonic, insn->opcode); 
+        abort();
+    }
+    switch(op->kind) {
+        case OPK_REG:
+            cpu_set_reg(cpu, op->reg, op->size, value & exec_size_mask(op->size)); break;
+        case OPK_REG8:
+            cpu_set_reg(cpu, op->reg, SIZE_BYTE, value & exec_size_mask(op->size)); break;
+        case OPK_MEM:
+        case OPK_MOFFS:
+            cpu_write(cpu, op->seg, op->ea, op->size, value & exec_size_mask(op->size)); break;
+        case OPK_IMM:
+        case OPK_REL:
+        case OPK_SREG:
+        case OPK_CREG:
+        case OPK_DREG:
+        case OPK_TREG:
+        case OPK_FAR_PTR:
+        case OPK_STRING: {
+            LOG(LOG_ERROR, LOGC_CPU, "invalid exec write operand %d for %s opcode %d", op->kind, insn->entry->mnemonic, insn->opcode); 
+            abort();
+        }
+        default: {
+            LOG(LOG_ERROR, LOGC_CPU, "unknown exec read operand %d for %s opcode %d", op->kind, insn->entry->mnemonic, insn->opcode); 
+            abort();
+        }
+    }
 }
 u32 exec_sign_extend(u32 value, u8 from_size, u8 to_size) {
     s32 result = 0;

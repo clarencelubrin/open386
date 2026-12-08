@@ -11,8 +11,7 @@
 #include "test.h"
 #include "io/ioport.h"
 
-/* ---- recording device double ---------------------------------------------------------------- */
-
+/* recording device double */
 #define CALL_MAX 8
 
 typedef struct {
@@ -58,7 +57,7 @@ static void setup(void) {
     TEST_ASSERT(iobus_register(&bus, 0x62, 2, rec_read, rec_write, &dev_b, "B") == 0);
 }
 
-/* ---- registration ---------------------------------------------------------------------------- */
+/* registration */
 
 TEST_CASE(register_rejects_overlap_bad_range_and_null_callbacks) {
     setup();
@@ -88,7 +87,7 @@ TEST_CASE(unregister_returns_ports_to_unclaimed) {
     TEST_ASSERT_EQ_U32(ncalls, 0);
 }
 
-/* ---- single-owner accesses ------------------------------------------------------------------- */
+/* single-owner accesses- */
 
 TEST_CASE(byte_read_forwards_one_size_1_call) {
     setup();
@@ -127,7 +126,7 @@ TEST_CASE(write_masks_value_to_access_size) {
     TEST_ASSERT_EQ_U32(calls[1].size, 2);
 }
 
-/* ---- split accesses -------------------------------------------------------------------------- */
+/* split accesses */
 
 TEST_CASE(word_spanning_two_devices_splits_into_byte_calls) {
     setup();
@@ -146,7 +145,7 @@ TEST_CASE(word_spanning_two_devices_splits_into_byte_calls) {
     TEST_ASSERT(calls[3].value == 0x12);
 }
 
-/* ---- unclaimed and edge cases ---------------------------------------------------------------- */
+/* unclaimed and edge cases */
 
 TEST_CASE(word_with_one_unclaimed_byte_reads_all_ones_and_calls_nothing) {
     setup();
