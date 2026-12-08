@@ -73,10 +73,18 @@ __attribute__((unused)) static RaisedException exception_wrapper(void fn(CPU *, 
         };                     
     }
 }
+/* Shared common function used across unit tests */
 
+/* Load code to memory starting on eip with n bytes. */
 __attribute__((unused)) static void load_code(CPU *cpu, u32 eip, u8 *bytes, u8 n) {
     cpu->eip = eip;
     for(u8 i=0; i<n; i++)
         mem_write8(cpu->mem, eip+i, bytes[i]);
+}
+/* Write ivt entry to ivt table */
+__attribute__((unused)) static void write_ivt_entry(CPU *cpu, u32 segment, u32 offset, u8 vector) {
+    u32 entry_address = cpu->idtr.base + vector * 4;
+    mem_write16(cpu->mem, entry_address,     offset);   // write to offset first
+    mem_write16(cpu->mem, entry_address+2,   segment);  // then write to segment
 }
 #endif

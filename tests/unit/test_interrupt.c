@@ -9,12 +9,6 @@
 #include "cpu/memaccess.h"
 #include "cpu_fixture.h"
 
-static void write_ivt_entry(CPU *cpu, u32 segment, u32 offset, u8 vector) {
-    u32 entry_address = cpu->idtr.base + vector * 4;
-    mem_write16(cpu->mem, entry_address,     offset);   // write to offset first
-    mem_write16(cpu->mem, entry_address+2,   segment);  // then write to segment
-}
-
 /* wrapper function for cpu_iret used for exception_wrapper func arg */
 static void cpu_iret_wrapper(CPU *cpu, void *_args) {
     u8 *opsize = (u8*) _args;
