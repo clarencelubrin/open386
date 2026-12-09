@@ -38,7 +38,7 @@ static void decompile_effective_address(X86Insn *insn, char *ea_str, size_t n) {
     if(insn->addrsize == SIZE_WORD) {
         if(insn->modrm.rm == 6 && insn->modrm.mod == 0) {
             if(insn->disp != 0) {
-                snprintf(ea_str, n, "%d", insn->disp & 0xFFFF);
+                snprintf(ea_str, n, "0x%X", insn->disp & 0xFFFF);
                 return;
             }
         }

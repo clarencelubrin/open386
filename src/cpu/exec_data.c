@@ -83,7 +83,7 @@ void op_cwd_cdq(CPU *cpu, X86Insn *insn) {
     // while for dword, EDX = 0xFFFFFFFF if EAX is negative, else 0
     u8 size = insn->opsize;
     u32 a = cpu_get_reg(cpu, REG_EAX, size);
-    u8 sign = 1 << (size*8 - 1);
+    u32 sign = 1u << (size*8 - 1);
     cpu_set_reg(cpu, REG_EDX, size, (a & sign) ? exec_size_mask(size) : 0);
 }
 void op_lea(CPU *cpu, X86Insn *insn) {
