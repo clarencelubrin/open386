@@ -81,11 +81,10 @@ void op_cbw_cwde(CPU *cpu, X86Insn *insn) {
 void op_cwd_cdq(CPU *cpu, X86Insn *insn) {
     // for opsize word, DX = 0xFFFF if AX is negative, else 0
     // while for dword, EDX = 0xFFFFFFFF if EAX is negative, else 0
-    u8 src_size = (insn->opsize == SIZE_WORD) ? SIZE_BYTE : SIZE_WORD;
-    u8 dest_size = insn->opsize;
-    u32 reg = cpu_get_reg(cpu, REG_EAX, src_size);
-    u32 v = ((s32) (reg & exec_size_mask(src_size)) < 0) ? exec_size_mask(dest_size) : 0;
-    cpu_set_reg(cpu, REG_EAX, dest_size, v);
+    u8 size = insn->opsize;
+    u32 a = cpu_get_reg(cpu, REG_EAX, size);
+    u8 sign = 1 << (size*8 - 1);
+    cpu_set_reg(cpu, REG_EDX, size, (a & sign) ? exec_size_mask(size) : 0);
 }
 void op_lea(CPU *cpu, X86Insn *insn) {
     exec_write_operand(cpu, insn, &insn->ops[0], insn->ops[1].ea);
