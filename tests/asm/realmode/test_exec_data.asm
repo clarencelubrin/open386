@@ -16,5 +16,4 @@
     xchg ax, bx
     CHECK(ax, 0x2222)
     CHECK(bx, 0x1111)
-
     TEST_END

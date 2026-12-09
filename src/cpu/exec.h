@@ -53,7 +53,27 @@ enum operand_spec {
     OPS_ES, OPS_CS, OPS_SS, OPS_DS, OPS_FS, OPS_GS,
     OPS_COUNT
 };
-
+enum operand_addr {
+    OPG_A,  // direct address
+    OPG_C,  // reg field of modr/m byte selects control register
+    OPG_D,  // reg field of mod/rm byte selects a debug register
+    OPG_E,  // modr/m follows the opcode and specifies the operand
+    OPG_F,  // flags register
+    OPG_G,  // reg field of the modr/m byte selects a general register
+    OPG_I,  // immediate data
+    OPG_J,  // instruction contains relative offset to be added to the instruction pointer
+    OPG_M,  // modr/m may refer only to memory
+    OPG_O,  // instruction has no modr/m byte. offset of the operand is coded as word or dword
+    OPG_R,  // mod filed of modr/m byte may refer only to general register
+    OPG_S,  // reg field of modr/m byte selects a segment register
+    OPG_T,  // reg field of modr/m byte selects a test register
+    OPG_X,  // memory addressed by DS:SI
+    OPG_Y,  // memory addressed by ES:DI
+    OPG_Z,
+    OPG_REG,    // register literal
+    OPG_SEG,    // segment 
+    OPG_NONE
+};
 enum opcode_group {
     GRP1_80 = 0, GRP1_81, GRP1_82, GRP1_83,              // ADD OR ADC SBB AND SUB XOR CMP
     GRP2_C0, GRP2_C1, GRP2_D0, GRP2_D1, GRP2_D2, GRP2_D3, // ROL ROR RCL RCR SHL SHR (SAL alias) SAR

@@ -51,6 +51,7 @@ enum operand_kind {
 };
 
 typedef struct operand {
+    char str[32];   // decompiled text, longest is "DWORD [EAX+EAX*8-0x80000000]" (28 + NUL)
     enum operand_kind kind;
     u8  size;     // bytes
     u8  reg;
@@ -121,5 +122,7 @@ u8 decode_default_segment(const X86Insn *insn);
 void decode_operands(CPU *cpu, X86Insn *insn);
 /* Decode without touching CPU state (debugger/disassembler path). Returns length or -1. */
 int decode_from_bytes(const u8 *bytes, size_t len, u32 eip, bool opsize32, bool addrsize32, X86Insn *insn);
+u8 spec_size(u8 opspec, X86Insn *insn);
+u8 spec_addr(u8 opspec);
 
 #endif /* open386_CPU_DECODE_H */

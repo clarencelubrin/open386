@@ -77,6 +77,7 @@
 #include "cpu/exec.h"
 #include "cpu/memaccess.h"
 #include "util/log.h"
+#include <stdarg.h>
 
 /* Base and index encoding used for effective address on ModR/M 16-bits */
 static const u8 rm_16bit_base_encoding[REG_GPR_COUNT]  = {REG_EBX, REG_EBX, REG_EBP, REG_EBP, REG_ESI, REG_EDI, REG_EBP, REG_EBX};
@@ -258,9 +259,11 @@ void decode_core(CPU *cpu, X86Insn *insn, u8 opsize_init, u8 addrsize_init) {
 
     decode_operands(cpu, insn);
 }
+/* Wrapper for the decode code, to handle buffered mode (no cpu) */
 void decode_instruction(CPU *cpu, X86Insn *insn) {
     decode_core(cpu, insn, cpu_default_opsize(cpu), cpu_default_addrsize(cpu));
 }
+/* Use modr/m and sib bytes to decode effective address of operand */
 u32 decode_effective_address(CPU *cpu, const X86Insn *insn) {
     if(cpu == NULL) return 0;
     u32 base = 0, index = 0, ea = 0;
@@ -306,44 +309,64 @@ u8 decode_default_segment(const X86Insn *insn) {
     return SEG_DS;
 }
 /* Get the operand size based on the operant type */
-static u8 spec_size(enum operand_spec opspec, X86Insn *insn) {
+u8 spec_size(u8 opspec, X86Insn *insn) {
     switch(opspec) {
-        case OPS_Eb:
-        case OPS_Gb:
-        case OPS_Ib:
-        case OPS_Jb:
-        case OPS_Ob:
-        case OPS_Xb:
-        case OPS_Yb:
-        case OPS_Zb:
-        case OPS_Ibs:
+        case OPS_Eb: case OPS_Gb: case OPS_Ib: case OPS_Jb:
+        case OPS_Ob: case OPS_Xb: case OPS_Yb: case OPS_Zb: case OPS_Ibs:
             // b
             return 1;
-        case OPS_Ew:
-        case OPS_Gw:
-        case OPS_Iw:
-        case OPS_Sw:
+        case OPS_Ew: case OPS_Gw: case OPS_Iw: case OPS_Sw:
             // w
             return 2;
-        case OPS_Ed:
-        case OPS_Cd:
-        case OPS_Dd:
-        case OPS_Td:
-        case OPS_Rd:
+        case OPS_Ed: case OPS_Cd: case OPS_Dd: case OPS_Td: case OPS_Rd:
             // d
             return 4;
-        case OPS_Ev:
-        case OPS_Gv:
-        case OPS_Iv:
-        case OPS_Jv:
-        case OPS_Ov:
-        case OPS_Xv:
-        case OPS_Yv:
-        case OPS_Zv:
+        case OPS_Ev: case OPS_Gv: case OPS_Iv: case OPS_Jv:
+        case OPS_Ov: case OPS_Xv: case OPS_Yv: case OPS_Zv:
             // v
             return insn->opsize;
         default:
             return 0;
+    }
+}
+u8 spec_addr(u8 opspec) {
+    switch(opspec) {
+        case OPS_Eb: case OPS_Ev: case OPS_Ew: case OPS_Ed:         // ModR/M r/m: reg or mem
+            return OPG_E;
+        case OPS_Gb: case OPS_Gv: case OPS_Gw:                      // ModR/M reg field
+            return OPG_G;
+        case OPS_Ib: case OPS_Iv: case OPS_Iw: case OPS_Ibs:        // immediates (Ibs = sign-extended byte)
+            return OPG_I;
+        case OPS_Jb: case OPS_Jv:                                   // relative offsets
+            return OPG_J;
+        case OPS_Ap:                                                // far pointer immediate
+            return OPG_A;
+        case OPS_Ob: case OPS_Ov:                                   // moffs
+            return OPG_O;
+        case OPS_M: case OPS_Ma: case OPS_Mp: case OPS_Ms: case OPS_Mq: // memory-only forms (LEA, BOUND, LxS, LGDT/LIDT, x87)
+            return OPG_M;
+        case OPS_Sw:                                                // segment register in reg field
+            return OPG_S;
+        case OPS_Cd: 
+            return OPG_C;
+        case OPS_Dd: 
+            return OPG_D;
+        case OPS_Td:
+            return OPG_T;
+        case OPS_Rd:                                                // general register in r/m (mod must be 11)
+            return OPG_R;
+        case OPS_Xb: case OPS_Xv:                                   // DS:[E]SI string source
+            return OPG_X;
+        case OPS_Yb: case OPS_Yv:                                   // ES:[E]DI string destination
+            return OPG_Y;
+        case OPS_Zb: case OPS_Zv:                                   // register encoded in opcode bits 2:0
+            return OPG_Z;
+        case OPS_AL: case OPS_eAX: case OPS_DX: case OPS_CL: case OPS_1: // fixed operands
+            return OPG_REG;
+        case OPS_ES: case OPS_CS: case OPS_SS: case OPS_DS: case OPS_FS: case OPS_GS:
+            return OPG_SEG;
+        default:
+            return OPG_NONE;
     }
 }
 void decode_operands(CPU *cpu, X86Insn *insn) {
@@ -360,15 +383,8 @@ void decode_operands(CPU *cpu, X86Insn *insn) {
         if(spec == OPS_NONE) return;
         // build ops[i] from spec
         switch(spec) {
-            case OPS_Eb:
-            case OPS_Ev:
-            case OPS_Ew:
-            case OPS_Ed: 
-            case OPS_M: 
-            case OPS_Ma:
-            case OPS_Mp: 
-            case OPS_Ms: 
-            case OPS_Mq: {
+            case OPS_Eb: case OPS_Ev: case OPS_Ew: case OPS_Ed:  
+            case OPS_M:  case OPS_Ma: case OPS_Mp:  case OPS_Ms:  case OPS_Mq: {
                 // r/m family
                 ops->size = spec_size(spec, insn);
                 if (insn->modrm.mod == 3) {
@@ -387,14 +403,8 @@ void decode_operands(CPU *cpu, X86Insn *insn) {
                 ops->seg = (insn->seg_override == SEG_NONE) ? decode_default_segment(insn) : insn->seg_override;
                 break;
             }
-            case OPS_Sw:    
-            case OPS_Cd:    
-            case OPS_Dd:   
-            case OPS_Td:    
-            case OPS_Rd: 
-            case OPS_Gb:
-            case OPS_Gv:
-            case OPS_Gw: {
+            case OPS_Sw: case OPS_Cd: case OPS_Dd: case OPS_Td:   
+            case OPS_Rd: case OPS_Gb: case OPS_Gv: case OPS_Gw: {
                 // Set the ops size
                 ops->size = spec_size(spec, insn);
                 // Special reg
@@ -410,8 +420,7 @@ void decode_operands(CPU *cpu, X86Insn *insn) {
                 ops->reg = insn->modrm.reg;
                 break;
             }
-            case OPS_Zb:
-            case OPS_Zv: {
+            case OPS_Zb: case OPS_Zv: {
                 // Opcode reg
                 // fill register, reg = opcode & 7
                 ops->size = spec_size(spec, insn);
@@ -419,10 +428,7 @@ void decode_operands(CPU *cpu, X86Insn *insn) {
                 ops->reg = insn->opcode & 7;
                 break;
             }
-            case OPS_Ib:
-            case OPS_Iv:
-            case OPS_Iw:
-            case OPS_Ibs: 
+            case OPS_Ib: case OPS_Iv: case OPS_Iw: case OPS_Ibs: 
             {
                 // immediate
                 // Fetch in operand order
@@ -446,8 +452,7 @@ void decode_operands(CPU *cpu, X86Insn *insn) {
                 ops->kind = OPK_IMM;
                 break;
             }
-            case OPS_Jb:
-            case OPS_Jv: {
+            case OPS_Jb: case OPS_Jv: {
                 // relative
                 // fetch, sign-extend, OPK_REL
                 u8 size = spec_size(spec, insn);
@@ -477,8 +482,7 @@ void decode_operands(CPU *cpu, X86Insn *insn) {
                 ops->size = insn->opsize;
                 break;
             }
-            case OPS_Ob:
-            case OPS_Ov: {
+            case OPS_Ob: case OPS_Ov: {
                 // Memory offset
                 // fetch offset, OPK_MOFFS
                 u32 offset = decode_fetch(cpu, insn, insn->addrsize);
@@ -490,8 +494,7 @@ void decode_operands(CPU *cpu, X86Insn *insn) {
                 break;
             }
             // fixed operands, nothing is fetched
-            case OPS_AL: 
-            case OPS_CL: {
+            case OPS_AL: case OPS_CL: {
                 ops->kind = OPK_REG8;
                 ops->size = SIZE_BYTE;
                 ops->reg = (spec == OPS_AL) ? REG_AL : REG_CL;
@@ -515,12 +518,7 @@ void decode_operands(CPU *cpu, X86Insn *insn) {
                 ops->imm = 1;
                 break;
             }
-            case OPS_ES:
-            case OPS_CS:
-            case OPS_SS:
-            case OPS_DS:
-            case OPS_FS:
-            case OPS_GS:
+            case OPS_ES: case OPS_CS: case OPS_SS: case OPS_DS: case OPS_FS: case OPS_GS:
             {
                 ops->kind = OPK_SREG; 
                 ops->size = SIZE_WORD; 
@@ -532,16 +530,14 @@ void decode_operands(CPU *cpu, X86Insn *insn) {
                 else if(spec == OPS_GS) ops->reg = SEG_GS;
                 break;
             }
-            case OPS_Xb:
-            case OPS_Xv: {
+            case OPS_Xb: case OPS_Xv: {
                 // source, DS:(E)SI
                 ops->kind = OPK_STRING;
                 ops->size = spec_size(spec, insn);
                 ops->seg = (insn->seg_override == SEG_NONE) ? SEG_DS : insn->seg_override;
                 break;
             }
-            case OPS_Yb:
-            case OPS_Yv: {
+            case OPS_Yb: case OPS_Yv: {
                 // destination, ES:(E)DI
                 ops->kind = OPK_STRING;
                 ops->size = spec_size(spec, insn);
