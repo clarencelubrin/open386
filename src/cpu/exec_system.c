@@ -64,7 +64,10 @@ void op_arpl(CPU *cpu, X86Insn *insn) {
     O386_STUB_TODO(M1);
 }
 void op_hlt(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
+    // Set halted state to true
+    // call halt hook function if present
+    cpu->halted = true;
+    if(cpu->hooks.halt != NULL) cpu->hooks.halt(cpu->hooks.ctx);
 }
 void op_in(CPU *cpu, X86Insn *insn) {
     O386_STUB_TODO(M1);

@@ -258,11 +258,9 @@ void decode_core(CPU *cpu, X86Insn *insn, u8 opsize_init, u8 addrsize_init) {
 
     decode_operands(cpu, insn);
 }
-
 void decode_instruction(CPU *cpu, X86Insn *insn) {
     decode_core(cpu, insn, cpu_default_opsize(cpu), cpu_default_addrsize(cpu));
 }
-
 u32 decode_effective_address(CPU *cpu, const X86Insn *insn) {
     if(cpu == NULL) return 0;
     u32 base = 0, index = 0, ea = 0;

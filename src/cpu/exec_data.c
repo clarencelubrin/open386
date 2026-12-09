@@ -5,7 +5,7 @@
  */
 #include "cpu/cpu.h"
 #include "cpu/exec.h"
-
+#include "cpu/memaccess.h"
 void op_mov(CPU *cpu, X86Insn *insn) {
     u32 value = exec_read_operand(cpu, insn, &insn->ops[1]);    // get value from source
     exec_write_operand(cpu, insn, &insn->ops[0], value);        // write to dest
@@ -17,44 +17,83 @@ void op_mov_moffs(CPU *cpu, X86Insn *insn) {
     op_mov(cpu, insn);
 }
 void op_xchg(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
+    u32 a = exec_read_operand(cpu, insn, &insn->ops[0]);
+    u32 b = exec_read_operand(cpu, insn, &insn->ops[1]);
+    exec_write_operand(cpu, insn, &insn->ops[0], b);
+    exec_write_operand(cpu, insn, &insn->ops[1], a);
 }
 void op_push(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
+    u32 v = exec_read_operand(cpu, insn, &insn->ops[0]);
+    cpu_push(cpu, v, insn->opsize);
 }
 void op_push_imm(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
+    op_push(cpu, insn);
 }
 void op_push_sreg(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
+    op_push(cpu, insn);
 }
 void op_pop(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
+    u32 v = cpu_pop(cpu, insn->opsize);
+    exec_write_operand(cpu, insn, &insn->ops[0], v);
 }
 void op_pop_sreg(CPU *cpu, X86Insn *insn) {
     O386_STUB_TODO(M1);
 }
 void op_pusha(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
+    u32 esp = cpu_get_reg(cpu, REG_ESP, insn->opsize);  // temp for esp
+    cpu_push(cpu, cpu_get_reg(cpu, REG_EAX, insn->opsize), insn->opsize);
+    cpu_push(cpu, cpu_get_reg(cpu, REG_ECX, insn->opsize), insn->opsize);
+    cpu_push(cpu, cpu_get_reg(cpu, REG_EDX, insn->opsize), insn->opsize);
+    cpu_push(cpu, cpu_get_reg(cpu, REG_EBX, insn->opsize), insn->opsize);
+    cpu_push(cpu, esp, insn->opsize);
+    cpu_push(cpu, cpu_get_reg(cpu, REG_EBP, insn->opsize), insn->opsize);
+    cpu_push(cpu, cpu_get_reg(cpu, REG_ESI, insn->opsize), insn->opsize);
+    cpu_push(cpu, cpu_get_reg(cpu, REG_EDI, insn->opsize), insn->opsize);
 }
 void op_popa(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
+    cpu_set_reg(cpu, REG_EDI, insn->opsize, cpu_pop(cpu, insn->opsize)); // DI
+    cpu_set_reg(cpu, REG_ESI, insn->opsize, cpu_pop(cpu, insn->opsize)); // SI
+    cpu_set_reg(cpu, REG_EBP, insn->opsize, cpu_pop(cpu, insn->opsize)); // BP
+    cpu_pop(cpu, insn->opsize); // skip saved SP
+    cpu_set_reg(cpu, REG_EBX, insn->opsize, cpu_pop(cpu, insn->opsize)); // BX
+    cpu_set_reg(cpu, REG_EDX, insn->opsize, cpu_pop(cpu, insn->opsize)); // DX
+    cpu_set_reg(cpu, REG_ECX, insn->opsize, cpu_pop(cpu, insn->opsize)); // CX
+    cpu_set_reg(cpu, REG_EAX, insn->opsize, cpu_pop(cpu, insn->opsize)); // AX
 }
 void op_movsx(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
+    u32 v = exec_read_operand(cpu, insn, &insn->ops[1]);
+    u32 sign_ext_v = exec_sign_extend(v, insn->ops[1].size, insn->ops[0].size);
+    exec_write_operand(cpu, insn, &insn->ops[0], sign_ext_v);
 }
 void op_movzx(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
+    u32 v = exec_read_operand(cpu, insn, &insn->ops[1]);
+    exec_write_operand(cpu, insn, &insn->ops[0], v);
 }
 void op_cbw_cwde(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
+    // for opsize word, AX = sign-extend(AL)
+    // while for dword, EAX = sign-extend(AX)
+    u8 src_size = (insn->opsize == SIZE_WORD) ? SIZE_BYTE : SIZE_WORD;
+    u8 dest_size = insn->opsize;
+    u32 reg = cpu_get_reg(cpu, REG_EAX, src_size);
+    u32 ext = exec_sign_extend(reg, src_size, dest_size);
+    cpu_set_reg(cpu, REG_EAX, dest_size, ext);
 }
 void op_cwd_cdq(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
+    // for opsize word, DX = 0xFFFF if AX is negative, else 0
+    // while for dword, EDX = 0xFFFFFFFF if EAX is negative, else 0
+    u8 src_size = (insn->opsize == SIZE_WORD) ? SIZE_BYTE : SIZE_WORD;
+    u8 dest_size = insn->opsize;
+    u32 reg = cpu_get_reg(cpu, REG_EAX, src_size);
+    u32 v = ((s32) (reg & exec_size_mask(src_size)) < 0) ? exec_size_mask(dest_size) : 0;
+    cpu_set_reg(cpu, REG_EAX, dest_size, v);
 }
 void op_lea(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
+    exec_write_operand(cpu, insn, &insn->ops[0], insn->ops[1].ea);
 }
 void op_xlat(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
+    u32 base = cpu_get_reg(cpu, REG_EBX, insn->addrsize);
+    u32 offset = (base + cpu_get_reg(cpu, REG_AL, SIZE_BYTE)) & exec_size_mask(insn->addrsize);
+    u32 seg = (insn->seg_override) ? insn->seg_override : SEG_DS;
+    u32 al = cpu_read(cpu, seg, offset, SIZE_BYTE);
+    cpu_set_reg(cpu, REG_AL, SIZE_BYTE, al);
 }

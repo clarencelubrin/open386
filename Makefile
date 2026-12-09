@@ -22,6 +22,9 @@ TARGET   := $(BIN_DIR)/open386
 TEST_SRCS := $(wildcard tests/unit/test_*.c)
 TEST_BINS := $(patsubst tests/unit/%.c,$(BIN_DIR)/tests/%,$(TEST_SRCS))
 
+ASM_SRCS := $(wildcard tests/asm/*/*.asm)
+ASM_BINS := $(patsubst tests/asm/%.asm,$(BIN_DIR)/asm/%.bin,$(ASM_SRCS))
+
 .PHONY: all test clean tests dirs
 
 all: $(TARGET) tests
@@ -39,8 +42,18 @@ $(BIN_DIR)/tests/%: tests/unit/%.c $(LIB_OBJS) | dirs
 > @mkdir -p $(dir $@)
 > $(CC) $(CFLAGS) -Itests/unit -o $@ $< $(LIB_OBJS) $(LDLIBS)
 
+$(BIN_DIR)/asm/%.bin: tests/asm/%.asm tests/asm/harness.inc
+> @mkdir -p $(dir $@)
+> nasm -f bin -Itests/asm/ -o $@ $<
+
+$(BIN_DIR)/run_asm: tests/asm/run_asm.c $(LIB_OBJS)
+> $(CC) $(CFLAGS) -o $@ $< $(LIB_OBJS) $(LDLIBS)
+
 test: tests
 > @set -e; for t in $(TEST_BINS); do echo "== $$t"; $$t; done
+
+test-asm: $(BIN_DIR)/run_asm $(ASM_BINS)
+> @set -e; for t in $(ASM_BINS); do echo "== $$t"; $(BIN_DIR)/run_asm $$t; done
 
 dirs:
 > @mkdir -p $(BIN_DIR) $(OBJ_DIR)
