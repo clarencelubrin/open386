@@ -6,9 +6,10 @@
 #include "cpu/cpu.h"
 #include "cpu/exec.h"
 #include "cpu/memaccess.h"
+
 void op_mov(CPU *cpu, X86Insn *insn) {
-    u32 value = exec_read_operand(cpu, insn, &insn->ops[1]);    // get value from source
-    exec_write_operand(cpu, insn, &insn->ops[0], value);        // write to dest
+    u32 v = exec_read_operand(cpu, insn, &insn->ops[1]);    // get value from source
+    exec_write_operand(cpu, insn, &insn->ops[0], v);        // write to dest
 }
 void op_mov_sreg(CPU *cpu, X86Insn *insn) {
     O386_STUB_TODO(M1);
@@ -69,6 +70,7 @@ void op_movzx(CPU *cpu, X86Insn *insn) {
     u32 v = exec_read_operand(cpu, insn, &insn->ops[1]);
     exec_write_operand(cpu, insn, &insn->ops[0], v);
 }
+/* Convert byte to word / Convert word to doubleword */
 void op_cbw_cwde(CPU *cpu, X86Insn *insn) {
     // for opsize word, AX = sign-extend(AL)
     // while for dword, EAX = sign-extend(AX)
@@ -78,6 +80,7 @@ void op_cbw_cwde(CPU *cpu, X86Insn *insn) {
     u32 ext = exec_sign_extend(reg, src_size, dest_size);
     cpu_set_reg(cpu, REG_EAX, dest_size, ext);
 }
+/* Convert word to doubleword / Convert doubleword to quadword */
 void op_cwd_cdq(CPU *cpu, X86Insn *insn) {
     // for opsize word, DX = 0xFFFF if AX is negative, else 0
     // while for dword, EDX = 0xFFFFFFFF if EAX is negative, else 0
@@ -89,10 +92,15 @@ void op_cwd_cdq(CPU *cpu, X86Insn *insn) {
 void op_lea(CPU *cpu, X86Insn *insn) {
     exec_write_operand(cpu, insn, &insn->ops[0], insn->ops[1].ea);
 }
+/* Table look-up translation */
 void op_xlat(CPU *cpu, X86Insn *insn) {
+    // Changes AL register from the table index to the table entry
+    // AL shoulc be unsigned index into a table addressed by DS:BX or DS:EBX
     u32 base = cpu_get_reg(cpu, REG_EBX, insn->addrsize);
     u32 offset = (base + cpu_get_reg(cpu, REG_AL, SIZE_BYTE)) & exec_size_mask(insn->addrsize);
-    u32 seg = (insn->seg_override) ? insn->seg_override : SEG_DS;
+    // Allows for the possibility of a segment override
+    u32 seg = (insn->seg_override != SEG_NONE) ? insn->seg_override : SEG_DS;
+    // Get the value from the DS:BX or DS:EBX to AL register
     u32 al = cpu_read(cpu, seg, offset, SIZE_BYTE);
     cpu_set_reg(cpu, REG_AL, SIZE_BYTE, al);
 }

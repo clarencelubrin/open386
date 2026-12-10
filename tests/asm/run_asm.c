@@ -1,5 +1,8 @@
 #include "asm_fixture.h"
 
+/* Address of the check header; must match .hdr start= in harness.inc */
+#define HDR_ADDR 0x8800
+
 int main(int argc, char **argv) {
     if(argc < 2) {
         printf("usage: run_asm <test.asm>\n");
@@ -24,10 +27,10 @@ int main(int argc, char **argv) {
         printf("fail \"unexpected exception <%d-0x400>\"\n", cpu.eip-1);
         return -1;
     }
-    u16 n = mem_read16(cpu.mem, 0x7D00);
+    u16 n = mem_read16(cpu.mem, HDR_ADDR);
     for(int i=0; i<n; i++) {
-        u16 want = mem_read16(cpu.mem, 0x7D02 + i*4);
-        u16 line = mem_read16(cpu.mem, 0x7D04 + i*4);
+        u16 want = mem_read16(cpu.mem, HDR_ADDR + 2 + i*4);
+        u16 line = mem_read16(cpu.mem, HDR_ADDR + 4 + i*4);
         u16 got = mem_read16(cpu.mem, 0x0600 + i*2);
         if(got != want) {
             printf("%s:%d got 0x%X, want 0x%X\n", argv[1], line, got, want);
