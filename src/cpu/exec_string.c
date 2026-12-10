@@ -21,8 +21,11 @@ static void string_calculate(CPU *cpu, X86Insn *insn, u8 str_op) {
     u32 cx = cpu_get_reg(cpu, REG_ECX, insn->addrsize);
     if(insn->rep && cx == 0) return;
     
-    u32 src_idx = cpu_get_reg(cpu, REG_ESI, insn->addrsize);
-    u32 dst_idx = cpu_get_reg(cpu, REG_EDI, insn->addrsize);
+    u32 src_idx = 0, dst_idx = 0;
+    if(str_op != OPST_STOS)
+        src_idx = cpu_get_reg(cpu, REG_ESI, insn->addrsize);
+    if(str_op != OPST_LODS)
+        dst_idx = cpu_get_reg(cpu, REG_EDI, insn->addrsize);
 
     u8 size = insn->ops[0].size;    // get size from spec_size for Xb/Yb
 
@@ -42,8 +45,10 @@ static void string_calculate(CPU *cpu, X86Insn *insn, u8 str_op) {
     if(flags_get(cpu, EFLAGS_DF) == 0) inc_dec = size;
     else inc_dec = -size;
 
-    src_idx += inc_dec;
-    dst_idx += inc_dec;
+    if(str_op != OPST_STOS)
+        src_idx += inc_dec;
+    if(str_op != OPST_LODS)
+        dst_idx += inc_dec;
 
     // Writeback for special case first before for the
     // normal cases with writeback for both src and dest registers
@@ -82,9 +87,11 @@ void op_lods(CPU *cpu, X86Insn *insn) {
 void op_stos(CPU *cpu, X86Insn *insn) {
     string_calculate(cpu, insn, OPST_STOS);
 }
+/* Input from port to string */
 void op_ins(CPU *cpu, X86Insn *insn) {
     O386_STUB_TODO(M1);
 }
+/* Output from port to string */
 void op_outs(CPU *cpu, X86Insn *insn) {
     O386_STUB_TODO(M1);
 }
