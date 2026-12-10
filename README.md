@@ -4,6 +4,28 @@ Open386 is an Intel 386 emulator implemented in C. It includes an emulation of t
 
 The goal is a faithful software model of the 80386 written in portable C11, wrapped in just enough PC-compatible hardware to boot the ICS-OS floppy image through GRUB Legacy to its interactive console. The CPU core is built on a model and feature-flag layer, so later IA-32 features (i486, Pentium) can be turned on without changing the core.
 
+## Why
+
+ICS-OS is taught on [QEMU], which works but is a black box to students.
+Open386 aims to be a readable, well-commented model of the 386 and the PC hardware
+around it, so that you can follow ICS-OS from the first BIOS instruction to the shell.
+It also serves as an educational tool on simulating the hardware mechanisms that the CPU provide to system developers. 
+
+## Design
+
+**CPU models and feature flags.** The core doesn't hard-code "386". Each CPU model
+(`i386dx`, `i386-icsos`, `i486dx`, `pentium`) is a set of feature flags, and handlers
+check flags instead of model names. Adding i486 instructions later means adding flags,
+not forking the core. Flags can be overridden from the command line:
+`-cpu i386dx,+feature,-feature`.
+
+**High-level BIOS.** Instead of running a real BIOS ROM, Open386 handles BIOS
+interrupts ([INT 10h video, INT 13h disk, INT 16h keyboard]) in C. Real BIOS ROM support is planned for M6.
+
+**Built for debugging.** Tracing is designed in from the start (`-trace cpu,io,int,...`),
+and M6 adds a GDB stub and differential tracing against QEMU, so finding a divergence
+means comparing two logs instead of guessing.
+
 ## Status
 
 Open386 is in early development. The emulator builds and parses its command line, but it does not boot anything yet.
@@ -120,4 +142,3 @@ open386/
 - Intel Corporation. (1986). 80386 programmer’s reference manual. https://pdos.csail.mit.edu/6.828/2011/readings/i386.pdf
 - Intel Corporation. (2026). Intel® 64 and IA-32 architectures software developer’s manual: Combined volumes 1, 2A, 2B, 2C, 2D, 3A, 3B, 3C, 3D, and 4 (Order No. 325462-093US). https://cdrdv2-public.intel.com/929349/325462-093-sdm-vol-1-2abcd-3abcd-4.pdf
 - srg-ics-uplb. (n.d.). ics-os: An instructional operating system [Computer software]. GitHub. Retrieved November 2, 2026, from https://github.com/srg-ics-uplb/ics-os
-- The Bochs Project. (2025). Bochs (Version 3.0) [Computer software]. https://bochs.sourceforge.io/
