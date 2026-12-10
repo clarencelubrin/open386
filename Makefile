@@ -38,7 +38,7 @@ $(OBJ_DIR)/%.o: src/%.c | dirs
 > @mkdir -p $(dir $@)
 > $(CC) $(CFLAGS) -MMD -MP -c -o $@ $<
 
-$(BIN_DIR)/tests/%: tests/unit/%.c $(LIB_OBJS) | dirs
+$(BIN_DIR)/tests/%: tests/unit/%.c $(wildcard tests/unit/*.h) $(LIB_OBJS) | dirs
 > @mkdir -p $(dir $@)
 > $(CC) $(CFLAGS) -Itests/unit -o $@ $< $(LIB_OBJS) $(LDLIBS)
 
@@ -46,7 +46,7 @@ $(BIN_DIR)/asm/%.bin: tests/asm/%.asm tests/asm/harness.inc
 > @mkdir -p $(dir $@)
 > nasm -f bin -Itests/asm/ -o $@ $<
 
-$(BIN_DIR)/run_asm: tests/asm/run_asm.c $(LIB_OBJS)
+$(BIN_DIR)/run_asm: tests/asm/run_asm.c tests/asm/asm_fixture.h $(LIB_OBJS)
 > $(CC) $(CFLAGS) -o $@ $< $(LIB_OBJS) $(LDLIBS)
 
 test: tests

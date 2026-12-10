@@ -24,6 +24,44 @@ __attribute__((unused)) static void write_ivt_entry(CPU *cpu, u32 segment, u32 o
     mem_write16(cpu->mem, entry_address+2,   segment);  // then write to segment
 }
 
+/* Test FIFO device on ports 0xE0..0xE7, so asm tests can see port data.
+ *   0xE0 write: push `size` bytes, little-endian.   read: pop `size` bytes (0xEE when empty).
+ *   0xE4 read:  number of bytes queued.             write: empty the FIFO.
+ * Ports 0xE1..0xE3 belong to the same handler so word/dword accesses at 0xE0
+ * reach it in one call instead of being split per byte. */
+#define TEST_FIFO_PORT  0xE0
+#define TEST_COUNT_PORT 0xE4
+static struct { u8 buf[256]; u8 head, tail; u16 count; } test_fifo;
+
+static u32 test_fifo_read(void *ctx, u16 port, u8 size) {
+    (void) ctx;
+    if(port == TEST_COUNT_PORT) return test_fifo.count;
+    if(port != TEST_FIFO_PORT) return 0;
+    u32 v = 0;
+    for(u8 i = 0; i < size; i++) {
+        u8 b = 0xEE;
+        if(test_fifo.count > 0) {
+            b = test_fifo.buf[test_fifo.head++];
+            test_fifo.count--;
+        }
+        v |= (u32) b << (8 * i);
+    }
+    return v;
+}
+static void test_fifo_write(void *ctx, u16 port, u8 size, u32 value) {
+    (void) ctx;
+    if(port == TEST_COUNT_PORT) {
+        test_fifo.head = test_fifo.tail = 0;
+        test_fifo.count = 0;
+        return;
+    }
+    if(port != TEST_FIFO_PORT) return;
+    for(u8 i = 0; i < size && test_fifo.count < sizeof(test_fifo.buf); i++) {
+        test_fifo.buf[test_fifo.tail++] = (u8) (value >> (8 * i));
+        test_fifo.count++;
+    }
+}
+
 /* Fixture initialization */
 static void fixture_init(u32 ram_bytes, const char *path) {
     if (mem_init(&mem, ram_bytes) != 0) {
@@ -31,6 +69,7 @@ static void fixture_init(u32 ram_bytes, const char *path) {
         abort();
     }
     iobus_init(&io);
+    iobus_register(&io, TEST_FIFO_PORT, 8, test_fifo_read, test_fifo_write, NULL, "test-fifo");
     hooks = (CPUHooks) {
         .ctx = NULL,
         .intr_ack = NULL,
