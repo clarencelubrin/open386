@@ -6,6 +6,8 @@
 #include "cpu/cpu.h"
 #include "cpu/exec.h"
 #include "cpu/memaccess.h"
+#include "cpu/protection.h"
+#include "io/ioport.h"
 
 typedef enum {
     OPST_MOVS,
@@ -15,62 +17,78 @@ typedef enum {
     OPST_STOS
 } StringOp;
 
-/* Move data from string to string */
-static void string_calculate(CPU *cpu, X86Insn *insn, u8 str_op) {
-    // Handle prefix REP
+/* Shared helpers for the calculate functions */
+static bool rep_should_skip(CPU *cpu, X86Insn *insn) {
     u32 cx = cpu_get_reg(cpu, REG_ECX, insn->addrsize);
-    if(insn->rep && cx == 0) return;
-    
+    return (insn->rep && cx == 0);
+}
+static void string_advance(CPU *cpu, X86Insn *insn, u8 size, bool si_enable, bool di_enable) {
     u32 src_idx = 0, dst_idx = 0;
-    if(str_op != OPST_STOS)
+    if(si_enable)
         src_idx = cpu_get_reg(cpu, REG_ESI, insn->addrsize);
-    if(str_op != OPST_LODS)
+    if(di_enable)
         dst_idx = cpu_get_reg(cpu, REG_EDI, insn->addrsize);
-
-    u8 size = insn->ops[0].size;    // get size from spec_size for Xb/Yb
-
-    // Write memory from src_idx to dst_idx
-    if(str_op == OPST_MOVS) {
-        u32 v = cpu_read(cpu, insn->ops[1].seg, src_idx, size);
-        cpu_write(cpu, SEG_ES, dst_idx, size, v);
-    }
-    // Compare dst with src
-    if(str_op == OPST_CMPS || str_op == OPST_SCAS)
-        op_cmp(cpu, insn);
-    if(str_op == OPST_STOS || str_op == OPST_LODS)
-        op_mov(cpu, insn);
 
     // Determine if direction is inc or dec
     u32 inc_dec = 0;
     if(flags_get(cpu, EFLAGS_DF) == 0) inc_dec = size;
     else inc_dec = -size;
 
-    if(str_op != OPST_STOS)
+    if(si_enable)
         src_idx += inc_dec;
-    if(str_op != OPST_LODS)
+    if(di_enable)
         dst_idx += inc_dec;
 
-    // Writeback for special case first before for the
-    // normal cases with writeback for both src and dest registers
-    if(str_op == OPST_SCAS || str_op == OPST_STOS) {
+    // Writeback depending on the enable bits for the corresponding
+    // SI and DI registers
+    if(di_enable)
         cpu_set_reg(cpu, REG_EDI, insn->addrsize, dst_idx);
-    } else if(str_op == OPST_LODS) {
+    if(si_enable)
         cpu_set_reg(cpu, REG_ESI, insn->addrsize, src_idx);
-    } else {
-        // Writeback for the source and dest index
-        cpu_set_reg(cpu, REG_ESI, insn->addrsize, src_idx);
-        cpu_set_reg(cpu, REG_EDI, insn->addrsize, dst_idx);
-    }
-
+}
+static void rep_finish(CPU *cpu, X86Insn *insn, bool compare) {
     // Iterate CX if there is REP prefix
-    bool zf = flags_get(cpu, EFLAGS_ZF);
-    bool zf_want = (insn->rep == PREFIX_REP);
     if(insn->rep) {
-        cx -= 1;
+        u32 cx = cpu_get_reg(cpu, REG_ECX, insn->addrsize) - 1;
         cpu_set_reg(cpu, REG_ECX, insn->addrsize, cx);
-        if(cx != 0 && ((str_op != OPST_CMPS && str_op != OPST_SCAS) || zf == zf_want)) 
+        if(cx != 0 && (!compare || flags_get(cpu, EFLAGS_ZF) == (insn->rep == PREFIX_REP))) 
             cpu->eip = cpu->cur.start_eip;
     }
+}
+/* Move data from string to string */
+static void string_calculate(CPU *cpu, X86Insn *insn, u8 str_op) {
+    // Handle prefix REP
+    if(rep_should_skip(cpu, insn)) return;
+    u8 size = insn->ops[0].size;    // get size from spec_size for Xb/Yb
+
+    // Compare dst with src
+    if(str_op == OPST_CMPS || str_op == OPST_SCAS)
+        op_cmp(cpu, insn);
+    if(str_op == OPST_MOVS || str_op == OPST_STOS || str_op == OPST_LODS)
+        op_mov(cpu, insn);
+
+    bool si_enable = (str_op == OPST_MOVS || str_op == OPST_CMPS || str_op == OPST_LODS);
+    bool di_enable = (str_op == OPST_MOVS || str_op == OPST_CMPS || str_op == OPST_SCAS || str_op == OPST_STOS);
+    string_advance(cpu, insn, size, si_enable, di_enable);
+
+    rep_finish(cpu, insn, (str_op == OPST_CMPS || str_op == OPST_SCAS));
+}
+static void string_io(CPU *cpu, X86Insn *insn, bool is_in) {
+    if(rep_should_skip(cpu, insn)) return;
+    u8 size = (insn->ops[0].kind == OPK_STRING) ? 
+                insn->ops[0].size : insn->ops[1].size;
+    u32 port = cpu_get_reg(cpu, REG_EDX, SIZE_WORD);
+    // Check IO protection level depending on the cpu mode
+    prot_check_io(cpu, port, size);
+    if(is_in) {
+        u32 v = io_read(cpu->io, port, size);
+        exec_write_operand(cpu, insn, &insn->ops[0], v);
+    } else {
+        u32 v = exec_read_operand(cpu, insn, &insn->ops[1]);
+        io_write(cpu->io, port, size, v);
+    }
+    string_advance(cpu, insn, size, !is_in, is_in);
+    rep_finish(cpu, insn, false);
 }
 void op_movs(CPU *cpu, X86Insn *insn) {
     string_calculate(cpu, insn, OPST_MOVS);
@@ -89,9 +107,9 @@ void op_stos(CPU *cpu, X86Insn *insn) {
 }
 /* Input from port to string */
 void op_ins(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
+    string_io(cpu, insn, true);
 }
 /* Output from port to string */
 void op_outs(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
+    string_io(cpu, insn, false);
 }
