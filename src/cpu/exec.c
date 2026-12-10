@@ -50,14 +50,14 @@ u32 exec_read_operand(CPU *cpu, const X86Insn *insn, const Operand *op) {
             return op->imm;
         case OPK_SREG:
             return cpu->seg[op->reg].selector;
+        case OPK_STRING: {
+            u32 idx = cpu_get_reg(cpu, op->reg, insn->addrsize);
+            return cpu_read(cpu, op->seg, idx, op->size);
+        }
         case OPK_CREG:
         case OPK_DREG:
         case OPK_TREG:
         case OPK_FAR_PTR:
-        case OPK_STRING: {
-            LOG(LOG_ERROR, LOGC_CPU, "invalid exec read operand %d for %s opcode %d", op->kind, insn->entry->mnemonic, insn->opcode); 
-            abort();
-        }
         default: {
             LOG(LOG_ERROR, LOGC_CPU, "unknown exec read operand %d for %s opcode %d", op->kind, insn->entry->mnemonic, insn->opcode); 
             abort();
@@ -77,6 +77,11 @@ void exec_write_operand(CPU *cpu, const X86Insn *insn, const Operand *op, u32 va
         case OPK_MEM:
         case OPK_MOFFS:
             cpu_write(cpu, op->seg, op->ea, op->size, value & exec_size_mask(op->size)); break;
+        case OPK_STRING: {
+            u32 idx = cpu_get_reg(cpu, op->reg, insn->addrsize);
+            cpu_write(cpu, op->seg, idx, op->size, value & exec_size_mask(op->size));
+            break;
+        }
         case OPK_IMM:
         case OPK_REL:
         case OPK_SREG:
@@ -84,10 +89,6 @@ void exec_write_operand(CPU *cpu, const X86Insn *insn, const Operand *op, u32 va
         case OPK_DREG:
         case OPK_TREG:
         case OPK_FAR_PTR:
-        case OPK_STRING: {
-            LOG(LOG_ERROR, LOGC_CPU, "invalid exec write operand %d for %s opcode %d", op->kind, insn->entry->mnemonic, insn->opcode); 
-            abort();
-        }
         default: {
             LOG(LOG_ERROR, LOGC_CPU, "unknown exec read operand %d for %s opcode %d", op->kind, insn->entry->mnemonic, insn->opcode); 
             abort();

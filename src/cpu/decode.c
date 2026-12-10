@@ -534,6 +534,7 @@ void decode_operands(CPU *cpu, X86Insn *insn) {
                 // source, DS:(E)SI
                 ops->kind = OPK_STRING;
                 ops->size = spec_size(spec, insn);
+                ops->reg = REG_ESI;
                 ops->seg = (insn->seg_override == SEG_NONE) ? SEG_DS : insn->seg_override;
                 break;
             }
@@ -541,6 +542,7 @@ void decode_operands(CPU *cpu, X86Insn *insn) {
                 // destination, ES:(E)DI
                 ops->kind = OPK_STRING;
                 ops->size = spec_size(spec, insn);
+                ops->reg = REG_EDI;
                 ops->seg = SEG_ES;
                 break;
             }
