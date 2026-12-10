@@ -136,7 +136,6 @@ void op_jcc(CPU *cpu, X86Insn *insn) {
     }
     if(taken) near_branch(cpu, insn, cpu->eip + insn->ops[0].imm);
 }
-
 void op_call_rel(CPU *cpu, X86Insn *insn) {
     call_relative(cpu, insn, OPC_CALL_REL);
 }
@@ -172,7 +171,7 @@ void op_call_far(CPU *cpu, X86Insn *insn) {
     }
 }
 void op_ret_near(CPU *cpu, X86Insn *insn) {
-    u32 ip = cpu_stack_peak(cpu, 0, insn->opsize);  // get saved IP in the stack
+    u32 ip = cpu_stack_peek(cpu, 0, insn->opsize);  // get saved IP in the stack
     ip = check_target(cpu, insn, ip, cpu->seg[SEG_CS].limit);
     // pop + imm16 release, then restore the eip from the stack
     cpu_stack_adjust(cpu, insn->opsize + (insn->op_count ? insn->ops[0].imm : 0));
@@ -181,8 +180,8 @@ void op_ret_near(CPU *cpu, X86Insn *insn) {
 void op_ret_far(CPU *cpu, X86Insn *insn) {
     switch(cpu_current_mode(cpu)){
         case CPU_MODE_REAL: {
-            u32 ip = cpu_stack_peak(cpu, 0, insn->opsize);  // get saved IP in the stack
-            u32 cs = cpu_stack_peak(cpu, insn->opsize, insn->opsize) & 0xFFFF;
+            u32 ip = cpu_stack_peek(cpu, 0, insn->opsize);  // get saved IP in the stack
+            u32 cs = cpu_stack_peek(cpu, insn->opsize, insn->opsize) & 0xFFFF;
             ip = check_target(cpu, insn, ip, cpu->seg[SEG_CS].limit);
             // pop + imm16 release, then restore the eip from the stack
             cpu_stack_adjust(cpu, 2*insn->opsize + (insn->op_count ? insn->ops[0].imm : 0));
@@ -205,7 +204,7 @@ void op_ret_far(CPU *cpu, X86Insn *insn) {
     }
 }
 void op_loop(CPU *cpu, X86Insn *insn) {
-    u32 count = cp_get_reg(cpu, REG_ECX, insn->addrsize) - 1;       // decrement first, then test
+    u32 count = cpu_get_reg(cpu, REG_ECX, insn->addrsize) - 1;       // decrement first, then test
     cpu_set_reg(cpu, REG_ECX, insn->addrsize, count);               // save decremented ECX
     bool taken = (count != 0);                                      // check if ECX is 0
     if(insn->opcode == 0xE1) taken = taken && flags_get(cpu, EFLAGS_ZF);

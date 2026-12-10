@@ -73,3 +73,18 @@ section .text
     add ax, 0
     pop ax
 %endmacro
+
+
+; CHECK_BRANCH jcc, expected (1 = taken, 0 = not taken)
+; run a conditional jump and record whether it was taken. MOV leaves
+; flags alone, so the jump sees the flags of the instruction before it.
+; Clobbers DX. Pass "JE NEAR" to force the 0F 8x rel16 form.
+%macro CHECK_BRANCH_AT 3
+    mov dx, 1
+    %1 %%taken
+    mov dx, 0
+%%taken:
+    CHECK_AT dx, %2, %3
+%endmacro
+
+%define CHECK_BRANCH(jcc, value) CHECK_BRANCH_AT jcc, value, __LINE__

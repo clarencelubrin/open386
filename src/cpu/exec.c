@@ -18,9 +18,11 @@ void exec_instruction(CPU *cpu, X86Insn *insn) {
     insn->entry->handler(cpu, insn);
     // Debug instruction that ran
     // To be removed later when handler execute something!
+    /*
     char out[100];
     decompile_instruction(insn, insn->entry, out, sizeof(out));
     LOG(LOG_DEBUG, LOGC_CPU, "0x%X: %s", cpu->eip, out);
+    */
 }
 void exec_precheck(CPU *cpu, const X86Insn *insn) {
     u8 f = insn->entry->required_feature;
