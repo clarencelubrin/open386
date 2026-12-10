@@ -12,7 +12,71 @@ void op_mov(CPU *cpu, X86Insn *insn) {
     exec_write_operand(cpu, insn, &insn->ops[0], v);        // write to dest
 }
 void op_mov_sreg(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
+    if(insn->opcode == 0x8C) {  // MOV r/m16, sreg
+        op_mov(cpu, insn);
+        return;
+    }
+    // If destination is segment register, then data from a descriptor is loaded to register
+    // The data for register is obtained from descriptor table entry for selector given
+    // Null selector (0000-0003) can be loaded into DS and ES register without raising exc.
+    // But use of DS or ES causes #GP(0), and no memory references occur.
+    // MOV to SS inhibits all interrupts until after the execution fo the next instruction
+    // (which is presumable MOV to eSP)
+    
+    u8 seg = insn->ops[0].reg;
+    SegCache *s = &cpu->seg[seg];
+    u32 selector = exec_read_operand(cpu, insn, &insn->ops[1]);
+    switch(cpu_current_mode(cpu)){
+        case CPU_MODE_REAL: {
+            // Write to segment register
+            // Mask the selector to 16-bit value
+            if (seg == SEG_CS || seg > SEG_GS) cpu_raise_exception(cpu, EXC_UD, 0);
+            segment_load_real_mode(cpu, seg, selector & 0xFFFF);
+            if (seg == SEG_SS) cpu->inhibit_interrupts = 1; // set after the load succeeds
+            break;
+        }
+        case CPU_MODE_PROTECTED:
+            O386_STUB_TODO(M2);
+            // If SS is loaded
+            if(seg == SEG_SS) {
+                if(selector <= 0x3      ||
+                   selector >= s->limit ||
+                   SEL_RPL(selector) != cpu->cpl  ||
+                   DESC_ACCESS_TYPE(s->type) == 0 ||
+                   s->dpl != cpu->cpl)             cpu_raise_exception(cpu, EXC_GP, selector);
+                if(!s->present)                    cpu_raise_exception(cpu, EXC_SS, selector);
+                // Load SS with selector, then load SS with descriptor
+                s->selector = selector;
+                // TODO: load SS with descriptor
+            } if(seg == SEG_DS || seg == SEG_ES || seg == SEG_FS || seg == SEG_GS) {
+                if(selector <= 0x3) {   // if loaded with non-null selector
+                    // Selector must be within descriptor table limits
+                    // AR must indicate readable code segment
+                    if (selector >= s->limit || DESC_ACCESS_TYPE(s->type) == 0)
+                        cpu_raise_exception(cpu, EXC_GP, selector);
+                
+                    // If data or non-conforming code segment
+                    // then it must be both RPL and CPL <= DPL in AR byte
+
+                    // Segment must be marked present
+                    if(!s->present) cpu_raise_exception(cpu, EXC_NP, selector);
+
+                    // Load segment with selector
+                    // Load segment with descriptor
+                } else {
+                    // Load segment with selector
+                    // Clear descriptor valid bit
+                }
+            }
+            break;
+        case CPU_MODE_V8086:
+            // V86 rules
+            O386_STUB_TODO(M5);
+            break;
+        default:
+            LOG(LOG_ERROR, LOGC_CPU, "op_mov_sreg cpu mode unknown, currently set to %d", cpu->mode);
+            break;
+    }
 }
 void op_mov_moffs(CPU *cpu, X86Insn *insn) {
     op_mov(cpu, insn);
@@ -39,6 +103,9 @@ void op_pop(CPU *cpu, X86Insn *insn) {
 }
 void op_pop_sreg(CPU *cpu, X86Insn *insn) {
     O386_STUB_TODO(M1);
+    // Pop the sreg from the stack
+    // if (seg == SEG_SS) cpu->inhibit_interrupts = 1; // set after the load succeeds
+    // For POP SS, add ESP to the rollback listusing cur.start_esp
 }
 void op_pusha(CPU *cpu, X86Insn *insn) {
     u32 esp = cpu_get_reg(cpu, REG_ESP, insn->opsize);  // temp for esp

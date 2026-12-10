@@ -48,7 +48,7 @@
  *                    1=32-bit mode
  * (DPL) Descriptor privilege level
  * (E) Expand-down  - 0=expand up (normal data); 
- *                    1=expand dorun only at privilege level of DPL unless transferred via a call gate)wn
+ *                    1=expand down (run only at privilege level of DPL unless transferred via a call gate);
  * (G) Granularity  - 0=limit is interpreted in units of one byte; 
  *                    1=limit is interpreted in units of 4 Kilobytes
  * (P) Segment Present

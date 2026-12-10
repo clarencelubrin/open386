@@ -34,7 +34,7 @@
     (EFLAGS_STATUS_MASK | EFLAGS_TF | EFLAGS_IF | EFLAGS_DF | EFLAGS_IOPL_MASK | EFLAGS_NT |          \
      EFLAGS_RF | EFLAGS_VM)
 #define EFLAGS_RESET_VALUE  0x00000002u
-
+#define IOPL(s) (((s) & EFLAGS_IOPL_MASK) >> EFLAGS_IOPL_SHIFT)
 /* Operations whose status flags are computed lazily from (src1, src2, result). */
 enum flag_op {
     FLAGOP_NONE = 0, // eflags holds materialised status flags

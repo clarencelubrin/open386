@@ -128,9 +128,12 @@ u32 cpu_step(CPU *cpu) {
     if(cpu->exc.pending && !cpu_dispatch_event(cpu, cpu->exc.vector, cpu->exc.source, cpu->exc.has_error_code, cpu->exc.error_code))
         return 0;  
 
-    // debug_deliver_pending_traps      (later)
-    // cpu_service_pending_events       (IRQ/NMI, honoring IF and inhibit_interrupts)
-    
+    if(cpu->inhibit_interrupts) {
+        cpu->inhibit_interrupts = 0;    // used up, protects exactly one
+    } else {
+        // debug_deliver_pending_traps      (later)
+        // cpu_service_pending_events       (IRQ/NMI, honoring IF)
+    }
     return 1;                    // Return the cycle count from either path
 }
 void cpu_set_intr(CPU *cpu, bool level) {
