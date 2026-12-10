@@ -60,36 +60,157 @@
  */
 #include "cpu/cpu.h"
 #include "cpu/exec.h"
+#include "cpu/memaccess.h"
+/* Shift double operation */
+typedef enum {
+    OPC_CALL_REL,
+    OPC_CALL_RM
+} CallOp;
 
+static u32 check_target(CPU *cpu, X86Insn *insn, u32 target, u32 limit) {
+    target &= exec_size_mask(insn->opsize);     // mask then check the bounds
+    if(target > limit)
+        cpu_raise_exception(cpu, EXC_GP, 0);
+    return target;
+}
+static void near_branch(CPU *cpu, X86Insn *insn, u32 target) {
+    target = check_target(cpu, insn, target, cpu->seg[SEG_CS].limit);
+    cpu->eip = target;
+}
+static void call_relative(CPU *cpu, X86Insn *insn, u8 call_op) {
+    u32 target = (call_op == OPC_CALL_REL) ?                        // read target address
+                    cpu->eip + insn->ops[0].imm :                   // relative address
+                    exec_read_operand(cpu, insn, &insn->ops[0]);    // from operand
+    target = check_target(cpu, insn, target, cpu->seg[SEG_CS].limit);
+    cpu_push(cpu, cpu->eip, insn->opsize);      // push return address
+    cpu->eip = target;                          // jump to the target address
+}
+static void read_far_pointer(CPU *cpu, X86Insn *insn, u32 *sel, u32 *off){
+    if(insn->ops[0].kind == OPK_FAR_PTR) {
+        *off = insn->ops[0].imm;
+        *sel = insn->ops[0].far_sel;
+    } else {
+        *off = cpu_read(cpu, insn->ops[0].seg, insn->ops[0].ea, insn->opsize);
+        *sel = cpu_read(cpu, insn->ops[0].seg, insn->ops[0].ea + insn->opsize, SIZE_WORD);
+    }
+}
 void op_jmp_rel(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
+    near_branch(cpu, insn, cpu->eip + insn->ops[0].imm);
 }
 void op_jmp_rm(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
+    u32 addr = exec_read_operand(cpu, insn, &insn->ops[0]);
+    near_branch(cpu, insn, addr);
 }
 void op_jmp_far(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
+    switch(cpu_current_mode(cpu)){
+        case CPU_MODE_REAL: {
+            u32 sel = 0, off = 0;
+            read_far_pointer(cpu, insn, &sel, &off);
+            off = check_target(cpu, insn, off, cpu->seg[SEG_CS].limit);
+            // Load the segment selector and eip as offset
+            segment_load_real_mode(cpu, SEG_CS, sel);
+            cpu->eip = off;
+            break;
+        }
+        case CPU_MODE_PROTECTED:
+            // Protected rules
+            O386_STUB_TODO(M2);
+            break;
+        case CPU_MODE_V8086:
+            // V86 rules
+            O386_STUB_TODO(M5);
+            break;
+        default:
+            LOG(LOG_ERROR, LOGC_CPU, "op_jmp_far cpu mode unknown, currently set to %d", cpu->mode);
+            break;
+    }
 }
 void op_jcc(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
+    u32 count = 0;
+    bool taken = false;
+    if(!insn->two_byte && insn->opcode == 0xE3) { // JCXZ / JECXZ
+        count = cpu_get_reg(cpu, REG_ECX, insn->addrsize);
+        taken = (count == 0);
+    } else {
+        taken = cpu_test_condition(cpu, insn->opcode & 0xF);
+    }
+    if(taken) near_branch(cpu, insn, cpu->eip + insn->ops[0].imm);
 }
+
 void op_call_rel(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
+    call_relative(cpu, insn, OPC_CALL_REL);
 }
 void op_call_rm(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
+    call_relative(cpu, insn, OPC_CALL_RM);
 }
 void op_call_far(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
+    switch(cpu_current_mode(cpu)){
+        case CPU_MODE_REAL: {
+            u32 sel = 0, off = 0;
+            read_far_pointer(cpu, insn, &sel, &off);        // read selector and offset
+            off = check_target(cpu, insn, off, cpu->seg[SEG_CS].limit);
+            // Push CS first, 32-bit opsize pushes a dword
+            cpu_push(cpu, cpu->seg[SEG_CS].selector, insn->opsize);
+            // Then push the return offset
+            cpu_push(cpu, cpu->eip, insn->opsize);
+            // Load CS and set EIP
+            segment_load_real_mode(cpu, SEG_CS, sel);
+            cpu->eip = off;
+            break;
+        }
+        case CPU_MODE_PROTECTED:
+            // Protected rules
+            O386_STUB_TODO(M2);
+            break;
+        case CPU_MODE_V8086:
+            // V86 rules
+            O386_STUB_TODO(M5);
+            break;
+        default:
+            LOG(LOG_ERROR, LOGC_CPU, "op_call_far cpu mode unknown, currently set to %d", cpu->mode);
+            break;
+    }
 }
 void op_ret_near(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
+    u32 ip = cpu_stack_peak(cpu, 0, insn->opsize);  // get saved IP in the stack
+    ip = check_target(cpu, insn, ip, cpu->seg[SEG_CS].limit);
+    // pop + imm16 release, then restore the eip from the stack
+    cpu_stack_adjust(cpu, insn->opsize + (insn->op_count ? insn->ops[0].imm : 0));
+    cpu->eip = ip;
 }
 void op_ret_far(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
+    switch(cpu_current_mode(cpu)){
+        case CPU_MODE_REAL: {
+            u32 ip = cpu_stack_peak(cpu, 0, insn->opsize);  // get saved IP in the stack
+            u32 cs = cpu_stack_peak(cpu, insn->opsize, insn->opsize) & 0xFFFF;
+            ip = check_target(cpu, insn, ip, cpu->seg[SEG_CS].limit);
+            // pop + imm16 release, then restore the eip from the stack
+            cpu_stack_adjust(cpu, 2*insn->opsize + (insn->op_count ? insn->ops[0].imm : 0));
+            // Load CS and set EIP
+            segment_load_real_mode(cpu, SEG_CS, cs);
+            cpu->eip = ip;
+            break;
+        }
+        case CPU_MODE_PROTECTED:
+            // Protected rules
+            O386_STUB_TODO(M2);
+            break;
+        case CPU_MODE_V8086:
+            // V86 rules
+            O386_STUB_TODO(M5);
+            break;
+        default:
+            LOG(LOG_ERROR, LOGC_CPU, "op_ret_far cpu mode unknown, currently set to %d", cpu->mode);
+            break;
+    }
 }
 void op_loop(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
+    u32 count = cp_get_reg(cpu, REG_ECX, insn->addrsize) - 1;       // decrement first, then test
+    cpu_set_reg(cpu, REG_ECX, insn->addrsize, count);               // save decremented ECX
+    bool taken = (count != 0);                                      // check if ECX is 0
+    if(insn->opcode == 0xE1) taken = taken && flags_get(cpu, EFLAGS_ZF);
+    if(insn->opcode == 0xE0) taken = taken && !flags_get(cpu, EFLAGS_ZF);
+    if(taken) near_branch(cpu, insn, cpu->eip + insn->ops[0].imm);  // loop back when ECX != 0
 }
 void op_int_n(CPU *cpu, X86Insn *insn) {
     cpu_request_event(cpu, insn->imm & 0xFF, EVENT_SOFTWARE_INT, false, 0);
