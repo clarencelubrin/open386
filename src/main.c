@@ -13,12 +13,21 @@
 int main(int argc, char **argv) {
     Config cfg;
     config_set_defaults(&cfg);
-    if (config_parse_args(&cfg, argc, argv) != 0) {
+    if (config_parse_args(&cfg, argc, argv) != 0 || config_validate(&cfg) != 0) {
         config_print_usage(argv[0]);
         return EXIT_FAILURE;
     }
-    /* M0: machine_create/machine_run are declared in machine.h but not implemented yet. */
-    O386_STUB_TODO(M1);
-    fprintf(stderr, "open386: scaffolding only (M0); see PLAN.md\n");
-    return EXIT_SUCCESS;
+    Machine *m = calloc(1, sizeof(*m));
+    if(m == NULL) {
+        return EXIT_FAILURE;
+    }
+    if (machine_create(m, &cfg)) {
+        free(m);
+        return EXIT_FAILURE;
+    }
+    machine_reset(m);
+    int rc = machine_run(m);
+    machine_destroy(m);
+    free(m);
+    return rc;
 }

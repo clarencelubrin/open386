@@ -5,7 +5,7 @@
  *          Model tables carry their documented reset values; CPUID leaf tables are M3/M7 work.
  */
 #include "cpu/cpu.h"
-
+#include <string.h>
 /* Strict 80386 DX, coprocessor socket empty: CR0.ET = 0. */
 const CPUModel cpu_model_i386dx = {
     .name = "i386dx",
@@ -46,7 +46,11 @@ const CPUModel cpu_model_i486dx = { .name = "i486dx", .description = "Intel486 D
 const CPUModel cpu_model_pentium = { .name = "pentium", .description = "Pentium (M7)" };
 
 const CPUModel *cpu_model_find(const char *name) {
-    O386_STUB_TODO(M1);
+    const CPUModel *models[4] = {&cpu_model_i386dx, &cpu_model_i386_icsos, &cpu_model_i486dx, &cpu_model_pentium};
+    for(int i=0; i<4; i++) {
+        if(strcmp(models[i]->name, name) == 0)
+            return models[i];
+    }
     return NULL;
 }
 int cpu_model_apply_overrides(CPUModel *dst, const CPUModel *base, const char *overrides) {

@@ -4,88 +4,303 @@
  * @details Board wiring and run loop (stub, M0). PLAN.md §6.5.
  */
 #include "machine/machine.h"
+#include <string.h>
 
+static u32 debug_port_read(void *ctx, u16 port, u8 size) {
+    return 0xFF;
+}
+static void debug_port_write(void *ctx, u16 port, u8 size, u32 value) {
+    putchar(value & 0xFF);
+    fflush(stdout);
+}
+static void pit_timer_fn(void *ctx, u64 now) {
+    Machine *m = ctx;
+    pit_tick(&m->pit, now);                                         // let the PIT advance and raise IRQ0
+    machine_arm_timer(m, m->pit_timer, pit_next_deadline(&m->pit)); // schedule its next event
+}
+static void fdc_timer_fn(void *ctx, u64 now) {
+    Machine *m = ctx;
+    fdc_tick(&m->fdc, now);                                         // let the FDC advance and raise IRQ0
+    machine_arm_timer(m, m->fdc_timer, fdc_next_deadline(&m->fdc)); // schedule its next event
+}
+static void cmos_timer_fn(void *ctx, u64 now) {
+    Machine *m = ctx;
+    cmos_tick(&m->cmos, now);
+    machine_arm_timer(m, m->cmos_timer, now + machine_cycles_from_ns(m, 1000000000ull));  // every 1 s
+}
 int machine_create(Machine *m, const Config *cfg) {
-    O386_STUB_TODO(M1);
+    memset(m, 0, sizeof *m);
+    m->cfg = *cfg;
+    m->core_hz = cfg->core_mhz ? cfg->core_mhz * 1000000 : MACHINE_DEFAULT_CORE_HZ;
+    
+    // Initialize memory and iobus
+    if(mem_init(&m->mem, cfg->ram_mb << 20) != 0) goto fail;
+    iobus_init(&m->io);
+
+    // Initialize CPU
+    const CPUModel *model = cpu_model_find(cfg->cpu_model);
+    if(!model) {
+        LOG(LOG_ERROR, LOGC_MACHINE, "cannot find model, cpu model unknown");
+        goto fail;
+    }
+    CPUHooks hooks = (CPUHooks) {
+        .ctx = m,
+        .intr_ack   = machine_intr_ack,
+        .halt       = machine_cpu_halted,
+        .shutdown   = machine_request_shutdown,
+        .code_fetch_hook = machine_code_fetch_hook
+    };
+    if(cpu_init(&m->cpu, model, &m->mem, &m->io, &hooks) != 0) goto fail;
+
+    // Initialize devices
+    pic_init(&m->pic, machine_pic_intr_out, m);
+    irq_line_init(&m->irq_lines[0], machine_set_irq, m, 0);
+    irq_line_init(&m->irq_lines[1], machine_set_irq, m, 1);
+    irq_line_init(&m->irq_lines[6], machine_set_irq, m, 6);
+    irq_line_init(&m->irq_lines[8], machine_set_irq, m, 8);
+    irq_line_init(&m->irq_lines[12], machine_set_irq, m, 12);
+    dma_init(&m->dma, &m->mem);
+    pit_init(&m->pit, m->core_hz, &m->irq_lines[0]);
+    kbd_init(&m->kbd, &m->irq_lines[1], &m->irq_lines[12], machine_set_a20, machine_request_reset, m);
+    fdc_init(&m->fdc, &m->irq_lines[6], &m->dma);
+    cmos_init(&m->cmos, m->core_hz, &m->irq_lines[8]);  
+    u32 ram_kb = cfg->ram_mb * 1024;
+    cmos_set_memory_sizes(&m->cmos, 640, ram_kb > 1024 ? ram_kb - 1024 : 0);
+    vga_init(&m->vga);
+
+    // Register timers
+    m->pit_timer = machine_add_timer(m, pit_timer_fn, m, "pit");
+    m->fdc_timer = machine_add_timer(m, fdc_timer_fn, m, "fdc");
+    m->cmos_timer = machine_add_timer(m, cmos_timer_fn, m, "cmos");
+    // Later: kbd, vga timers
+
+    // Ports
+    if(iobus_register(&m->io, 0x00, 0x10, dma_io_read, dma_io_write, &m->dma, "DMA") != 0) goto fail;
+    if(iobus_register(&m->io, 0x81, 0x0F, dma_io_read, dma_io_write, &m->dma, "DMA") != 0) goto fail;
+    if(iobus_register(&m->io, 0xC0, 0x20, dma_io_read, dma_io_write, &m->dma, "DMA") != 0) goto fail;
+    if(iobus_register(&m->io, 0x20, 0x02, pic_io_read, pic_io_write, &m->pic, "PIC master") != 0) goto fail;
+    if(iobus_register(&m->io, 0xA0, 0x02, pic_io_read, pic_io_write, &m->pic, "PIC slave") != 0) goto fail;
+    if(iobus_register(&m->io, 0x40, 0x04, pit_io_read, pit_io_write, &m->pit, "PIT") != 0) goto fail;
+    if(iobus_register(&m->io, 0x60, 0x01, kbd_io_read, kbd_io_write, &m->kbd, "KBD") != 0) goto fail;
+    if(iobus_register(&m->io, 0x64, 0x01, kbd_io_read, kbd_io_write, &m->kbd, "KBD") != 0) goto fail;
+    if(iobus_register(&m->io, 0x70, 0x02, cmos_io_read, cmos_io_write, &m->cmos, "CMOS") != 0) goto fail;
+    if(iobus_register(&m->io, 0x80, 0x01, machine_port_io_read, machine_port_io_write, m, "board (POST)") != 0) goto fail;
+    if(iobus_register(&m->io, 0x92, 0x01, machine_port_io_read, machine_port_io_write, m, "board (fast A20)") != 0) goto fail;
+    if(iobus_register(&m->io, 0x3F0, 0x08, fdc_io_read, fdc_io_write, &m->fdc, "FDC") != 0) goto fail;
+    if(iobus_register(&m->io, 0x3B0, 0x30, vga_io_read, vga_io_write, &m->vga, "VGA") != 0) goto fail;
+    if(iobus_register(&m->io, 0xE9, 0x01, debug_port_read, debug_port_write, NULL, "debug console") != 0) goto fail;
+
+    // MMIO
+    if(mem_map_mmio(&m->mem, 0xA0000, 0x20000, vga_mmio_read, vga_mmio_write, &m->vga, "VGA") != 0) goto fail;
+
+    // BIOS ROM
+    if(bios_init(&m->bios, m) != 0) goto fail;
+    bios_build_rom(&m->bios);
+    if(mem_map_rom(&m->mem, BIOS_ROM_BASE, m->bios.rom, BIOS_ROM_SIZE, "bios") != 0) goto fail;
+    if(mem_map_rom_alias(&m->mem, 0xFFFF0000, BIOS_ROM_BASE, BIOS_ROM_SIZE, "bios-high") != 0) goto fail;
+
+    if(cfg->floppy_a_path)
+        if(machine_attach_floppy(m, 0, cfg->floppy_a_path) != 0) {
+            // goto fail register device timers 
+            goto fail;
+        }
+
     return 0;
+
+    fail:
+        mem_destroy(&m->mem); 
+        return -1;
 }
 void machine_destroy(Machine *m) {
-    O386_STUB_TODO(M1);
+    fdc_detach_image(&m->fdc, 0);   // closes the image file
+    fdc_detach_image(&m->fdc, 1);
+    mem_destroy(&m->mem);           // frees RAM
 }
 void machine_reset(Machine *m) {
-    O386_STUB_TODO(M1);
+    cpu_reset(&m->cpu);
+    pic_reset(&m->pic);
+    pit_reset(&m->pit);
+    dma_reset(&m->dma);
+    kbd_reset(&m->kbd);
+    cmos_reset(&m->cmos);
+    vga_reset(&m->vga);
+    mem_set_a20(&m->mem, false);
+    fdc_reset(&m->fdc, true);
+
+    // rearm device timers
+    machine_arm_timer(m, m->pit_timer,  pit_next_deadline(&m->pit));
+    machine_arm_timer(m, m->fdc_timer,  fdc_next_deadline(&m->fdc));
+    machine_arm_timer(m, m->cmos_timer, m->clock + machine_cycles_from_ns(m, 1000000000ull));
+
+    bios_post(&m->bios);
+    m->reset_requested = false;
 }
 int machine_run(Machine *m) {
-    O386_STUB_TODO(M1);
-    return 0;
+    m->running = true;
+    u64 executed = 0;
+    while(m->running && !m->shutdown_requested) {
+        if(m->reset_requested) machine_reset(m);    // handle machine reset requests
+        if(m->cpu.halted) {
+            // Stop if it reached the max instructions, if any is set
+            if(m->cfg.max_instructions && ++executed >= m->cfg.max_instructions)
+                break;
+            // Halt can be resumed by enabled interrupt, NMI, or reset.
+            // If an interrupt (or NMI) is used to resume execution after HLT
+            // Saved CS:IP value points to the instruction following HLT
+            bool intr_flag = flags_get(&m->cpu, EFLAGS_IF);
+            bool nmi_ok = m->cpu.nmi_pending && !m->cpu.nmi_masked;
+            bool intr_ok = m->cpu.intr_line && intr_flag;
+            if(nmi_ok || intr_ok) {
+                // fall through machine step, cpu delivers it
+            } else if(!intr_flag) {
+                // Nothing can ever wake it since the interrupt flag is not set
+                // No interrupts can ever wake it, since nmi is not ok
+                LOG(LOG_ERROR, LOGC_MACHINE, "halted with interrupts disabled at 0x%X:0x%X", m->cpu.seg[SEG_CS].selector, m->cpu.eip);
+                m->exit_code = MACHINE_EXIT_DEAD_HALT;
+                break;
+            } else {
+                // Handle halted state
+                u64 d = machine_next_deadline(m);
+                if(d == UINT64_MAX) {
+                    LOG(LOG_ERROR, LOGC_MACHINE, "halted with no wake source");
+                    m->exit_code = MACHINE_EXIT_NO_WAKE;
+                    break;
+                }
+                m->clock = d;   // fast forward virtual time, no instruction in between
+                machine_process_timers(m);
+                continue;       // Busy wait for future IRQ
+            }
+        }
+        machine_step(m);
+        // Stop if it reached the max instructions, if any is set
+        if(m->cfg.max_instructions && ++executed >= m->cfg.max_instructions)
+            break;
+        if(m->clock >= m->next_ui_poll) {
+            // display poll/render
+            m->next_ui_poll = m->clock + MACHINE_UI_POLL_CYCLES;
+        }
+    }
+    return m->exit_code;
 }
 u32 machine_step(Machine *m) {
-    O386_STUB_TODO(M1);
-    return 0;
+    u32 cycles = cpu_step(&m->cpu); // cpu step then update clock
+    m->clock += cycles;
+    // Process timers if there is a deadline
+    if(m->clock >= machine_next_deadline(m))
+        machine_process_timers(m);
+    return cycles;
 }
 void machine_request_reset(void *ctx) {
-    O386_STUB_TODO(M1);
+    Machine *m = (Machine *) ctx;
+    m->reset_requested = true;
 }
 void machine_request_shutdown(void *ctx) {
-    O386_STUB_TODO(M1);
+    Machine *m = (Machine *) ctx;
+    LOG(LOG_ERROR, LOGC_MACHINE, "CS:EIP at 0x%X:0x%X, vector 0x%X", m->cpu.seg[SEG_CS].selector, m->cpu.eip, m->cpu.exc.vector);
+    m->shutdown_requested = true;
+    m->exit_code = MACHINE_EXIT_SHUTDOWN;
 }
+/* IRQ line changing, device -> PIC */
 void machine_set_irq(void *ctx, u8 irq, bool level) {
-    O386_STUB_TODO(M1);
+    Machine *m = (Machine *) ctx;
+    pic_set_irq(&m->pic, irq, level);
 }
+/* INTR pin changing, PIC -> CPU */
 void machine_pic_intr_out(void *ctx, bool level) {
-    O386_STUB_TODO(M1);
+    Machine *m = (Machine *) ctx;
+    cpu_set_intr(&m->cpu, level);
 }
+/* INTA cycle, CPU -> PIC -> vector back */
 u8 machine_intr_ack(void *ctx) {
-    O386_STUB_TODO(M1);
-    return 0;
+    Machine *m = (Machine *) ctx;
+    return pic_acknowledge(&m->pic);
 }
 void machine_set_a20(void *ctx, bool enabled) {
-    O386_STUB_TODO(M1);
+    Machine *m = (Machine *) ctx;
+    mem_set_a20(&m->mem, enabled);
 }
 bool machine_code_fetch_hook(void *ctx, u32 phys_eip) {
-    O386_STUB_TODO(M1);
-    return false;
+    Machine *m = (Machine *) ctx;
+    if(!bios_is_entry_point(&m->bios, phys_eip)) return false;
+    bios_trap(&m->bios, phys_eip);
+    return true;
 }
 void machine_cpu_halted(void *ctx) {
     O386_STUB_TODO(M1);
 }
 int machine_add_timer(Machine *m, machine_timer_fn fire, void *ctx, const char *name) {
-    O386_STUB_TODO(M1);
+    for(int i = 0; i < MACHINE_MAX_TIMERS; i++) {
+        if(m->timers[i].fire == NULL) {
+            m->timers[i] = (MachineTimer) {
+                .active = false,
+                .fire = fire,
+                .ctx = ctx,
+                .name = name
+            };
+            return i;
+        }
+    }
     return -1;
 }
 void machine_arm_timer(Machine *m, int id, u64 deadline) {
-    O386_STUB_TODO(M1);
+    m->timers[id].deadline = deadline;
+    m->timers[id].active = true;
 }
 void machine_cancel_timer(Machine *m, int id) {
-    O386_STUB_TODO(M1);
+    m->timers[id].active = false;
 }
 void machine_process_timers(Machine *m) {
-    O386_STUB_TODO(M1);
+    for(int i = 0; i < MACHINE_MAX_TIMERS; i++) {
+        MachineTimer *t = &m->timers[i];
+        if(t->active && t->deadline <= m->clock) {
+            t->active = false;          // disarm first
+            t->fire(t->ctx, m->clock);  // then call
+        }
+    }
 }
 u64 machine_next_deadline(const Machine *m) {
-    O386_STUB_TODO(M1);
-    return ~0ull;
+    u64 best = UINT64_MAX;  // max means nothing is scheduled
+    for(int i = 0; i < MACHINE_MAX_TIMERS; i++) {
+        if(m->timers[i].active && m->timers[i].deadline < best)
+            best = m->timers[i].deadline;
+    }
+    return best;
 }
 u64 machine_cycles_from_ns(const Machine *m, u64 ns) {
-    O386_STUB_TODO(M1);
-    return 0;
+    const u64 NS_PER_SEC = 1000000000ull;
+    return (ns / NS_PER_SEC) * m->core_hz
+         + (ns % NS_PER_SEC) * m->core_hz / NS_PER_SEC;
 }
 u64 machine_cycles_from_pit_ticks(const Machine *m, u64 ticks) {
-    O386_STUB_TODO(M1);
-    return 0;
+    return ticks * m->core_hz / 1193182;
 }
+
 int machine_attach_floppy(Machine *m, u8 drive, const char *path) {
-    O386_STUB_TODO(M1);
-    return 0;
+    return fdc_attach_image(&m->fdc, drive, path, false);
 }
 int machine_load_bios_rom(Machine *m, const char *path) {
     O386_STUB_TODO(M6);
     return -1;
 }
 u32 machine_port_io_read(void *ctx, u16 port, u8 size) {
-    O386_STUB_TODO(M1);
+    Machine *m = ctx;
+    switch(port) {
+        case 0x80:
+            return m->post_code;
+        case 0x92:
+            return mem_get_a20(&m->mem) << 1;
+    }
     return 0xFF;
 }
 void machine_port_io_write(void *ctx, u16 port, u8 size, u32 value) {
-    O386_STUB_TODO(M1);
+    Machine *m = ctx;
+    switch(port) {
+        case 0x80:
+            m->post_code = value;
+            break;
+        case 0x92:
+            machine_set_a20(m, value & 2);
+            if(value & 1) machine_request_reset(m);
+            break;
+    }
 }

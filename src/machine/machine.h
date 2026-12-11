@@ -63,11 +63,19 @@ typedef struct machine {
     BIOS        bios;
     u8 post_code;
 
+    // timer ids
+    int pit_timer, fdc_timer, kbd_timer, cmos_timer, vga_timer; 
+
     Display *display;
     Trace   *trace;
     Monitor *monitor;
     GDBStub *gdb;
 
+    // irq lines only used for initialization of devices
+    // later on the devices will copy the contents and never refer to this again
+    // might fix in another time...
+    IRQLine irq_lines[16];      
+    
     u64  clock;                 // virtual cycles
     u32  core_hz;
     MachineTimer timers[MACHINE_MAX_TIMERS];
@@ -77,6 +85,13 @@ typedef struct machine {
     bool shutdown_requested;
     int  exit_code;
 } Machine;
+
+enum machine_exit {
+    MACHINE_EXIT_OK        = 0,  // guest asked to power off / normal end
+    MACHINE_EXIT_SHUTDOWN  = 2,  // triple fault (what machine_request_shutdown already uses)
+    MACHINE_EXIT_DEAD_HALT = 3,  // HLT with IF=0 and no NMI: can never resume
+    MACHINE_EXIT_NO_WAKE   = 4,  // halted, IF=1, but no timer will ever fire
+};
 
 int machine_create(Machine *m, const Config *cfg);
 void machine_destroy(Machine *m);

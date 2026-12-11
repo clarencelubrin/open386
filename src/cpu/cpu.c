@@ -96,6 +96,10 @@ void cpu_reset(CPU *cpu) {
 }
 u32 cpu_step(CPU *cpu) {
     if(cpu->shutdown) return 0;
+    u32 lin = cpu->seg[SEG_CS].base + cpu->eip;
+    // Check if the linear EIP is inside F0000-FFFFF -> it is inside the BIOS
+    if(cpu->hooks.code_fetch_hook && (lin >= 0xF0000 && lin <= 0xFFFFF))
+        if(cpu->hooks.code_fetch_hook(cpu->hooks.ctx, lin)) return 1;  // return small cycle count
     // Store the current EIP and ESP before any prefix byte is fetched
     cpu->cur.start_eip = cpu->eip;
     cpu->cur.start_esp = cpu->gpr[REG_ESP];

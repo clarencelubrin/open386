@@ -115,8 +115,8 @@ int config_parse_args(Config *cfg, int argc, char **argv) {
         } else if (!strcmp(a, "-m")) {      // Set memory size
             NEED_ARG();
             // Validate the size of the passed memory size for the open836 emulator
-            if (!parse_u64(argv[i], &n) || n == 0 || n > 4096) {
-                fprintf(stderr, "open386: bad memory size '%s' (1..4096 MiB)\n", argv[i]);
+            if (!parse_u64(argv[i], &n) || n == 0 || n > 4095) {
+                fprintf(stderr, "open386: bad memory size '%s' (1..4095 MiB)\n", argv[i]);
                 return -1;
             }
             cfg->ram_mb = (u32)n;
@@ -223,8 +223,8 @@ void config_print_usage(const char *argv0) {
 
 /* Validation of configuration set by the user */
 int config_validate(const Config *cfg) {
-    if (cfg->ram_mb == 0 || cfg->ram_mb > 4096) {   // Validate ram size, must be 1-4096 MiB
-        fprintf(stderr, "open386: RAM must be 1..4096 MiB\n");
+    if (cfg->ram_mb == 0 || cfg->ram_mb > 4095) {   // Validate ram size, must be 1-4095 MiB
+        fprintf(stderr, "open386: RAM must be 1..4095 MiB\n");
         return -1;
     }
     if (cfg->core_mhz == 0) {                       // Clock MHz must be non-zero
