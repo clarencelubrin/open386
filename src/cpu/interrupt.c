@@ -483,13 +483,13 @@ bool cpu_service_pending_events(CPU *cpu) {
         cpu->halted = false;
         // Dispatch the EVENT_NMI
         cpu_dispatch_event(cpu, 2, EVENT_NMI, false, 0);
-        // Dispatch interrupts if any
-        if(cpu->intr_line && flags_get(cpu, EFLAGS_IF) && cpu->hooks.intr_ack != NULL) {
-            u32 vector = cpu->hooks.intr_ack(cpu->hooks.ctx);
-            cpu->halted = false;
-            cpu_dispatch_event(cpu, vector, EVENT_EXTERNAL_INTR, false, 0);
-            return true;
-        }
+    }
+    // Dispatch interrupts if any
+    if(cpu->intr_line && flags_get(cpu, EFLAGS_IF) && cpu->hooks.intr_ack != NULL) {
+        u32 vector = cpu->hooks.intr_ack(cpu->hooks.ctx);
+        cpu->halted = false;
+        cpu_dispatch_event(cpu, vector, EVENT_EXTERNAL_INTR, false, 0);
+        return true;
     }
     return false;
 }
