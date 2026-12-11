@@ -129,18 +129,18 @@ u32 cpu_step(CPU *cpu) {
         return 0;  
 
     if(cpu->inhibit_interrupts) {
-        cpu->inhibit_interrupts = 0;    // used up, protects exactly one
+        cpu->inhibit_interrupts = 0;        // used up, protects exactly one
     } else {
         // debug_deliver_pending_traps      (later)
-        // cpu_service_pending_events       (IRQ/NMI, honoring IF)
+        cpu_service_pending_events(cpu);    // (IRQ/NMI, honoring IF)
     }
     return 1;                    // Return the cycle count from either path
 }
 void cpu_set_intr(CPU *cpu, bool level) {
-    O386_STUB_TODO(M1);
+    cpu->intr_line = level;
 }
 void cpu_raise_nmi(CPU *cpu) {
-    O386_STUB_TODO(M1);
+    cpu->nmi_pending = true;
 }
 void cpu_update_mode(CPU *cpu) {
     O386_STUB_TODO(M2);

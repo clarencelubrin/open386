@@ -477,6 +477,19 @@ const char *exception_name(u8 vector) {
 }
 bool cpu_service_pending_events(CPU *cpu) {
     // Call the cpu_dispatch_event directly
-    O386_STUB_TODO(M1);
+    if(cpu->nmi_pending && !cpu->nmi_masked) {
+        // Masked until IRET
+        cpu->nmi_pending = false; cpu->nmi_masked = true;
+        cpu->halted = false;
+        // Dispatch the EVENT_NMI
+        cpu_dispatch_event(cpu, 2, EVENT_NMI, false, 0);
+        // Dispatch interrupts if any
+        if(cpu->intr_line && flags_get(cpu, EFLAGS_IF) && cpu->hooks.intr_ack != NULL) {
+            u32 vector = cpu->hooks.intr_ack(cpu->hooks.ctx);
+            cpu->halted = false;
+            cpu_dispatch_event(cpu, vector, EVENT_EXTERNAL_INTR, false, 0);
+            return true;
+        }
+    }
     return false;
 }
