@@ -69,8 +69,7 @@ void op_mov_cr(CPU *cpu, X86Insn *insn) {
             insn->ops[0].reg : insn->ops[1].reg;
     // If CR is not 0, 2, or 3
     // CR4 only with pentium feature
-    bool cr4_feature = (n != 4 && (cpu->model->features & CPUF_CR4));
-    if(n != 0 && n != 2 && n != 3 && cr4_feature)  
+    if(!(n == 0 || n == 2 || n == 3 || (n == 4 && cpu_has_feature(cpu, CPUF_CR4))))
         cpu_raise_exception(cpu, EXC_UD, 0);
     if(insn->opcode == 0x20)
         cpu_set_reg(cpu, reg, SIZE_DWORD, cpu_read_cr(cpu, n));

@@ -417,7 +417,9 @@ void decode_operands(CPU *cpu, X86Insn *insn) {
                 // OPS_Rd register only regardless of mod value
                 // OPS_G* register field
                 else                    ops->kind = (ops->size == 1) ? OPK_REG8 : OPK_REG;
-                ops->reg = insn->modrm.reg;
+                // For Rd, it uses modrm.rmm
+                ops->reg = (spec == OPS_Rd) ? 
+                    insn->modrm.rm : insn->modrm.reg;
                 break;
             }
             case OPS_Zb: case OPS_Zv: {

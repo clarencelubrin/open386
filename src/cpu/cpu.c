@@ -203,8 +203,7 @@ void cpu_write_cr4(CPU *cpu, u32 value) {
     O386_STUB_TODO(M7);
 }
 u32 cpu_read_cr(CPU *cpu, u8 n) {
-    O386_STUB_TODO(M2);
-    return 0;
+    return cpu->cr[n];
 }
 /* Get register value from 3-bit register field */
 u32 cpu_get_reg(const CPU *cpu, u8 reg, u8 size) {
