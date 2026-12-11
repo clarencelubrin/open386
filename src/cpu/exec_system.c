@@ -69,8 +69,9 @@ void op_lmsw(CPU *cpu, X86Insn *insn) {
     new |= old & CR0_PE;
     cpu_write_cr0(cpu, new);
 }
+/* Store machine status word */
 void op_smsw(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
+    exec_write_operand(cpu, insn, &insn->ops[0], cpu->cr[0] & 0xFFFF);
 }
 void op_clts(CPU *cpu, X86Insn *insn) {
     O386_STUB_TODO(M1);
