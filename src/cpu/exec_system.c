@@ -21,6 +21,18 @@ static void load_desc_table(CPU *cpu, X86Insn *insn, bool is_global) {
     else            cpu->idtr = n;
 }
 
+static void store_desc_table(CPU *cpu, X86Insn *insn, bool is_global) {
+    Operand *m = &insn->ops[0];
+    u32 limit = (is_global) ? cpu->gdtr.limit : cpu->idtr.limit;
+    u32 base  = (is_global) ? cpu->gdtr.base : cpu->idtr.base;
+
+    // Mask the base if SIZE_WORD
+    if(insn->opsize == SIZE_WORD)   base &= 0x00FFFFFF;
+
+    cpu_write(cpu, m->seg, m->ea, SIZE_WORD, limit);
+    cpu_write(cpu, m->seg, m->ea + 2, SIZE_DWORD, base);
+}
+
 /* Load global descriptor table register */
 void op_lgdt(CPU *cpu, X86Insn *insn) {
     load_desc_table(cpu, insn, true);
@@ -29,11 +41,13 @@ void op_lgdt(CPU *cpu, X86Insn *insn) {
 void op_lidt(CPU *cpu, X86Insn *insn) {
     load_desc_table(cpu, insn, false);
 }
+/* Store global descriptor table register */
 void op_sgdt(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
+    store_desc_table(cpu, insn, true);
 }
+/* Store local descriptor table register */
 void op_sidt(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
+    store_desc_table(cpu, insn, false);
 }
 void op_lldt(CPU *cpu, X86Insn *insn) {
     O386_STUB_TODO(M1);

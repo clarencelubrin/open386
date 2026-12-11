@@ -102,9 +102,27 @@ void op_pop(CPU *cpu, X86Insn *insn) {
     exec_write_operand(cpu, insn, &insn->ops[0], v);
 }
 void op_pop_sreg(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
-    // Pop the sreg from the stack
-    // if (seg == SEG_SS) cpu->inhibit_interrupts = 1; // set after the load succeeds
+    u8 seg = insn->ops[0].reg;
+    u32 v = cpu_pop(cpu, insn->opsize);
+    // Load segment by mode
+    switch(cpu_current_mode(cpu)){
+        case CPU_MODE_REAL: {
+            segment_load_real_mode(cpu, seg, v & 0xFFFF);
+            break;
+        }
+        case CPU_MODE_PROTECTED:
+            // Protected rules
+            O386_STUB_TODO(M2);
+            break;
+        case CPU_MODE_V8086:
+            // V86 rules
+            O386_STUB_TODO(M5);
+            break;
+        default:
+            LOG(LOG_ERROR, LOGC_CPU, "op_pop_sreg cpu mode unknown, currently set to %d", cpu->mode);
+            break;
+    }
+    if (seg == SEG_SS) cpu->inhibit_interrupts = 1; // set after the load succeeds
     // For POP SS, add ESP to the rollback listusing cur.start_esp
 }
 void op_pusha(CPU *cpu, X86Insn *insn) {

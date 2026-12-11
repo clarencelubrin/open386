@@ -323,5 +323,6 @@ void op_shrd(CPU *cpu, X86Insn *insn) {
     shift_double_calculate(cpu, insn, OPSD_SHRD);
 }
 void op_setcc(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
+    u32 cond = insn->opcode & 0x0F;
+    exec_write_operand(cpu, insn, &insn->ops[0], cpu_test_condition(cpu, cond) ? 1 : 0);
 }

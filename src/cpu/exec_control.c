@@ -226,8 +226,14 @@ void op_iret(CPU *cpu, X86Insn *insn) {
 }
 void op_bound(CPU *cpu, X86Insn *insn) {
     // Read lower/upper bounds from memory, index from register (needs operand decoding)
-    // if index < lower or index > upper
-        // cpu_raise_exception(EXC_BR)
-        // fault -> longjmp -> EIP roll back to BOUND
-    O386_STUB_TODO(M1);
+    u32 a = exec_read_operand(cpu, insn, &insn->ops[0]);
+    u32 lower = cpu_read(cpu, insn->ops[1].seg, insn->ops[1].ea, insn->opsize);
+    u32 upper = cpu_read(cpu, insn->ops[1].seg, insn->ops[1].ea + insn->opsize, insn->opsize);
+
+    s32 idx = (s32) exec_sign_extend(a, insn->ops[0].size, SIZE_DWORD);
+    s32 lower_se = (s32) exec_sign_extend(lower, insn->opsize, SIZE_DWORD);
+    s32 upper_se = (s32) exec_sign_extend(upper, insn->opsize, SIZE_DWORD);
+
+    if(idx < lower_se || idx > upper_se)
+        cpu_raise_exception(cpu, EXC_BR, 0);    // faults, EIP rewinds to BOUNDS
 }
