@@ -188,7 +188,13 @@ u8 cpu_stack_addrsize(const CPU *cpu) {
     return SIZE_WORD;
 }
 void cpu_write_cr0(CPU *cpu, u32 value) {
-    O386_STUB_TODO(M2);
+    u32 old = cpu->cr[0];
+    if((value & CR0_PG) && !(value & CR0_PE)) cpu_raise_exception(cpu, EXC_GP, 0);
+    u32 new = value & CR0_I386_WRITABLE;
+    new |= old & CR0_ET;
+    cpu->cr[0] = new;
+    if((old ^ new) & CR0_PE) cpu_update_mode(cpu);
+    if((old ^ new) & CR0_PG) tlb_flush_all(cpu);
 }
 void cpu_write_cr3(CPU *cpu, u32 value) {
     O386_STUB_TODO(M3);

@@ -5,12 +5,29 @@
  */
 #include "cpu/cpu.h"
 #include "cpu/exec.h"
+#include "cpu/memaccess.h"
+#include "io/ioport.h"
 
-void op_lgdt(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
+static void load_desc_table(CPU *cpu, X86Insn *insn, bool is_global) {
+    Operand *m = &insn->ops[0];
+    u32 limit = cpu_read(cpu, m->seg, m->ea, SIZE_WORD);
+    u32 base = cpu_read(cpu, m->seg, m->ea + 2, SIZE_DWORD);
+
+    // Mask the base if SIZE_WORD
+    if(insn->opsize == SIZE_WORD)   base &= 0x00FFFFFF;
+    // Update the descriptor table
+    DescTableReg n = (DescTableReg) {.base = base, .limit = limit};
+    if(is_global)   cpu->gdtr = n;
+    else            cpu->idtr = n;
 }
+
+/* Load global descriptor table register */
+void op_lgdt(CPU *cpu, X86Insn *insn) {
+    load_desc_table(cpu, insn, true);
+}
+/* Load local descriptor table register */
 void op_lidt(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
+    load_desc_table(cpu, insn, false);
 }
 void op_sgdt(CPU *cpu, X86Insn *insn) {
     O386_STUB_TODO(M1);
@@ -30,8 +47,13 @@ void op_ltr(CPU *cpu, X86Insn *insn) {
 void op_str(CPU *cpu, X86Insn *insn) {
     O386_STUB_TODO(M1);
 }
+/* Load machine status word */
 void op_lmsw(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
+    u32 src = exec_read_operand(cpu, insn, &insn->ops[0]);
+    u32 old = cpu->cr[CREG_CR0];
+    u32 new = (old & ~CR0_MSW_MASK) | (src & CR0_MSW_MASK);
+    new |= old & CR0_PE;
+    cpu_write_cr0(cpu, new);
 }
 void op_smsw(CPU *cpu, X86Insn *insn) {
     O386_STUB_TODO(M1);
@@ -39,8 +61,25 @@ void op_smsw(CPU *cpu, X86Insn *insn) {
 void op_clts(CPU *cpu, X86Insn *insn) {
     O386_STUB_TODO(M1);
 }
+/* Move control register*/
 void op_mov_cr(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
+    u8 n = (insn->ops[0].kind == OPK_CREG) ?
+                insn->ops[0].reg : insn->ops[1].reg;
+    u8 reg = (insn->ops[0].kind == OPK_REG) ?
+            insn->ops[0].reg : insn->ops[1].reg;
+    // If CR is not 0, 2, or 3
+    // CR4 only with pentium feature
+    bool cr4_feature = (n != 4 && (cpu->model->features & CPUF_CR4));
+    if(n != 0 && n != 2 && n != 3 && cr4_feature)  
+        cpu_raise_exception(cpu, EXC_UD, 0);
+    if(insn->opcode == 0x20)
+        cpu_set_reg(cpu, reg, SIZE_DWORD, cpu_read_cr(cpu, n));
+    else {
+        u32 v = cpu_get_reg(cpu, reg, SIZE_DWORD);
+        if(n == 0) cpu_write_cr0(cpu, v);
+        if(n == 3) cpu_write_cr3(cpu, v);
+        if(n == 2) cpu->cr[2] = v;
+    }
 }
 void op_mov_dr(CPU *cpu, X86Insn *insn) {
     O386_STUB_TODO(M1);
@@ -69,9 +108,18 @@ void op_hlt(CPU *cpu, X86Insn *insn) {
     cpu->halted = true;
     if(cpu->hooks.halt != NULL) cpu->hooks.halt(cpu->hooks.ctx);
 }
+
+/* Input from port */
 void op_in(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
+    u8 size = insn->ops[0].size;
+    u32 port = exec_read_operand(cpu, insn, &insn->ops[1]);
+    u32 v = io_read(cpu->io, port, size);
+    exec_write_operand(cpu, insn, &insn->ops[0], v);
 }
+/* Output from port */
 void op_out(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
+    u8 size = insn->ops[1].size;
+    u32 port = exec_read_operand(cpu, insn, &insn->ops[0]);
+    u32 v = exec_read_operand(cpu, insn, &insn->ops[1]);
+    io_write(cpu->io, port, size, v);
 }
