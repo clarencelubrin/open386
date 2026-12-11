@@ -62,6 +62,37 @@ static void test_fifo_write(void *ctx, u16 port, u8 size, u32 value) {
     }
 }
 
+/* Test interrupt controller on ports 0xD0..0xD3, so asm tests can raise
+ * hardware interrupts at a known instruction.
+ *   0xD0 write: raise INTR with vector = value (level stays up until acknowledged)
+ *   0xD1 read:  number of interrupt-acknowledge cycles so far
+ *   0xD2 write: raise NMI
+ *   0xD3 write: raise NMI and INTR (vector = value) in the same instruction
+ * The CPU's intr_ack hook returns the vector and lowers the line, like an 8259A. */
+#define TEST_PIC_PORT 0xD0
+static struct { u8 vector; u8 acks; } test_pic;
+
+static u32 test_pic_read(void *ctx, u16 port, u8 size) {
+    (void) ctx; (void) size;
+    if(port == TEST_PIC_PORT + 1) return test_pic.acks;
+    return 0;
+}
+static void test_pic_write(void *ctx, u16 port, u8 size, u32 value) {
+    (void) ctx; (void) size;
+    switch(port - TEST_PIC_PORT) {
+        case 0: test_pic.vector = (u8) value; cpu_set_intr(&cpu, true); break;
+        case 2: cpu_raise_nmi(&cpu); break;
+        case 3: test_pic.vector = (u8) value; cpu_set_intr(&cpu, true); cpu_raise_nmi(&cpu); break;
+        default: break;
+    }
+}
+static u8 test_pic_intr_ack(void *ctx) {
+    (void) ctx;
+    test_pic.acks++;
+    cpu_set_intr(&cpu, false);
+    return test_pic.vector;
+}
+
 /* Fixture initialization */
 static void fixture_init(u32 ram_bytes, const char *path) {
     if (mem_init(&mem, ram_bytes) != 0) {
@@ -70,9 +101,10 @@ static void fixture_init(u32 ram_bytes, const char *path) {
     }
     iobus_init(&io);
     iobus_register(&io, TEST_FIFO_PORT, 8, test_fifo_read, test_fifo_write, NULL, "test-fifo");
+    iobus_register(&io, TEST_PIC_PORT, 4, test_pic_read, test_pic_write, NULL, "test-pic");
     hooks = (CPUHooks) {
         .ctx = NULL,
-        .intr_ack = NULL,
+        .intr_ack = test_pic_intr_ack,
         .halt = NULL,
         .shutdown = NULL,
         .code_fetch_hook = NULL,
