@@ -13,6 +13,12 @@ static void debug_port_write(void *ctx, u16 port, u8 size, u32 value) {
     putchar(value & 0xFF);
     fflush(stdout);
 }
+/* Wrapper that IO writes to PIT, then re-arm the device's machine timer */
+static void pit_port_write(void *ctx, u16 port, u8 size, u32 value) {
+    Machine *m = ctx;
+    pit_io_write(&m->pit, port, size, value);
+    machine_arm_timer(m, m->pit_timer, pit_next_deadline(&m->pit));
+}
 static void pit_timer_fn(void *ctx, u64 now) {
     Machine *m = ctx;
     pit_tick(&m->pit, now);                                         // let the PIT advance and raise IRQ0
@@ -81,7 +87,7 @@ int machine_create(Machine *m, const Config *cfg) {
     if(iobus_register(&m->io, 0xC0, 0x20, dma_io_read, dma_io_write, &m->dma, "DMA") != 0) goto fail;
     if(iobus_register(&m->io, 0x20, 0x02, pic_io_read, pic_io_write, &m->pic, "PIC master") != 0) goto fail;
     if(iobus_register(&m->io, 0xA0, 0x02, pic_io_read, pic_io_write, &m->pic, "PIC slave") != 0) goto fail;
-    if(iobus_register(&m->io, 0x40, 0x04, pit_io_read, pit_io_write, &m->pit, "PIT") != 0) goto fail;
+    if(iobus_register(&m->io, 0x40, 0x04, pit_io_read, pit_port_write, &m->pit, "PIT") != 0) goto fail;
     if(iobus_register(&m->io, 0x60, 0x01, kbd_io_read, kbd_io_write, &m->kbd, "KBD") != 0) goto fail;
     if(iobus_register(&m->io, 0x64, 0x01, kbd_io_read, kbd_io_write, &m->kbd, "KBD") != 0) goto fail;
     if(iobus_register(&m->io, 0x70, 0x02, cmos_io_read, cmos_io_write, &m->cmos, "CMOS") != 0) goto fail;
