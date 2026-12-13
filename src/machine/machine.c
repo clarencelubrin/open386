@@ -72,6 +72,7 @@ int machine_create(Machine *m, const Config *cfg) {
     m->pit_timer = machine_add_timer(m, pit_timer_fn, m, "pit");
     m->fdc_timer = machine_add_timer(m, fdc_timer_fn, m, "fdc");
     m->cmos_timer = machine_add_timer(m, cmos_timer_fn, m, "cmos");
+    m->pit.clock = &m->clock;
     // Later: kbd, vga timers
 
     // Ports

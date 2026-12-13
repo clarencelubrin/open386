@@ -26,20 +26,21 @@ enum pit_access {
 };
 
 typedef struct pit_channel {
-    u16  count;         // current counting element
-    u16  reload;        // count register
-    u16  latch;
-    bool latched;
-    u8   mode;          // 0-5
+    /*u16  count;*/         // Current counting element (DEPRECATED)
+    u16  reload;            // Count register. Indicates count down from this
+    u16  latch;             // Output latch. A frozen copy of CE taken when the guest sends the latch command
+    bool latched;           // OL frozen flag. latched=1 reads come from latch; latched=0 reads see the live count.
+    u8   mode;              // 0-5
     enum pit_access access;
     bool bcd;
-    bool write_hi_next; // LOHI sequencing
+    bool write_hi_next;     // Track the LOHI byte ordering
     bool read_hi_next;
-    bool gate;
-    bool out;
+    bool gate;              // GATE pin. gate=1 allows counting; gate=0 pauses it.
+    bool out;               // OUT pin. The channels output wire, for Channel 0 it feeds IRQ0, for channel 2 the speaker.
     bool null_count;
-    u8   status_latch;
-    bool status_latched;
+    u8   status_latch;      // Hold the 8254's read back status
+    bool status_latched;    // Frozen flag. true means next read retuns the status byte instead of count
+    
     u64  last_update_cycle;
     u64  next_event_cycle;
 } PITChannel;
@@ -50,6 +51,7 @@ typedef struct pit8254 {
     void (*speaker_out)(void *ctx, bool level);
     void *speaker_ctx;
     u32  core_hz;       // virtual CPU clock used to convert cycles → PIT ticks
+    const u64 *clock;
 } PIT8254;
 
 void pit_init(PIT8254 *pit, u32 core_hz, const IRQLine *irq0);

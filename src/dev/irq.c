@@ -6,14 +6,17 @@
 #include "dev/irq.h"
 
 void irq_line_init(IRQLine *line, irq_set_fn set, void *ctx, u8 irq) {
-    O386_STUB_TODO(M1);
+    line->set = set;
+    line->ctx = ctx;
+    line->irq = irq;
 }
 void irq_line_raise(const IRQLine *line) {
-    O386_STUB_TODO(M1);
+    if(line->set) line->set(line->ctx, line->irq, true);
 }
 void irq_line_lower(const IRQLine *line) {
-    O386_STUB_TODO(M1);
+    if(line->set) line->set(line->ctx, line->irq, false);
 }
 void irq_line_pulse(const IRQLine *line) {
-    O386_STUB_TODO(M1);
+    irq_line_raise(line);
+    irq_line_lower(line);
 }
