@@ -14,6 +14,7 @@
 #define CMOS_PORT_INDEX 0x70
 #define CMOS_PORT_DATA  0x71
 #define CMOS_NMI_DISABLE 0x80
+#define CMOS_RAM_SIZE 128
 
 enum cmos_reg {
     CMOS_SECONDS = 0x00, CMOS_SECONDS_ALARM, CMOS_MINUTES, CMOS_MINUTES_ALARM, CMOS_HOURS, CMOS_HOURS_ALARM,
@@ -24,24 +25,29 @@ enum cmos_reg {
     CMOS_BASE_MEM_LO = 0x15, CMOS_BASE_MEM_HI = 0x16,
     CMOS_EXT_MEM_LO = 0x17, CMOS_EXT_MEM_HI = 0x18,
     CMOS_EXT_MEM2_LO = 0x30, CMOS_EXT_MEM2_HI = 0x31,
-    CMOS_CENTURY = 0x32,
-    CMOS_RAM_SIZE = 128
+    CMOS_CENTURY = 0x32
 };
 
-#define CMOS_STATUS_B_24H    (1u << 1)
-#define CMOS_STATUS_B_BINARY (1u << 2)
-#define CMOS_STATUS_B_UIE    (1u << 4)
-#define CMOS_STATUS_B_AIE    (1u << 5)
-#define CMOS_STATUS_B_PIE    (1u << 6)
-#define CMOS_STATUS_B_SET    (1u << 7)
-#define CMOS_STATUS_A_UIP    (1u << 7)
+#define CMOS_STATUS_A_DSE    (1u << 0) // daylight saving
+#define CMOS_STATUS_B_24H    (1u << 1) // 1 = 24-hour, 0 = 12-hour (bit 7 of hours = PM)
+#define CMOS_STATUS_B_BINARY (1u << 2) // 1 = binary, 0 = BCD (the default)
+#define CMOS_STATUS_A_SQWE   (1u << 3) // square wave pin out
+#define CMOS_STATUS_B_UIE    (1u << 4) // enable the once-per-second "update ended" IRQ
+#define CMOS_STATUS_B_AIE    (1u << 5) // enable the alarm IRQ
+#define CMOS_STATUS_B_PIE    (1u << 6) // enable the periodic IRQ
+#define CMOS_STATUS_B_SET    (1u << 7) // freeze updates while software sets the time
+#define CMOS_STATUS_A_UIP    (1u << 7) // update in progress, don't read the time now
+#define CMOS_STATUS_C_IRQF   (1u << 7) // any enabled source fired (IRQ8 is asserted)
+#define CMOS_STATUS_C_PF     (1u << 6) // periodic flag
+#define CMOS_STATUS_C_AF     (1u << 5) // alarm flag
+#define CMOS_STATUS_C_UF     (1u << 4) // update-ended flag
 
 typedef struct cmos_rtc {
     u8 index;
     bool nmi_disabled;
     u8 ram[CMOS_RAM_SIZE];
-    time_t base_time;        // host time at reset
-    u64  base_cycle;
+    time_t base_time;        // host time at reset, host wall-clock time at reset
+    u64  base_cycle;         // guest cycle at that moment
     u32  core_hz;
     u64  next_periodic_cycle;
     IRQLine irq8;
