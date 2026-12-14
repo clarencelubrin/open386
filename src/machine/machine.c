@@ -127,6 +127,10 @@ int machine_create(Machine *m, const Config *cfg) {
         if(machine_attach_floppy(m, 0, cfg->floppy_a_path) != 0)
             // goto fail register device timers 
             goto fail;
+
+    u8 type_a = cfg->floppy_a_path ? 4 : 0; // 4 = 1.44MB
+    u8 type_b = 0;                          // floppy b is never attached yet...
+    cmos_set_floppy_types(&m->cmos, type_a, type_b);
     return 0;
 
     fail:
