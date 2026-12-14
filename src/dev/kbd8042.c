@@ -75,12 +75,14 @@ static void q_clear(KBDQueue *q) {
     q->tail = 0;
     q->count = 0;
 }
+/* Reset the keyboard device */
 static void keyboard_reset(PS2Keyboard *k) {
     k->enabled = true;
     k->pending_cmd = 0;
     k->leds = 0;
     k->scancode_set = 2;
 }
+/* Reset the mouse device */
 static void mouse_reset(PS2Mouse *m) {
     memset(m, 0, sizeof(*m));   // set all to zero/false
     m->streaming = true;
@@ -141,6 +143,7 @@ static void mouse_write(KBD8042 *kbd, u8 value) {
     PS2Mouse *m = &kbd->mouse;
     if(m->pending_cmd) {
         u8 cmd = m->pending_cmd;
+        m->pending_cmd = 0;
         switch(cmd) {
             case 0xF3:
                 m->sample_rate = value;
@@ -195,8 +198,8 @@ static void mouse_write(KBD8042 *kbd, u8 value) {
         case 0xE9: {
             // status byte puts the buttons in a different order from the movement packet
             u8 left     = (m->buttons >> 0) & 1;
-            u8 middle   = (m->buttons >> 1) & 1;
-            u8 right    = (m->buttons >> 2) & 1;
+            u8 right    = (m->buttons >> 1) & 1;
+            u8 middle   = (m->buttons >> 2) & 1;
 
             u8 status = (m->streaming ? 0 : 0x40)    |  // bit 6: 1=remote mode, 0=streaming
                         (m->enabled ? 0x20 : 0)      |  // bit 5
@@ -281,6 +284,7 @@ static void keyboard_write(KBD8042 *kbd, u8 value) {
             kbd_reply(kbd, 0xFE);    // resend unknown
     }
 }
+/* Initialize the KBD device */
 void kbd_init(KBD8042 *kbd, const IRQLine *irq1, const IRQLine *irq12,
               void (*a20_set)(void *ctx, bool enabled), 
               void (*system_reset)(void *ctx), void *ctx) { 
@@ -290,6 +294,7 @@ void kbd_init(KBD8042 *kbd, const IRQLine *irq1, const IRQLine *irq12,
     kbd->system_reset = system_reset;
     kbd->ctx = ctx;
 }
+/* Reset the KBD device */
 void kbd_reset(KBD8042 *kbd) {
     // reset straight into the state a real BIOS leaves behind
     // since the High-level emulated bioBIOS doesn't run POST to configure the controller
@@ -306,6 +311,7 @@ void kbd_reset(KBD8042 *kbd) {
     irq_line_lower(&kbd->irq1);
     irq_line_lower(&kbd->irq12);
 }
+/* Perform IO read on KBD */
 u32 kbd_io_read(void *ctx, u16 port, u8 size) {
     KBD8042 *kbd = (KBD8042 *) ctx;
     if(port == 0x64) return kbd->status;
@@ -314,16 +320,17 @@ u32 kbd_io_read(void *ctx, u16 port, u8 size) {
         // clear the OBF and AUXB status flags to indicate
         // that the buffer and the auxb is read and cleared
         kbd->status &= ~(KBD_STATUS_OBF | KBD_STATUS_AUXB);
+        update_irqs(kbd);   // wire drops, matches the empty buffer
         refill(kbd);
         return v;
     }
     return 0xFF;    // if port is unknown
 }
-
+/* Perform IO write on KBD */
 void kbd_io_write(void *ctx, u16 port, u8 size, u32 value) {
     KBD8042 *kbd = (KBD8042 *) ctx;
     if(port == 0x64) {
-        kbd->status |= KBD_CMD_WRITE_CMDBYTE;
+        kbd->status |= KBD_STATUS_CMD;
         switch(value) {
             case 0x20:
                 controller_reply(kbd, kbd->command_byte); break;
@@ -350,6 +357,7 @@ void kbd_io_write(void *ctx, u16 port, u8 size, u32 value) {
             case 0xD0:
                 controller_reply(kbd, kbd->output_port); break;
             case 0xF0: case 0xF1: case 0xF2: case 0xF3: case 0xF4: case 0xF5: case 0xF6: case 0xF7: case 0xF8: case 0xF9:
+            case 0xFA: case 0xFB: case 0xFC: case 0xFD: case 0xFE: case 0xFF:
                 if(!(value & 1)) kbd->system_reset(kbd->ctx); // 0xFE pulses bit 0 low
                 break;
             default: {
@@ -358,51 +366,54 @@ void kbd_io_write(void *ctx, u16 port, u8 size, u32 value) {
         }
     }
     if(port == 0x60) {
-        kbd->status &= ~KBD_CMD_WRITE_CMDBYTE;
+        kbd->status &= ~KBD_STATUS_CMD;
         if(kbd->pending_cmd) {
             u8 cmd = kbd->pending_cmd;
             kbd->pending_cmd = 0;   // clear pending cmd first
             switch(cmd) {
                 case 0x60:
                     kbd->command_byte = value;
-                    kbd->status |= (kbd->command_byte | KBD_STATUS_SYS);
+                    kbd->status = (kbd->status & ~KBD_STATUS_SYS) | (kbd->command_byte & KBD_CMDBYTE_SYS);
                     update_irqs(kbd);
                     refill(kbd);
                     break;
                 case 0xD1:
+                    kbd->output_port = value;
                     // output-port handler (a20_set on change, reset if bit 0 low)
-                    kbd->a20_set(ctx, kbd->output_port & 0x2);
-                    if(kbd->output_port & 0x1) kbd->system_reset(kbd->ctx);
+                    kbd->a20_set(kbd->ctx, kbd->output_port & 0x2);
+                    if(!(kbd->output_port & 0x1)) kbd->system_reset(kbd->ctx);
                     break;
                 case 0xD4:
                     mouse_write(kbd, value); break;
             }
         }
         else {
-            kbd->command_byte &= ~KBD_CMDBYTE_AUX_DIS;
+            kbd->command_byte &= ~KBD_CMDBYTE_KBD_DIS;
             keyboard_write(kbd, value);
         }
     }
 }
+/* Push scancode to the kbd_queue */
 void kbd_push_scancode(KBD8042 *kbd, u8 scancode) {
     if(kbd->keyboard.enabled) {
         q_push(&kbd->kbd_queue, scancode);
         refill(kbd);
     }
 }
+/* Push the mouse event to the aux_queue */
 void kbd_mouse_event(KBD8042 *kbd, s32 dx, s32 dy, u8 buttons) {
     PS2Mouse *m = &kbd->mouse;
     m->buttons = buttons & 7;
     if(!(m->enabled && m->streaming)) return;
     // only if aux_queue has 3 free slots
     if(KBD_QUEUE_SIZE - kbd->aux_queue.count < 3) return;   // all-or-nothing
+    // dy = -dy since PS2 Y points up, while host Y points down
+    dy = -dy;
     // Clamp dx, dy to -256..256
     bool xo = dx > 255 || dx < -256;
     bool yo = dy > 255 || dy < -256;
     dx = MAX(-256, MIN(255, dx));
     dy = MAX(-256, MIN(255, dy));
-    // dy = -dy since PS2 Y points up, while host Y points down
-    dy = -dy;
     // b0 = 0x08 | (buttons & 7) | (dx<0 ? 0x10:0) | (dy<0 ? 0x20:0)
     s32 b0 = 0x08               // bit 3 always 1 (sync bit)
           | (m->buttons & 7)    // bit 0 L, 1 R, 2 M
@@ -414,11 +425,13 @@ void kbd_mouse_event(KBD8042 *kbd, s32 dx, s32 dy, u8 buttons) {
     q_push(&kbd->aux_queue, dy);
     refill(kbd);
 }
+/* Perform a clock tick based on now_cycles for KBD */
 void kbd_tick(KBD8042 *kbd, u64 now_cycles) {
     // machine.c has no kbd timer yet
     // will implement kbd_tick when machine.c has kbd timer
     refill(kbd); // safety net
 }
+/* Check if there is pending output on KBD */
 bool kbd_has_pending_output(const KBD8042 *kbd) {
     return (kbd->status & KBD_STATUS_OBF) || !q_empty(&kbd->aux_queue) || !q_empty(&kbd->kbd_queue);
 }
