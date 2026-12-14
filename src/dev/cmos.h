@@ -51,10 +51,14 @@ typedef struct cmos_rtc {
     u32  core_hz;
     u64  next_periodic_cycle;
     IRQLine irq8;
+    const u64 *clock;        // set by machine_create
+    u64 next_update_cycle;   // next whole-second boundary
+    u64 periodic_anchor;     // cycle that the current periodic rate started at
 } CMOSRtc;
 
 void cmos_init(CMOSRtc *cmos, u32 core_hz, const IRQLine *irq8);
 void cmos_reset(CMOSRtc *cmos);
+u64 cmos_next_deadline(const CMOSRtc *cmos);
 void cmos_set_memory_sizes(CMOSRtc *cmos, u32 base_kb, u32 extended_kb);
 void cmos_set_floppy_types(CMOSRtc *cmos, u8 drive_a, u8 drive_b);
 u32 cmos_io_read(void *ctx, u16 port, u8 size);

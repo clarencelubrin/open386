@@ -13,11 +13,27 @@ static void debug_port_write(void *ctx, u16 port, u8 size, u32 value) {
     putchar(value & 0xFF);
     fflush(stdout);
 }
-/* Wrapper that IO writes to PIT, then re-arm the device's machine timer */
+/* Wrapper I/O writes to PIT, then re-arm the device's machine timer */
 static void pit_port_write(void *ctx, u16 port, u8 size, u32 value) {
     Machine *m = ctx;
     pit_io_write(&m->pit, port, size, value);
     machine_arm_timer(m, m->pit_timer, pit_next_deadline(&m->pit));
+}
+/* Wrapper for the PIT I/O read to get the pit from the machine context */
+static u32 pit_port_read(void *ctx, u16 port, u8 size) {
+    Machine *m = ctx;
+    return pit_io_read(&m->pit, port, size);
+}
+/* Wrapper I/O write for CMOS */
+static void cmos_port_write(void *ctx, u16 port, u8 size, u32 value) {
+    Machine *m = ctx;
+    cmos_io_write(&m->cmos, port, size, value);
+    machine_arm_timer(m, m->cmos_timer, cmos_next_deadline(&m->cmos));
+}
+/* Wrapper I/O read for CMOS */
+static u32 cmos_port_read(void *ctx, u16 port, u8 size) {
+    Machine *m = ctx;
+    return cmos_io_read(&m->cmos, port, size);
 }
 static void pit_timer_fn(void *ctx, u64 now) {
     Machine *m = ctx;
@@ -32,7 +48,7 @@ static void fdc_timer_fn(void *ctx, u64 now) {
 static void cmos_timer_fn(void *ctx, u64 now) {
     Machine *m = ctx;
     cmos_tick(&m->cmos, now);
-    machine_arm_timer(m, m->cmos_timer, now + machine_cycles_from_ns(m, 1000000000ull));  // every 1 s
+    machine_arm_timer(m, m->cmos_timer, now + cmos_next_deadline(&m->cmos));
 }
 int machine_create(Machine *m, const Config *cfg) {
     memset(m, 0, sizeof *m);
@@ -79,6 +95,7 @@ int machine_create(Machine *m, const Config *cfg) {
     m->fdc_timer = machine_add_timer(m, fdc_timer_fn, m, "fdc");
     m->cmos_timer = machine_add_timer(m, cmos_timer_fn, m, "cmos");
     m->pit.clock = &m->clock;
+    m->cmos.clock = &m->clock;
     // Later: kbd, vga timers
 
     // Ports
@@ -87,10 +104,10 @@ int machine_create(Machine *m, const Config *cfg) {
     if(iobus_register(&m->io, 0xC0, 0x20, dma_io_read, dma_io_write, &m->dma, "DMA") != 0) goto fail;
     if(iobus_register(&m->io, 0x20, 0x02, pic_io_read, pic_io_write, &m->pic, "PIC master") != 0) goto fail;
     if(iobus_register(&m->io, 0xA0, 0x02, pic_io_read, pic_io_write, &m->pic, "PIC slave") != 0) goto fail;
-    if(iobus_register(&m->io, 0x40, 0x04, pit_io_read, pit_port_write, &m->pit, "PIT") != 0) goto fail;
+    if(iobus_register(&m->io, 0x40, 0x04, pit_port_read, pit_port_write, m, "PIT") != 0) goto fail;
     if(iobus_register(&m->io, 0x60, 0x01, kbd_io_read, kbd_io_write, &m->kbd, "KBD") != 0) goto fail;
     if(iobus_register(&m->io, 0x64, 0x01, kbd_io_read, kbd_io_write, &m->kbd, "KBD") != 0) goto fail;
-    if(iobus_register(&m->io, 0x70, 0x02, cmos_io_read, cmos_io_write, &m->cmos, "CMOS") != 0) goto fail;
+    if(iobus_register(&m->io, 0x70, 0x02, cmos_port_read, cmos_port_write, m, "CMOS") != 0) goto fail;
     if(iobus_register(&m->io, 0x80, 0x01, machine_port_io_read, machine_port_io_write, m, "board (POST)") != 0) goto fail;
     if(iobus_register(&m->io, 0x92, 0x01, machine_port_io_read, machine_port_io_write, m, "board (fast A20)") != 0) goto fail;
     if(iobus_register(&m->io, 0x3F0, 0x08, fdc_io_read, fdc_io_write, &m->fdc, "FDC") != 0) goto fail;
@@ -107,11 +124,9 @@ int machine_create(Machine *m, const Config *cfg) {
     if(mem_map_rom_alias(&m->mem, 0xFFFF0000, BIOS_ROM_BASE, BIOS_ROM_SIZE, "bios-high") != 0) goto fail;
 
     if(cfg->floppy_a_path)
-        if(machine_attach_floppy(m, 0, cfg->floppy_a_path) != 0) {
+        if(machine_attach_floppy(m, 0, cfg->floppy_a_path) != 0)
             // goto fail register device timers 
             goto fail;
-        }
-
     return 0;
 
     fail:
@@ -137,7 +152,7 @@ void machine_reset(Machine *m) {
     // rearm device timers
     machine_arm_timer(m, m->pit_timer,  pit_next_deadline(&m->pit));
     machine_arm_timer(m, m->fdc_timer,  fdc_next_deadline(&m->fdc));
-    machine_arm_timer(m, m->cmos_timer, m->clock + machine_cycles_from_ns(m, 1000000000ull));
+    machine_arm_timer(m, m->cmos_timer, m->clock + cmos_next_deadline(&m->cmos));
 
     bios_post(&m->bios);
     m->reset_requested = false;
