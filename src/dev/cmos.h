@@ -46,14 +46,14 @@ typedef struct cmos_rtc {
     u8 index;
     bool nmi_disabled;
     u8 ram[CMOS_RAM_SIZE];
-    time_t base_time;        // host time at reset, host wall-clock time at reset
-    u64  base_cycle;         // guest cycle at that moment
-    u32  core_hz;
-    u64  next_periodic_cycle;
+    time_t base_time;           // host time at reset, host wall-clock time at reset
+    u64  base_cycle;            // guest cycle at that moment
+    u32  core_hz;               // cycles per second, to turn elapsed cycles into seconds
+    u64  next_periodic_cycle;   // when the next periodic-interrupt edge is due (~0=off)
     IRQLine irq8;
-    const u64 *clock;        // set by machine_create
-    u64 next_update_cycle;   // next whole-second boundary
-    u64 periodic_anchor;     // cycle that the current periodic rate started at
+    const u64 *clock;           // set by machine_create
+    u64 next_update_cycle;      // next whole-second boundary
+    u64 periodic_anchor;        // cycle that the current periodic rate started at
 } CMOSRtc;
 
 void cmos_init(CMOSRtc *cmos, u32 core_hz, const IRQLine *irq8);
