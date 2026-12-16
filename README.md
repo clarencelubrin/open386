@@ -159,4 +159,5 @@ Third-party code:
 - Intel Corporation. (2026). Intel® 64 and IA-32 architectures software developer’s manual: Combined volumes 1, 2A, 2B, 2C, 2D, 3A, 3B, 3C, 3D, and 4 (Order No. 325462-093US). https://cdrdv2-public.intel.com/929349/325462-093-sdm-vol-1-2abcd-3abcd-4.pdf
 - Intel Corporation. (n.d.). Intel 8042 [Data sheet]. DOS Days. https://www.dosdays.co.uk/media/intel/Intel%208042.pdf
 - Motorola, Inc. (1984). MC146818A real-time clock plus RAM (RTC) [Data sheet]. NXP Semiconductors. https://www.nxp.com/docs/en/data-sheet/MC146818.pdf
+- Neal, J. (1998). VGA chipset reference. FreeVGA Project. http://www.osdever.net/FreeVGA/vga/vga.htm
 - srg-ics-uplb. (n.d.). ics-os: An instructional operating system [Computer software]. GitHub. Retrieved November 2, 2026, from https://github.com/srg-ics-uplb/ics-os
