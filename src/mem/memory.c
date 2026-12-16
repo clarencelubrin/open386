@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /********************************************* Memory *********************************************
  * @file memory.c
  * @details Handles memory creation, read and write operations, and memory regions.

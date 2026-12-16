@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /********************************************* SDL Display *********************************************
  * @file display_sdl.c
  * @author Lubrin, Clarence, U.

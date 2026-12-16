@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /********************************************* Null Display *********************************************
  * @file display_null.c
  * @author Lubrin, Clarence, U.

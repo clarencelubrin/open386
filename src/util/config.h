@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /********************************************* Configuration *********************************************
  * @file config.h
  * @author Lubrin, Clarence, U.

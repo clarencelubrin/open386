@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /********************************************* IRQ Lines *********************************************
  * @file irq.c
  * @author Lubrin, Clarence, U.

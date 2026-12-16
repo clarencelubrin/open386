@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /********************************************* Arithmetic Operations *********************************************
  * @file exec_arith.c
  * @author Lubrin, Clarence, U.

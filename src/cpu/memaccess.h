@@ -1,11 +1,14 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /********************************************* Memory Access *********************************************
  * @file memaccess.h
  * @author Lubrin, Clarence, U.
  * @details Logical, linear and stack memory access from the CPU core.
  *
- * Pipeline: selector:offset → limit/type check on the cached descriptor → linear →
- * (paging) → physical. Covers limit checking incl. expand-down, stack address size from SS.B,
- * real-mode wrap faults, and operands crossing offset 0/65535 → #GP (data) / #SS (stack).
+ * Pipeline: selector:offset -> limit/type check on the cached descriptor -> linear ->
+ * (paging) -> physical. 
+ * 
+ * Covers limit checking incl. expand-down, stack address size from SS.B,
+ * real-mode wrap faults, and operands crossing offset 0/65535 -> #GP (data) / #SS (stack).
  */
 #ifndef open386_CPU_MEMACCESS_H
 #define open386_CPU_MEMACCESS_H

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /********************************************* Memory Access *********************************************
  * @file memaccess.c
  * @details Logical, linear, and stack memory access

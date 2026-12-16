@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /********************************************* Miscellaneous Operations *********************************************
  * @file exec_misc.c
  * @author Lubrin, Clarence, U.

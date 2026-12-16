@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /********************************************* BIOS Time Services *********************************************
  * @file bios_time.c
  * @author Lubrin, Clarence, U.

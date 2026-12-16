@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /********************************************* Decimal Adjust Operations *********************************************
  * @file exec_decimal.c
  * @author Lubrin, Clarence, U.

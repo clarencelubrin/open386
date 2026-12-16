@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /********************************************* Instruction Decoder *********************************************
  * @file decode.c
  * @author Lubrin, Clarence, U.

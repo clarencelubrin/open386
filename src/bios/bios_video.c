@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /********************************************* BIOS Video Services *********************************************
  * @file bios_video.c
  * @author Lubrin, Clarence, U.

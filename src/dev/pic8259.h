@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /********************************************* PIC 8259 *********************************************
  * @file pic8259.h
  * @author Lubrin, Clarence, U.

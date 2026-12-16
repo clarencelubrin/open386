@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /********************************************* Block-Structured Language Operations *********************************************
  * @file exec_hll.c
  * @author Lubrin, Clarence, U.

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /********************************************* String Operations *********************************************
  * @file exec_string.c
  * @author Lubrin, Clarence, U.

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /********************************************* GDB Stub *********************************************
  * @file gdbstub.c
  * @author Lubrin, Clarence, U.

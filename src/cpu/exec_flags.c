@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /********************************************* Flag Control Operations *********************************************
  * @file exec_flags.c
  * @author Lubrin, Clarence, U.

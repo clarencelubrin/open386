@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /********************************************* I/O Port *********************************************
  * @file ioport.c
  * @author Lubrin, Clarence, U.

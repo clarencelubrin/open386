@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /********************************************* Logging *********************************************
  * @file log.c
  * @author Lubrin, Clarence, U.

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /********************************************* Paging *********************************************
  * @file paging.h
  * @author Lubrin, Clarence, U.

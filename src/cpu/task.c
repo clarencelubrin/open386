@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /********************************************* Task Switching *********************************************
  * @file task.c
  * @author Lubrin, Clarence, U.

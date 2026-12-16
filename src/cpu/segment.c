@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /********************************************** Segmentation ********************************************
  * @file seg.c
  * @author Lubrin, Clarence, U.

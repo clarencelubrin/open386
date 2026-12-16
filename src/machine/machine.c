@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /********************************************* Machine *********************************************
  * @file machine.c
  * @author Lubrin, Clarence, U.
@@ -97,6 +98,8 @@ int machine_create(Machine *m, const Config *cfg) {
     m->pit.clock = &m->clock;
     m->cmos.clock = &m->clock;
     // Later: kbd, vga timers
+    m->vga.clock = &m->clock;
+    m->vga.core_hz = m->core_hz;
 
     // Ports
     if(iobus_register(&m->io, 0x00, 0x10, dma_io_read, dma_io_write, &m->dma, "DMA") != 0) goto fail;

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /********************************************* RTL8139 NIC *********************************************
  * @file rtl8139.h
  * @author Lubrin, Clarence, U.

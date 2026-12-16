@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /********************************************* PIT 8254 *********************************************
  * @file pit8254.h
  * @author Lubrin, Clarence, U.

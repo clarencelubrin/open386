@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /********************************************* Machine *********************************************
  * @file machine.h
  * @author Lubrin, Clarence, U.

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /********************************************* PC Speaker *********************************************
  * @file speaker.h
  * @author Lubrin, Clarence, U.

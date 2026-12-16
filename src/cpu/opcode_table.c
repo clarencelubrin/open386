@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /********************************************* Opcode Table *********************************************
  * @file opcode_table.c
  * @author Lubrin, Clarence, U.

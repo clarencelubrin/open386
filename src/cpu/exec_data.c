@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /********************************************* Data Movement Operations *********************************************
  * @file exec_data.c
  * @author Lubrin, Clarence, U.

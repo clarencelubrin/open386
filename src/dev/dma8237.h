@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /********************************************* DMA 8237 *********************************************
  * @file dma8237.h
  * @author Lubrin, Clarence, U.

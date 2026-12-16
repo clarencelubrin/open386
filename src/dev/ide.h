@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /********************************************* IDE *********************************************
  * @file ide.h
  * @author Lubrin, Clarence, U.

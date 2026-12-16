@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /********************************************* BIOS Disk Services *********************************************
  * @file bios_disk.c
  * @author Lubrin, Clarence, U.

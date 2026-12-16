@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /********************************************* Segment Register Operations *********************************************
  * @file exec_segment.c
  * @author Lubrin, Clarence, U.

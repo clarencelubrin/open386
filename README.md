@@ -137,6 +137,20 @@ open386/
 └── Makefile
 ```
 
+## License
+
+Copyright (C) 2026 Clarence U. Lubrin
+
+Open386 is free software: you can redistribute it and/or modify it under the terms of the
+GNU General Public License as published by the Free Software Foundation, either version 2
+of the License, or (at your option) any later version. It is distributed WITHOUT ANY
+WARRANTY; see [LICENSE](LICENSE) for the full text (`SPDX-License-Identifier: GPL-2.0-or-later`).
+
+Third-party code:
+- `src/dev/vga_font.c`: the CP437 8x16 VGA font from the Linux kernel
+  ([`lib/fonts/font_8x16.c`](https://github.com/torvalds/linux/blob/master/lib/fonts/font_8x16.c)),
+  licensed GPL-2.0-only. Because it is included, Open386 builds are distributed under GPL-2.0.
+
 ## Citations
 
 - Intel Corporation. (1986). 80386 programmer’s reference manual. https://pdos.csail.mit.edu/6.828/2011/readings/i386.pdf

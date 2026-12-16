@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /********************************************* HLE BIOS *********************************************
  * @file bios.h
  * @author Lubrin, Clarence, U.

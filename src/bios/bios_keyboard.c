@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /********************************************* BIOS Keyboard Services *********************************************
  * @file bios_keyboard.c
  * @author Lubrin, Clarence, U.

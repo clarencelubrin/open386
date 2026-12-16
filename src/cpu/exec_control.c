@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /********************************************** Control Transfer ********************************************
  * @file ops_ctrl.c
  * @author Lubrin, Clarence, U.

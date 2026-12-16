@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /********************************************* Extension Operations *********************************************
  * @file exec_ext.c
  * @author Lubrin, Clarence, U.

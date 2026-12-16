@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /********************************************* FPU Dispatch *********************************************
  * @file exec_fpu.c
  * @author Lubrin, Clarence, U.

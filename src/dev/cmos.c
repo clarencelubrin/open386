@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /********************************************* CMOS RTC *********************************************
  * @file cmos.c
  * @author Lubrin, Clarence, U.

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /********************************************* CPU *********************************************
  * @file cpu.c
  * @details CPU core: reset, step loop, mode tracking, control-register writes.

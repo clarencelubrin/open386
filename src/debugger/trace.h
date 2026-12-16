@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /********************************************* Trace *********************************************
  * @file trace.h
  * @author Lubrin, Clarence, U.
