@@ -112,6 +112,24 @@ enum vga_mode_kind {
     VGA_MODE_CGA2,      // 2/4-colour CGA-compatible
     VGA_MODE_UNKNOWN
 };
+enum vga_hue_phase { 
+    OFF, // L[0]
+    ON,  // L[4]
+    UP,  // L[k]
+    DOWN // L[4-k]
+};
+
+enum vga_shift { 
+    SHIFT_TEXT, 
+    SHIFT_PLANAR, 
+    SHIFT_CGA, 
+    SHIFT_256 
+};
+enum vga_addr  { 
+    ADDR_BYTE, 
+    ADDR_WORD, 
+    ADDR_DWORD 
+};
 
 typedef struct vga {
     u8 vram[VGA_PLANE_COUNT][VGA_PLANE_SIZE];
@@ -155,6 +173,26 @@ typedef struct {
     u8 gc[VGA_GC_REGS];
     u8 ac[VGA_AC_REGS];
 } VGAModeRegs;
+
+/* Represents the metadata of the screen computed from the VGA registers */
+typedef struct vga_geometry {
+    bool text;          // gc[MISC] bit 0 clear
+    u8   char_w;        // 8 or 9 dots per character clock
+    u16  hde;           // horizontal display end, in character clocks
+    u16  htotal;        // horizontal total, in character clocks (crtc[0] + 5)
+    u16  total;         // vertical total, in scanlines
+    u16  lines;         // vertical display end + 1, in scanlines
+    u16  vrs;           // vertical retrace start scanline
+    u8   char_h;        // scanlines per character row (max scan + 1)
+    u8   scan_div;      // 2 with double scan, else 1
+    u16  lcompare;      // line compare (split screen) scanline
+    u16  pitch;         // MA units per row (crtc[OFFSET] * 2)
+    enum vga_addr  addr;
+    bool cga_bank;      // crtc[MODE_CTRL] bit 0 clear: row_scan bit 0 goes into address bit 13
+    enum vga_shift shift;
+    u8   px_per_char;   // pixels produced per character clock
+    u16  width, height; // logical output size
+} VGAGeometry;
 
 extern const u8 vga_font_8x16[256 * VGA_FONT_HEIGHT];   // CP437 8x16 glyphs, defined in vga_font.c
 

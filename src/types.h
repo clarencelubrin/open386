@@ -35,6 +35,10 @@ enum op_size {
 #define O386_KIB(n)        ((u32)(n) * 1024u)
 #define O386_MIB(n)        ((u32)(n) * 1024u * 1024u)
 
+/* Commonly used macros */
+#define MAX(a,b) ((a) > (b) ? (a) : (b))
+#define MIN(a,b) ((a) < (b) ? (a) : (b))
+
 /* Marks a function body that is intentionally unimplemented in the current milestone. */
 #define O386_STUB_TODO(milestone) do { } while (0)
 

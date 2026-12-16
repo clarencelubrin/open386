@@ -25,12 +25,12 @@
  * VGA Registers Groups
  * Sequencer (port 3C4/3C5)   
  * - memory plane access (map mask), chain-4
- * - the memory side of the card. It controls CPU writes into the planes and the basic dot timing.
+ * - the memory side of the card. It controls CPU writes into the planes and the basic dot timing->
  * registers:
  *      1h Clocking Mode: 8- or 9-dot characters, screen off.
  *      2h Map Mask: which planes a write reaches.
  *      3h Character Map Select: which font slot is used.
- *      4h Memory Mode: odd/even and chain-4 addressing.
+ *      4h Memory Mode: odd/even and chain-4 addressing->
  * 
  * CRTC (port 3D4/3D5)        
  * - timing, cursor, start address
@@ -59,16 +59,16 @@
  *      08h Bit Mask.
  * 
  * Attribute control (port 3C0 +3C1 read)  
- * - 16-entry colour pallete, mode bits
- * - the colour stage. It turns the 4-bit colour from VRAM (text attribute or planar pixel) 
+ * - 16-entry color pallete, mode bits
+ * - the color stage. It turns the 4-bit color from VRAM (text attribute or planar pixel) 
  *   into a DAC index, and controls blink and the border.
  * registers:
  *      00h–0Fh palette.
  *      10h mode control: text/graphics, blink, line graphics.
- *      11h overscan colour.
- *      12h colour plane enable.
- *      13h panning.
- *      14h colour select.
+ *      11h overscan color.
+ *      12h color plane enable.
+ *      13h panning->
+ *      14h color select.
  * 
  * DAC (port 3C7/3C8/3C9)
  * - final RGB colors
@@ -77,7 +77,7 @@
  * - color/mono port base clocks
  * - one byte of global settings
  * 
- *              writes                    reads
+ *           writes                    reads
  * CPU ------> SEQ --+            +---- GC ------> CPU
  *                   v            |
  *             +-------------------+
@@ -85,10 +85,9 @@
  *             +-------------------+
  *                       |  CRTC decides what to fetch and when
  *                       v
- *                      AC  -->  DAC  -->  monitor
- *           (attribute -> colour index)   (index -> RGB)
+ *                      AC  ------->  DAC  ------->  monitor
+ *                 (attribute -> color index)   (index -> RGB)
  * MISC - board-level switches (port addresses, clocks, sync polarity)
- * 
  * 
  * Memory window is split three ways for backwards compatibility with older cards:
  * > 0xA0000-0xAFFFF graphics mode (EGA/VGA)
@@ -174,7 +173,7 @@
  * CPU write -> plane select -> GC write pipeline -> vram[p][poff]  (map mask gates planes)
  *             (chain-4 / odd-even / planar)      (rotate, set/reset, ALU, bit mask, latches)
  * 
- * CPU read  -> plane offset -> load latches[0..3] -> read mode 0 (one plane) or 1 (colour compare)
+ * CPU read  -> plane offset -> load latches[0..3] -> read mode 0 (one plane) or 1 (color compare)
  * 
  * Scanout   -> CRTC address counter (MA) -> vram[0..3][addr] -> shift: text/planar/CGA/256
  *             (start, pitch, line compare,     -> AC palette -> PEL mask -> DAC -> XRGB
@@ -182,6 +181,7 @@
  * 
  */
 #include "dev/vga.h"
+#include "util/log.h"
 #include <string.h>
 
 // HLE BIOS has no VGA option ROM to program it.
@@ -197,48 +197,83 @@ static const VGAModeRegs MODE_03 = {
     .seq =  {0x03, 0x00, 0x03, 0x00, 0x02}
 };
 static const VGAModeRegs MODE_12 = {
-    .ac = {0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x14, 0x07, 0x38, 0x39, 
-           0x3A, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F, 0x01, 0x00, 0x0F, 0x08, 0x00},
-    .crtc = {0x5F, 0x40, 0x50, 0x82, 0x55, 0x81, 0xBF, 0x00, 0x00, 0x40, 0x0D, 0x0E, 
-             0x00, 0x00, 0x00, 0x00, 0x9C, 0x8E, 0x8F, 0x28, 0x00, 0x96, 0xB9, 0xE3, 0xFF},
-    .gc = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0xFF},
+    .ac   = {0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x14, 0x07, 0x38, 0x39,
+             0x3A, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F, 0x01, 0x00, 0x0F, 0x00, 0x00},
+    .crtc = {0x5F, 0x4F, 0x50, 0x82, 0x54, 0x80, 0x0B, 0x3E, 0x00, 0x40, 0x00, 0x00,
+             0x00, 0x00, 0x00, 0x00, 0xEA, 0x8C, 0xDF, 0x28, 0x00, 0xE7, 0x04, 0xE3, 0xFF},
+    .gc   = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x0F, 0xFF},
     .misc = 0xE3,
-    .seq =  {0x06, 0x00, 0x06, 0x00, 0x02}
+    .seq  = {0x03, 0x01, 0x0F, 0x00, 0x06}
 };
 static const VGAModeRegs MODE_13 = {
-    .ac = {0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x14, 0x07, 0x38, 0x39, 
-           0x3A, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F, 0x41, 0x00, 0x0F, 0x08, 0x00},
-    .crtc = {0x5F, 0x40, 0x50, 0x82, 0x55, 0x81, 0xBF, 0x40, 0x00, 0x40, 0x0D, 0x0E, 
+    .ac   = {0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09,
+             0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x41, 0x00, 0x0F, 0x00, 0x00},
+    .crtc = {0x5F, 0x4F, 0x50, 0x82, 0x54, 0x80, 0xBF, 0x1F, 0x00, 0x41, 0x00, 0x00,
              0x00, 0x00, 0x00, 0x00, 0x9C, 0x8E, 0x8F, 0x28, 0x40, 0x96, 0xB9, 0xA3, 0xFF},
-    .gc = {0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x05, 0x00, 0xFF},
     .misc = 0x63,
-    .seq =  {0x03, 0x00, 0x03, 0x00, 0x0E}
+    .gc   = {0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x05, 0x0F, 0xFF},
+    .seq  = {0x03, 0x01, 0x0F, 0x00, 0x0E},
 };
-static const VGAModeRegs MODE_X = {
-    .ac = {0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x14, 0x07, 0x38, 0x39, 
-           0x3A, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F, 0x41, 0x00, 0x0F, 0x08, 0x00},
-    .crtc = {0x5F, 0x41, 0x50, 0x82, 0x55, 0x81, 0xBF, 0x00, 0x00, 0x41, 0x0D, 0x0E, 
-             0x00, 0x00, 0x00, 0x00, 0x9C, 0x8E, 0x8F, 0x28, 0x00, 0x96, 0xB9, 0xE3, 0xFF},
-    .gc = {0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x05, 0x00, 0xFF},
+// Not a BIOS mode number, so vga_set_mode does not select it yet.
+static const VGAModeRegs MODE_X __attribute__((unused)) = {
+    .ac   = {0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09,
+             0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x41, 0x00, 0x0F, 0x00, 0x00},
+    .crtc = {0x5F, 0x4F, 0x50, 0x82, 0x54, 0x80, 0x0D, 0x3E, 0x00, 0x41, 0x00, 0x00,
+             0x00, 0x00, 0x00, 0x00, 0xEA, 0xAC, 0xDF, 0x28, 0x00, 0xE7, 0x06, 0xE3, 0xFF},
     .misc = 0xE3,
-    .seq =  {0x03, 0x00, 0x03, 0x00, 0x06}
+    .gc   = {0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x05, 0x0F, 0xFF},
+    .seq  = {0x03, 0x01, 0x0F, 0x00, 0x06},
 };
+
+// All values are 6-bit DAC levels (0..3Fh)
+// Which EGA64 entries hold the 16 standard colors
+static const u8 CGA16_FROM_EGA64[16] = {0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x14, 0x07,
+                                        0x38, 0x39, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F};
+
+// Grey ramp/gradient for entries 16..31
+static const u8 GREYS[16] = {0x00, 0x05, 0x08, 0x0B, 0x0E, 0x11, 0x14, 0x18,
+                             0x1C, 0x20, 0x24, 0x28, 0x2D, 0x32, 0x38, 0x3F};
+
+// 9 ramps of 5 levels for hues from off to on
+// Order: intensity high -> low, and within each, saturation high -> low
+static const u8 HUE_RAMPS[9][5] = {
+    {0x00, 0x10, 0x1F, 0x2F, 0x3F}, {0x1F, 0x27, 0x2F, 0x37, 0x3F}, {0x2D, 0x31, 0x36, 0x3A ,0x3F},  //  32..103
+    {0x00, 0x07, 0x0E, 0x15, 0x1C}, {0x0E, 0x11, 0x15, 0x18, 0x1C}, {0x14, 0x16, 0x18, 0x1A, 0x1C},  // 104..175
+    {0x00, 0x04, 0x08, 0x0C, 0x10}, {0x08, 0x0A, 0x0C, 0x0E, 0x10}, {0x0B, 0x0C, 0x0D, 0x0F, 0x10},  // 176..247
+};
+
+// What each channel does in each of the 6 legs around the color wheel
+// Defines the position and the level of the phase shift of the hue
+static const u8 HUE_PHASES[6][3] = {
+    //  R     G     B
+    {  UP,  OFF,  ON  },          // blue    -> magenta
+    {  ON,  OFF,  DOWN},          // magenta -> red
+    {  ON,  UP,   OFF },          // red     -> yellow
+    {  DOWN, ON,  OFF },          // yellow  -> green
+    {  OFF, ON,   UP  },          // green   -> cyan
+    {  OFF, DOWN, ON  },          // cyan    -> blue
+};
+
+/* Route the port 0x3B0-0x3BF to 0x3D0-0x3DF*/
 static bool normalize_port(VGA *vga, u16 port, u16 *out) {
     u8 color = vga->misc_output & 1;
-    // Route the port 0x3B0..0x3BF to 0x3D0..0x3DF if color is not set
+    // Convert the port from 0x3B0-0x3BF to 0x3D0-0x3DF if color is not set
     if(port >= 0x3B0 && port <= 0x3BF) {
         if(color) return false;
         port += 0x20;           
-    } else if(port >= 0x3D0 && port <= 0x3DF && !color) {
+    } 
+    // If not within 0x3B0-0x3BF and 0x3D0-0x3DF, return false
+    else if(port >= 0x3D0 && port <= 0x3DF && !color) {
         return false;
     }
     *out = port;
     return true;
 }
+/* Calculate the window offset based on the graphics mode misc register */
 static bool window_offset(VGA *vga, u32 paddr, u32 *off) {
     u32 base = 0, len = 0;
-    // gc[6] bits 2-3 select the live part of A0000-BFFFF
-    switch((vga->gc[6] >> 2) & 3) {
+    // gc[VGA_GC_MISC] bits 2-3 select the live part of A0000-BFFFF
+    switch((vga->gc[VGA_GC_MISC] >> 2) & 3) {
         case 0: base = VGA_GFX_BASE;  len = 2 * VGA_PLANE_SIZE; break;
         case 1: base = VGA_GFX_BASE;  len = VGA_PLANE_SIZE; break;
         case 2: base = VGA_MONO_BASE; len = 0x8000; break;
@@ -249,37 +284,161 @@ static bool window_offset(VGA *vga, u32 paddr, u32 *off) {
     *off = paddr - base;
     return true;
 }
+/* Sync the crt controller start address and cursor position */
 static void crtc_sync(VGA *vga) {
     vga->start_address = (vga->crtc[VGA_CRTC_START_HI] << 8) | vga->crtc[VGA_CRTC_START_LO];
     vga->cursor_pos    = (vga->crtc[VGA_CRTC_CURSOR_HI] << 8) | vga->crtc[VGA_CRTC_CURSOR_LO];
     vga->dirty = true;
 }
+/* Load the font to VRAM from the vga_font_8x16 */
 static void load_font(VGA *vga) {
     for(int c=0; c<256; c++)
         for(int r=0; r<VGA_FONT_HEIGHT; r++)
             vga->vram[2][c * VGA_FONT_STRIDE + r] = vga_font_8x16[c * VGA_FONT_HEIGHT + r];
-    
 }
-static int vga_set_mode(VGA *vga, u8 mode, u8 clear) {
-    VGAModeRegs *t = (mode == 0x03) ? &MODE_03 : 
-                     (mode == 0x12) ? &MODE_12 :
-                     (mode == 0x12) ? &MODE_12 : NULL;
+/* Calculates the ramp level based on the behavior */
+static u8 ramp_level(const u8 L[5], u8 behavior, int k) {
+    switch(behavior) {
+        case OFF:  return L[0];
+        case ON:   return L[4];
+        case UP:   return L[k];
+        case DOWN: return L[4-k];
+        default: {
+            LOG(LOG_ERROR, LOGC_DEV, "ramp_level behavior invalid, behavior %d unknown.", behavior);
+            return 0;
+        }
+    }
+}
+/* Load the default colors and palletes for the DAC */
+static void load_default_dac(VGA *vga, u8 mode) {
+    // EGA 64-color layout (text and 16-color)
+    // Each 6-bit index is rgbRGB, where
+    // rgb is weak (15h) RBG is strong (2Ah)
+    for(int i=0; i<64; i++) {
+        vga->palette[i][0] = ((i >> 2) & 1) * 0x2A + ((i >> 5) & 1) * 0x15; // R
+        vga->palette[i][1] = ((i >> 1) & 1) * 0x2A + ((i >> 4) & 1) * 0x15; // G
+        vga->palette[i][2] = (i & 1) * 0x2A + ((i >> 3) & 1) * 0x15;        // B
+    }
+    // text and 16-color mode stops here
+    if(mode != 0x13) return;    
+    // Continue to standard colors, copied from pallete
+    // Every source (0-5, 7, 14h, 38h-3Fh) is still an EGA64 value at this point
+    for(int i=0; i<16; i++) {
+        u8 src = CGA16_FROM_EGA64[i];
+        for(int c=0; c<3; c++)
+            vga->palette[i][c] = vga->palette[src][c];
+    }
+    // Set entries 16-31 to its equivalent grey ramp/gradient
+    for(int i=0; i<16; i++)
+        for(int c=0; c<3; c++)
+            vga->palette[16 + i][c] = GREYS[i];
+    // Set entries from 32-247 to the 216 hues derived from the groups, legs, and steps
+    // defined in the ramp and hue phases
+    int n = 32; // start from 32
+    for(int grp=0; grp<9; grp++)
+        for(int phase=0; phase<6; phase++)
+            for(int k=0; k<4; k++) {
+                for(int c=0; c<3; c++) {
+                    vga->palette[n][c] = ramp_level(HUE_RAMPS[grp], HUE_PHASES[phase][c], k);
+                }
+                n++;
+            }
+    // Set entries from 248-255 to black
+    for(int i=248; i<VGA_DAC_ENTRIES; i++)
+        for(int c=0; c<3; c++) 
+            vga->palette[i][c] = 0;
+}
+
+/* Fill vga geometry (screen metadata) based on the vga registers */
+static void vga_geometry(const VGA *vga, VGAGeometry *g) {
+    // This fills up the vga geometry which acts as a screen metadata
+    // for the vga functions to easily access the screen data that it
+    // will use without manually getting it from the various vga registers.
+
+    // Array references from the VGA, acts as an alias
+    const u8 *crtc = vga->crtc;
+    const u8 *gc   = vga->gc;
+    const u8 *seq  = vga->seq;
+
+    u8 ovf = crtc[VGA_CRTC_OVERFLOW]; 
+    u8 ms = crtc[VGA_CRTC_MAX_SCAN];
+
+    g->text     = !(gc[VGA_GC_MISC] & VGA_GC_ENABLE_SR);
+    g->char_w   = !(g->text) ? 8 : 
+                  (seq[VGA_SEQ_CLOCKING] & VGA_GC_ENABLE_SR) ? 8 : 9;
+    g->hde      = crtc[VGA_CRTC_HDISP_END] + 1;                       // character clocks
+    g->htotal   = crtc[VGA_CRTC_HTOTAL] + 5;
+    g->total    = (crtc[VGA_CRTC_VTOTAL]        | (ovf & 0x01) << 8    | (ovf & 0x20) << 4) + 2;
+    g->lines    = (crtc[VGA_CRTC_VDISP_END]     | (ovf & 0x02) << 7      | (ovf & 0x40) << 3) + 1;
+    g->vrs      = crtc[VGA_CRTC_VRETRACE_START] | (ovf & 0x04) << 6 | (ovf & 0x80) << 2;
+    g->char_h   = (ms & 0x1F) + 1;
+    g->scan_div = (ms & 0x80) ? 2 : 1;                                // double scan
+    g->lcompare = crtc[VGA_CRTC_LINE_COMPARE] | (ovf & 0x04) << 4 | (ms & 0x40) << 3;
+    g->pitch    = crtc[VGA_CRTC_OFFSET] * 2;                          // MA units per row
+    g->addr     = crtc[VGA_CRTC_UNDERLINE] & 0x40 ? ADDR_DWORD
+                : crtc[VGA_CRTC_MODE_CTRL] & 0x40 ? ADDR_BYTE : ADDR_WORD;
+    g->cga_bank = !(crtc[VGA_CRTC_MODE_CTRL] & 0x01);
+    g->shift    = (g->text) ? SHIFT_TEXT : 
+                  (gc[VGA_GC_MODE] & 0x40) ? SHIFT_256 : 
+                  (gc[VGA_GC_MODE] & 0x20) ? SHIFT_CGA : SHIFT_PLANAR;
+    g->px_per_char = (g->text) ? g->char_w : 
+                     (g->shift == SHIFT_256) ? 4 : 8;
+    g->width    = g->hde * g->px_per_char;
+    u16 eff     = g->lines / g->scan_div;
+    g->height   = (g->text || g->cga_bank) ? eff : eff / g->char_h;
+}
+/* Convert CRTC screen position to the byte offset inside the plane */
+static u32 crtc_address(const VGA *vga, const VGAGeometry *g, u8 ma, u8 row_scan) {
+    // This function converts the memory address counter from the CRTC to plane offset.
+    // The memory address (ma) counter is the CRTC's own counter, starts at the top of the screen, 
+    // goes up by 1 every character clock, and moves forward by pitch at every row counts 
+    // position of the screen. Plane offset indexes the actual address (index) in the VRAM.
+    u32 a = 0;  // converted address
+    switch(g->addr) {
+        case ADDR_BYTE:  a = ma; break;
+        case ADDR_WORD:
+            // AW=0, CGA mode and wrap at 16 KiB
+            // AW=1, VGA mode and use all 64 KiB
+            bool mode = vga->crtc[VGA_CRTC_MODE_CTRL] & 0x20;
+            a = (ma << 1) |                       // each step skips 2 bytes
+                ((ma >> (mode ? 15 : 13)) & 1);   // wrap if in CGA mode
+            break;
+        case ADDR_DWORD: 
+            a = (ma << 2) |         // each step skips 4 bytes
+                ((ma >> 14) & 3);
+            break;
+    }
+    // Imitates old CGA memory layout where even scanlines
+    // lives at 0x0000 and odd scanlines at 0x2000
+    if(!(vga->crtc[VGA_CRTC_MODE_CTRL] & 0x01))     // CGA bank 1
+        a = (a & ~0x2000) |             // clear address bit 13
+            ((row_scan & 1) << 13);     // puts bit 0 of the scanline-within row counter into bit 13
+    if(!(vga->crtc[VGA_CRTC_MODE_CTRL] & 0x02))     // bank 2
+        a = (a & ~0x4000) |
+            ((row_scan & 2) << 13);   
+    return a & (VGA_PLANE_SIZE - 1);
+}
+
+int vga_set_mode(VGA *vga, u8 mode, bool clear) {
+    const VGAModeRegs *t = (mode == 0x03) ? &MODE_03 : 
+                           (mode == 0x12) ? &MODE_12 :
+                           (mode == 0x13) ? &MODE_13 : NULL;
     if(!t) return -1;
     vga->misc_output = t->misc;
     // Copy seq, crtc, gc, ac
-    *vga->seq = t->seq;
-    *vga->crtc = t->crtc;
-    *vga->gc = t->gc;
-    *vga->ac = t->ac;
+    memcpy(vga->seq,  t->seq,  sizeof(vga->seq));
+    memcpy(vga->crtc, t->crtc, sizeof(vga->crtc));
+    memcpy(vga->gc,   t->gc,   sizeof(vga->gc));
+    memcpy(vga->ac,   t->ac,   sizeof(vga->ac));
     // Set the AC flipflop and pallete enable flag
     vga->ac_flipflop = false;
     vga->ac_palette_enabled = true;
     load_default_dac(vga,mode);
-    if(mode == VGA_MODE_TEXT) {
+    if(!(vga->gc[VGA_GC_MISC] & 0x01)) {
         load_font(vga);
         // Clear the characters if clear flag is set
         if(clear) {
-            for(int i=0; i<VGA_PLANE_SIZE/2; i++) {
+            for(u32 i=0; i<VGA_PLANE_SIZE/2; i++) {
                 vga->vram[0][2*i] = ' ';
                 vga->vram[1][2*i] = 0x07;
             }
@@ -298,47 +457,28 @@ void vga_init(VGA *vga) {
     memset(vga, 0, sizeof(*vga));
 }
 void vga_reset(VGA *vga) {
-    vga->misc_output = MODE_03.misc;
-    // copy the MODE 3 table into seq, crtc, gc, ac
-    for(int i=0; i<VGA_SEQ_REGS; i++)
-        vga->seq[i] = MODE_03.seq[i];
-    for(int i=0; i<VGA_CRTC_REGS; i++)
-        vga->crtc[i] = MODE_03.crtc[i];
-    for(int i=0; i<VGA_GC_REGS; i++)
-        vga->gc[i] = MODE_03.gc[i];
-    for(int i=0; i<VGA_AC_REGS; i++)
-        vga->ac[i] = MODE_03.ac[i];
-    
     // Set indexes to zero
     vga->ac_index = 0; vga->gc_index = 0; vga->seq_index = 0; vga->crtc_index = 0;
-    // Set the AC flag values
-    vga->ac_flipflop = false;
-    vga->ac_palette_enabled = true;
     // Set the DAC reset state
     vga->dac_sub_index = 0;
     vga->dac_read_index = 0;
     vga->dac_write_index = 0;
     vga->dac_state = 0;
     vga->pel_mask = 0xFF;
-    // Clear the VRAM for all four planes
-    memset(vga->vram, 0, sizeof(vga->vram));
+
     // Set all four latches to 0
     memset(vga->latches, 0, sizeof(vga->latches));
-    // Set mode to VGA_MOD_TEXT and the according settings
-    vga->mode = VGA_MODE_TEXT;
-    vga->text_cols = 80;
-    vga->text_rows = 25;
-    vga->width = 720;
-    vga->height = 400;
+
     // Set the couters, cycles
     vga->frame_counter = 0;
     vga->last_retrace_cycle = 0;
     vga->in_vretrace = false;
-    crtc_sync(vga);
+    vga->display_disabled = false;
+    // Clear the VRAM for all four planes
+    memset(vga->vram, 0, sizeof(vga->vram));
+    vga_set_mode(vga, 0x3, true);
 }
-int vga_set_mode(VGA *vga, u8 bios_mode, bool clear) {
-
-}
+/* Perform IO write on 8-bits */
 static void vga_io_write8(VGA *vga, u16 port, u8 value) {
     if(!normalize_port(vga, port, &port)) return;
     switch(port) {
@@ -347,13 +487,15 @@ static void vga_io_write8(VGA *vga, u16 port, u8 value) {
             if(!vga->ac_flipflop) { 
                 vga->ac_index = value & 0x1F;
                 vga->ac_palette_enabled = value & 0x20;
+                vga->dirty = true;
             }
             // data phase of write IO for AC index
             else if(vga->ac_index < VGA_AC_REGS) {
                 // pallete locked while PAS=1
-                if(!(vga->ac_index < 16 && vga->ac_palette_enabled)) {
-                    vga->ac[vga->ac_index] = value;
+                if(!(vga->ac_index < VGA_AC_PALETTE_REGS && vga->ac_palette_enabled)) {
+                    vga->ac[vga->ac_index] = value & 0x3F;
                     vga->dirty = true;
+                    vga_update_mode(vga);
                 }
             }
             // Flip the ac flipflop
@@ -361,13 +503,17 @@ static void vga_io_write8(VGA *vga, u16 port, u8 value) {
             break;
         }
         case VGA_PORT_MISC_WRITE:
-            vga->misc_output = value; break;
+            vga->misc_output = value; 
+            vga_update_mode(vga);
+            break;
         case VGA_PORT_SEQ_INDEX:
             vga->seq_index = value; break;
         case VGA_PORT_SEQ_DATA:
             // validate index before setting sequencer
-            if(vga->seq_index < VGA_SEQ_REGS) 
+            if(vga->seq_index < VGA_SEQ_REGS) {
                 vga->seq[vga->seq_index] = value;
+                vga_update_mode(vga);
+            }
             break;
         case VGA_PORT_DAC_MASK:
             vga->pel_mask = value;
@@ -394,8 +540,10 @@ static void vga_io_write8(VGA *vga, u16 port, u8 value) {
             vga->gc_index = value;
             break;
         case VGA_PORT_GC_DATA:
-            if(vga->gc_index < VGA_GC_REGS)
+            if(vga->gc_index < VGA_GC_REGS) {
                 vga->gc[vga->gc_index] = value;
+                vga_update_mode(vga);
+            }
             break;
         case VGA_PORT_CRTC_INDEX:
             vga->crtc_index = value;
@@ -411,6 +559,7 @@ static void vga_io_write8(VGA *vga, u16 port, u8 value) {
             }
             vga->crtc[vga->crtc_index] = value;
             crtc_sync(vga);
+            vga_update_mode(vga);
             break;
         }
         case VGA_PORT_FEATURE_W:
@@ -420,6 +569,7 @@ static void vga_io_write8(VGA *vga, u16 port, u8 value) {
             break;
     }
 }
+/* Perform IO read on 8-bits */
 static u8 vga_io_read8(VGA *vga, u16 port) {
     if(!normalize_port(vga, port, &port)) return 0xFF;
     switch(port) {
@@ -448,26 +598,146 @@ static u8 vga_io_read8(VGA *vga, u16 port) {
         case VGA_PORT_INSTAT1: {
             if(vga->clock) vga_tick(vga, *vga->clock);  // lazy retrace update
             vga->ac_flipflop = false;                   // side effect of the read
-            return vga->in_vretrace ? (0x08 | 0x01) : 0x00; // bit 3 VR, bit 0 display disabled
+            return (vga->in_vretrace      ? 0x08 : 0) |
+                   (vga->display_disabled ? 0x01 : 0); // bit 3 VR, bit 0 display disabled
         }
         default: return 0xFF;
     }
 }
+/* Read memory-mapped address with 8-bits */
 static u8 vga_mem_read8(VGA *vga, u32 paddr) {
-    u32 off;
-    if(!window_offset(vga, paddr, &off)) return 0xFF;
-    if(vga->gc[VGA_GC_MODE] & 0x10) {
-        // GC size, odd/even reads
-        u32 plane = (vga->gc[VGA_GC_READ_MAP] & 0x02) | (off & 1);
-        return vga->vram[plane][off & ~1];
-
+    u32 off, poff, plane;
+    if(!(vga->misc_output & 0x02))       return 0xFF;   // ram enable off
+    if(!window_offset(vga, paddr, &off)) return 0xFF;   // check if address is inside in a currently active window
+    // Chain-4 mode
+    // Consecutive bytes rotate through the planes, so the CPU sees 
+    // one flat array of 256-color pixels.
+    if(vga->seq[VGA_SEQ_MEM_MODE] & 0x08) {
+        poff  = off & ~3;
+        plane = off & 3;
     }
+    // Text mode
+    // Even addresses (characters) come from plane 0, 
+    // while odd addresses (attributes) from plane 1.
+    // Read Map Select bit 1 can move the pair to planes 2 and 3 instead.
+    else if(vga->gc[VGA_GC_MODE] & 0x10) {
+        poff  = off & ~1;
+        plane = (vga->gc[VGA_GC_READ_MAP] & 0x02) | (off & 1);
+    }
+    // Planar mode
+    // The address maps straight through, and the program decides 
+    // which plane it wants to read.
+    else {
+        poff  = off;
+        plane = vga->gc[VGA_GC_READ_MAP] & 0x03;
+    }
+    poff &= VGA_PLANE_SIZE - 1;
+
+    // Load the latches as the side effect of memory-mapped read
+    // this is essential for some writes that uses the latches
+    // for arithmetic and logical operations and shifts.
+    for(int p=0; p<VGA_PLANE_COUNT; p++) 
+        vga->latches[p] = vga->vram[p][poff];
+    
+    // Read mode 1, color compare
+    if(vga->gc[VGA_GC_MODE] & 0x08) {
+        u8 res = 0xFF, want = 0;
+        for(int p=0; p<VGA_PLANE_COUNT; p++) {
+            if(!(vga->gc[VGA_GC_DONT_CARE] & (1 << p))) continue;   // plane ignore
+            want = (vga->gc[VGA_GC_COLOR_CMP] & (1 << p)) ? 
+                    0xFF : 0x00;                // bit p of the target color, spread over all 8 pixels
+            res &= ~(vga->latches[p] ^ want);   // leaves 1 only where every plane matches
+        }
+        return res;
+    }
+    return vga->latches[plane];
+}
+/* Calculate rotation for 8-bits */
+static u8 ror8(u8 v, u8 n) { 
+    n &= 7; 
+    return (u8)((v >> n) | (v << ((8 - n) & 7))); 
+}
+/* Helper function for gc write pipeline, deciides what gets written into each planes */
+static void gc_write_pipeline(VGA *vga, u8 value, u32 *out) {
+    // Read the graphics control setttings
+    u8 wm   = vga->gc[VGA_GC_MODE] & 0x03;          // write mode 0-3
+    u8 rot  = vga->gc[VGA_GC_ROTATE] & 0x07;        // rotate CPU byte right by 0-7
+    u8 func = (vga->gc[VGA_GC_ROTATE] >> 3) & 0x03; // 0 copy, 1 AND, 2 OR, 3 XOR
+    u8 mask = vga->gc[VGA_GC_BIT_MASK];
+
+    // latch copy (VRAM -> VRAM blit)
+    if(wm == 1) {   
+        for(int p=0; p<VGA_PLANE_COUNT; p++)
+            out[p] = vga->latches[p];
+        return;
+    }
+    // Rotate based on the rotate byte
+    if(wm == 0 || wm == 3) 
+        value = ror8(value, rot);
+    // CPU byte becomes the bit mask
+    if(wm == 3) 
+        mask &= value;                               
+    for(int p=0; p<VGA_PLANE_COUNT; p++) {
+        u8 d = 0;
+        switch(wm) {    // select what write mode
+            // d is set to CPU byte unless set/reset is enabled.
+            // when set/reset enabled, the value is 0xFF/0x00.
+            case 0: d = (vga->gc[VGA_GC_ENABLE_SR] & (1 << p))
+                     ? ((vga->gc[VGA_GC_SET_RESET] & (1 << p)) ? 0xFF : 0x00) : value;
+                    break;
+            // Bit p of the CPU byte is spread over all 8 bits
+            // CPU lower nibble is a color
+            case 2: d = (value & (1 << p)) ? 0xFF : 0x00; break;
+            // SET_RESET bit p spread over 8 bits
+            // color always comes from set/reset
+            case 3: d = (vga->gc[VGA_GC_SET_RESET] & (1 << p)) ? 0xFF : 0x00; break;
+        }
+        switch(func) {  // apply logical operation
+            case 1: d &= vga->latches[p]; break;
+            case 2: d |= vga->latches[p]; break;
+            case 3: d ^= vga->latches[p]; break;
+        }
+        // Apply the bit mask
+        out[p] = (d & mask) | (vga->latches[p] & ~mask);
+    }
+}
+/* Write memory-mapped address with 8-bits value */
+static void vga_mem_write8(VGA *vga, u32 paddr, u32 value) {
+    u32 off, poff, planes;
+    if(!(vga->misc_output & 0x02))       return;   // ram enable off
+    if(!window_offset(vga, paddr, &off)) return;   // check if address is inside in a currently active window
+    // Chain-4 mode
+    if(vga->seq[VGA_SEQ_MEM_MODE] & 0x08) {
+        planes = 1 << (off & 3);
+        poff  = off & ~3;
+    }
+    // odd/even (sequencer side)
+    else if (!(vga->seq[VGA_SEQ_MEM_MODE] & 0x04)) {   
+        planes = (off & 1) ? 0x0A : 0x05;  
+        poff = off & ~1;
+    }
+    // Planar
+    else {
+        planes = 0x0F;                     
+        poff = off;
+    }
+    // Apply map mask gates
+    planes &= vga->seq[VGA_SEQ_MAP_MASK] & 0x0F;
+    poff   &= VGA_PLANE_SIZE - 1;
+
+    // run the graphics control write pipeline
+    u32 out[VGA_PLANE_COUNT];
+    gc_write_pipeline(vga, value, out);
+    for(int p=0; p<VGA_PLANE_COUNT; p++)
+        if(planes & (1 << p)) 
+            vga->vram[p][poff] = out[p];
+    vga->dirty = true;
 }
 u32 vga_io_read(void *ctx, u16 port, u8 size) {
     VGA *vga = (VGA *) ctx;
     u32 v = 0;
-    for(int i=0; i<size-1; i++) 
-        v |= vga_io_read8(vga, port + i);
+    for(int i=0; i<size; i++) 
+        v |= (u32) vga_io_read8(vga, port + i) << (8*i);
     return v;
 }
 void vga_io_write(void *ctx, u16 port, u8 size, u32 value) {
@@ -479,24 +749,311 @@ u32 vga_mmio_read(void *ctx, u32 paddr, u8 size) {
     VGA *vga = (VGA *) ctx;
     u32 v = 0;
     for(int i=0; i<size; i++) 
-        v |= vga_mem_read8(vga, paddr + i);
+        v |= (u32) vga_mem_read8(vga, paddr + i) << (8*i);
     return v;
 }
 void vga_mmio_write(void *ctx, u32 paddr, u8 size, u32 value) {
-    O386_STUB_TODO(M1);
+    VGA *vga = (VGA *) ctx;
+    for(int i=0; i<size; i++) 
+        vga_mem_write8(vga, paddr + i, (value >> 8*i) & 0xFF);
 }
 void vga_tick(VGA *vga, u64 now_cycles) {
-    O386_STUB_TODO(M1);
+    // Derive the electron beam position from the CRTC totals and pixel clocks
+    // then sets the two status bits a program can read from port 3DAh
+    VGAGeometry g;
+    vga_geometry(vga, &g);
+    // Find the pixel clock, how many pixels (dots) per second
+    // Misc Output bits 2–3 choose the crystal: 
+    // 25.175 MHz for 640-wide modes, or 28.322 MHz for 720-wide text.
+    u32 dot = ((vga->misc_output >> 2) & 3) == 1 ? VGA_DOTCLOCK_28 : VGA_DOTCLOCK_25;
+    // Sequencer Clocking bit 3 halves the clock, which 320-wide modes use.
+    if(vga->seq[VGA_SEQ_CLOCKING] & 0x08) 
+        dot /= 2;           // 320-wide modes
+
+    // Convert scanline into CPU cycles
+    u64 cyc_line = (u64)vga->core_hz * (g.htotal * g.char_w) / dot;
+    u32 total = g.total;
+    if (cyc_line == 0 || total < 2) {   // garbage registers -> fallback
+        total    = 449;
+        cyc_line = vga->core_hz / (VGA_REFRESH_HZ * 449);
+    }
+    if (cyc_line == 0) return;
+
+    // Locate the beam
+    u64 cyc_frame = cyc_line * total;   // cycles per whole frame
+    u64 pos  = now_cycles % cyc_frame;  // how far into the current frame
+    u64 line = pos / cyc_line;          // which scanline
+    u64 col  = (pos % cyc_line) * g.htotal / cyc_line;       // character clock in the line
+    u64 len  = (vga->crtc[VGA_CRTC_VRETRACE_END] - g.vrs) & 0x0F; 
+    if(len == 0) len = 16;              // fallback value
+    // Set the status bits
+    vga->in_vretrace      = line >= g.vrs && line < g.vrs + len;
+    vga->display_disabled = line >= g.lines || col >= g.hde;
+    
+    u64 f = now_cycles / cyc_frame;     // frames since power-on
+    // Detect if blinked, mark dirty if blinked
+    if((f ^ vga->frame_counter) & 0x18) 
+        vga->dirty = true;              // cursor (bit 3) / blink (bit 4) flipped
+    
+    vga->frame_counter = f;
+    // time when this frame's retrace started
+    vga->last_retrace_cycle = now_cycles - pos + g.vrs * cyc_line;
 }
 void vga_update_mode(VGA *vga) {
-    O386_STUB_TODO(M5);
+    VGAGeometry g;
+    vga_geometry(vga, &g);
+    // Determine the mode of the vga
+    vga->mode = (g.shift == SHIFT_TEXT) ? VGA_MODE_TEXT
+              : (g.shift == SHIFT_256)  ? (vga->seq[VGA_SEQ_MEM_MODE] & 0x08 ? VGA_MODE_CHAIN4 : VGA_MODE_MODEX)
+              : (g.shift == SHIFT_CGA || g.cga_bank) ? VGA_MODE_CGA2
+              : VGA_MODE_PLANAR;
+    vga->width = g.width; 
+    vga->height = g.height;
+    if(g.text) {
+        vga->text_cols = g.hde;                 // character clocks per line = columns (80)
+        vga->text_rows = g.lines / g.char_h;    // visible scanlines / scanlines per character (400 / 16 = 25)
+    }
+    vga->dirty = true;
 }
 void vga_render_text(const VGA *vga, u8 *cells, u16 *cols, u16 *rows, u16 *cursor) {
-    O386_STUB_TODO(M1);
+    VGAGeometry g;
+    vga_geometry(vga, &g);
+    // Get the screen size
+    // clamping to have room at most VGA_TEXT_MAX_COLS and VGA_TEXT_MAX_ROWS
+    u16 c = MAX(g.hde, VGA_TEXT_MAX_COLS); 
+    u16 r = MAX(g.lines / g.char_h, VGA_TEXT_MAX_ROWS);
+    // Copy the cells
+    for(int row=0; row<r; row++)
+        for(int col=0; col<c; col++) {
+            // get the offset to access the vram bytes
+            u32 a = crtc_address(vga, &g, vga->start_address + row * g.pitch + col, 0);
+            cells[2*(row*c + col)]     = vga->vram[0][a];   // character byte
+            cells[2*(row*c + col) + 1] = vga->vram[1][a];   // entry byte
+        }
+    // Set the return cols and rows to the screen size
+    *cols = c; 
+    *rows = r;
+    // Calculate the cursor position
+    u32 off = vga->cursor_pos - vga->start_address;         // cursor relative to the top-left cell
+    u8 hidden = vga->crtc[VGA_CRTC_CURSOR_START] & 0x20;    // bit 5 = cursor disabled
+    *cursor = (g.pitch == 0 || hidden ||                    // verify if screen have valid row width and cursor is not off
+               vga->cursor_pos < vga->start_address ||      // check if cursor is above the screen
+               off >= g.pitch * r ||    // check if cursor is below the screen
+               off % g.pitch >= c) ?    // check if the cursor is right of the last visible column
+                0xFFFF : (off / g.pitch) * c + off % g.pitch;
 }
+/* 6-bit DAC value -> 8-bit channel (0x3F -> 0xFF) */
+static inline u32 expand6(u8 x) { 
+    // VGA DAC stores each color channel as 6 bits (0-63)
+    // a modern framebuffer uses 8 bits (0-255)
+    // This translates 6-bit DAC value to 8-bit channel
+    return (u32)((x << 2) | (x >> 4)); 
+}
+/* DAC index -> 0x00RRGGBB */
+static u32 dac_rgb(const VGA *vga, u8 i) {
+    i &= vga->pel_mask;     // apply the PEL mask
+    return expand6(vga->palette[i][0]) << 16 |
+           expand6(vga->palette[i][1]) << 8  |
+           expand6(vga->palette[i][2]);
+}
+/* Pixel value from the shifter -> DAC index, through the attribute controller */
+static u8 attribute_color(const VGA *vga, const VGAGeometry *g, u8 v) {
+    // 256-color mode (8-bit pixel) is already a DAC index
+    // AC palette is identity in 256 modes
+    if (g->shift == SHIFT_256) return v;                      
+    // apply mask off planes the program has disabled
+    v &= vga->ac[VGA_AC_PLANE_ENABLE] & 0x0F;
+
+    // Pallete lookup, maps 4-bit value to 6-bit color
+    u8 c = vga->ac[v] & 0x3F;
+    // P54S (ac[VGA_AC_MODE bit 7]) bits 4-5 from color select if enabled
+    if (vga->ac[VGA_AC_MODE] & 0x80)                          
+        c = (c & 0x0F) | 
+            ((vga->ac[VGA_AC_COLOR_SELECT] & 0x03) << 4);     // set bits 4-5 from color select
+    return c | ((vga->ac[VGA_AC_COLOR_SELECT] & 0x0C) << 4);  // bits 6-7 from color select
+}
+/* Horizontal pixel panning, in output pixels */
+static u8 pixel_pan(const VGA *vga, const VGAGeometry *g) {
+    u8 p = vga->ac[VGA_AC_PANNING] & 0x0F;
+    // register value 8 means no shift, 0-7 mean shifts of 1-8
+    if (g->text && g->char_w == 9) return p >= 8 ? 0 : p + 1; // 08h = no shift in 9-dot text
+    // In 256-color mode, each pixels is 2 dots wide
+    // thus the value is halved
+    if (g->shift == SHIFT_256)     return (p >> 1) & 3;
+    // default is 0-7 pixels
+    return p & 7;
+}
+/* One character clock of text: writes char_w color indices to out, returns char_w */
+static u8 text_pixels(const VGA *vga, const VGAGeometry *g, u32 ma, u8 code, u8 attr, u8 row_scan, u8 *out) {
+    u8 s3 = vga->seq[VGA_SEQ_CHARMAP];  // get char map
+    // Choose the fonts
+    u8 fa = ((s3 >> 2) & 3) | ((s3 >> 3) & 4);               // font A (attr bit 3 = 1)
+    u8 fb = (s3 & 3)        | ((s3 >> 2) & 4);               // font B (attr bit 3 = 0)
+    u8 m  = (attr & 0x08) ? fa : fb;
+    u32 base = ((u32)(m & 3) << 14) | ((u32)(m & 4) << 11);  // 0K, 16K, 32K, 48K, 8K, 24K, 40K, 56K
+    // Get one row of the symbol from the vram (where fonts are loaded)
+    // Each character's glyph is 32 bytes, one byte per scanline. 
+    // row_scan picks the scanline being drawn. In bits, 
+    // each 1 is a foreground pixel and each 0 is background.
+    u8 bits  = vga->vram[2][(base + code * VGA_FONT_STRIDE + row_scan) & (VGA_PLANE_SIZE - 1)];
+
+    // Color foreground and background
+    // low nibble is foreground, high nibble is backgrond
+    u8 fg = attr & 0x0F;
+    u8 bg = attr >> 4;
+
+    // when blink mode is set, attribute bit 7 means "blink" instead of "bright background". 
+    // So bg keeps only 3 bits, and during the off phase (frame_counter bit 4) 
+    // a blinking character's pixels are cleared.
+    if (vga->ac[VGA_AC_MODE] & 0x08) {
+        bg &= 0x07;
+        if ((attr & 0x80) && (vga->frame_counter & 0x10)) bits = 0;
+    }
+    // if this scanline is the underline row and the attribute is the special underline value, 
+    // the whole row is drawn as foreground. In mode 3 the underline row is set to 31, 
+    // which no scanline reaches, so underline is effectively off.
+    if ((vga->crtc[VGA_CRTC_UNDERLINE] & 0x1F) == row_scan && (attr & 0x77) == 0x01)
+        bits = 0xFF;
+
+    // Get cursor start and end
+    u8 cs = vga->crtc[VGA_CRTC_CURSOR_START];
+    u8 ce = vga->crtc[VGA_CRTC_CURSOR_END];
+    if (ma == vga->cursor_pos && !(cs & 0x20) &&                // check if ma is cursor position
+        row_scan >= (cs & 0x1F) && row_scan <= (ce & 0x1F) &&   // check if cursor position is within bounds
+        (vga->frame_counter & 0x08))
+        bits = 0xFF;
+
+    // for each bit from left (bit 7) to right, write fg or bg.
+    for (int x = 0; x < 8; x++)
+        out[x] = (bits & (0x80 >> x)) ? fg : bg;
+
+    // For 720-wide text, each cell is 9 dots wide. 
+    // The 9th dot is normally background, so characters have a gap between them.
+    // Line-graphics characters (C0h–DFh, the box-drawing set) 
+    // instead copy their 8th dot into the 9th when ac[MODE] bit 2 is set, 
+    // so lines and boxes join up without gaps.
+    if (g->char_w == 9) {                                   // 9th column
+        bool line_gfx = (vga->ac[VGA_AC_MODE] & 0x04) && code >= 0xC0 && code <= 0xDF;
+        out[8] = (line_gfx && (bits & 1)) ? fg : bg;
+    }
+    return g->char_w;   // It returns how many pixels it wrote (8 or 9)
+}
+/* Render one output scanline into out[0..w-1] */
+static void emit_line(const VGA *vga, const VGAGeometry *g, u32 ma_row, u8 row_scan, u8 pan, u32 *out, u32 w) {
+    u8 idx[257 * 9];    // hde <= 256, +1 char for panning
+    u32 n = 0;
+    // It walks the CRTC address counter across the line. 
+    // Each step reads the same offset from all 4 planes. 
+    // It fetches one character more than is visible, 
+    // which gives the panning shift extra pixels to scroll in from the right.
+    for (u32 ch = 0; ch <= g->hde; ch++) {  // one extra character clock
+        u32 ma = ma_row + ch;
+        u32 a  = crtc_address(vga, g, ma, row_scan);
+        u8 p0 = vga->vram[0][a];
+        u8 p1 = vga->vram[1][a];
+        u8 p2 = vga->vram[2][a];
+        u8 p3 = vga->vram[3][a];
+
+        switch (g->shift) {
+            case SHIFT_TEXT:
+                n += text_pixels(vga, g, ma, p0, p1, row_scan, &idx[n]);
+                break;
+            case SHIFT_PLANAR:
+                for (int b = 7; b >= 0; b--)
+                    idx[n++] = ((p0 >> b) & 1)        | (((p1 >> b) & 1) << 1) |
+                               (((p2 >> b) & 1) << 2) | (((p3 >> b) & 1) << 3);
+                break;
+            case SHIFT_CGA:
+                for (int i = 0; i < 4; i++)
+                    idx[n++] = ((p0 >> (6 - 2*i)) & 3) | (((p2 >> (6 - 2*i)) & 3) << 2);
+                for (int i = 0; i < 4; i++)
+                    idx[n++] = ((p1 >> (6 - 2*i)) & 3) | (((p3 >> (6 - 2*i)) & 3) << 2);
+                break;
+            case SHIFT_256:
+                idx[n++] = p0; idx[n++] = p1; idx[n++] = p2; idx[n++] = p3;
+                break;
+        }
+    }
+    // Color stage
+    for (u32 x = 0; x < w; x++)
+        out[x] = dac_rgb(vga, attribute_color(vga, g, idx[x + pan]));
+}
+/* Renders the whole frame in RGB for VGA */
 void vga_render_rgb(const VGA *vga, u32 *framebuffer, u16 *width, u16 *height) {
-    O386_STUB_TODO(M5);
+    VGAGeometry g;
+    vga_geometry(vga, &g);
+    // Clamp the width to the buffer size to prevent overflow
+    u32 w = MIN(g.width, VGA_RGB_MAX_WIDTH);
+
+    // Screen off
+    // If sequencer screen-off bit set, or attribute palette not enabled (PAS = 0)
+    // then the real VGA outputs black. Fill black and return.
+    if ((vga->seq[VGA_SEQ_CLOCKING] & 0x20) || !vga->ac_palette_enabled) {
+        u32 h = MIN(g.height, VGA_RGB_MAX_HEIGHT);
+        memset(framebuffer, 0, (size_t) w * h * sizeof(u32));
+        *width  = (u16)w; 
+        *height = (u16)h;
+        return;
+    }
+
+    u8 pan       = pixel_pan(vga, &g);
+    u32 ma_row   = vga->start_address + ((vga->crtc[VGA_CRTC_PRESET_ROW] >> 5) & 3); // byte panning
+    u8 row_scan  = vga->crtc[VGA_CRTC_PRESET_ROW] & 0x1F;                            // smooth scroll
+    u8 sub       = 0;   // counts the erpeats for double scan
+    u32 out_y    = 0;   // the next output row
+
+    // Scanline loop, for each physical scanline y of the visible area
+    for (u32 y = 0; y < g.lines; y++) {
+        // Split screen
+        if (y == g.lcompare) {
+            // CRTC jumps back to MA 0
+            // The lower part of the screen then shows the start of memory
+            ma_row = 0; row_scan = 0; sub = 0;
+            // if ac[VGA_AC_MODE] bit 5 is set, panning also stops for that part
+            if (vga->ac[VGA_AC_MODE] & 0x20) pan = 0;
+        }
+        // Determine if the line should be drawn or omit the line
+        bool distinct = g.text || g.cga_bank || row_scan == 0;
+        // Emit if first of a double-scanned pair, distinct, and within vga max height
+        if (sub == 0 && distinct && out_y < VGA_RGB_MAX_HEIGHT) {
+            emit_line(vga, &g, ma_row, row_scan, pan, &framebuffer[out_y * w], w);
+            out_y++;
+        }
+        // Advance the counters
+        // when sub reaches scan_div, the double-scan pair is done
+        if (++sub == g.scan_div) {
+            sub = 0;
+            // When row_scan reaches char_h, the character row is done, 
+            // reset it and move ma_row down by pitch
+            if (++row_scan >= g.char_h) { 
+                row_scan = 0; ma_row += g.pitch; 
+            }
+        }
+    }
+    *width  = (u16)w;
+    *height = (u16)out_y;
 }
+/* Dump the VGA text to a file out */
 void vga_dump_text(const VGA *vga, FILE *out) {
-    O386_STUB_TODO(M1);
+    // Print graphics if not text mode, nothing to print
+    if (vga->mode != VGA_MODE_TEXT) {
+        fprintf(out, "[graphics %ux%u]\n", vga->width, vga->height);
+        return;
+    }
+    u8  buf[VGA_TEXT_MAX_COLS * VGA_TEXT_MAX_ROWS * 2];
+    u16 c, r, cur;
+    vga_render_text(vga, buf, &c, &r, &cur);
+
+    char line[VGA_TEXT_MAX_COLS + 1];
+    // take only the characters, ignore attributes
+    for (u16 row = 0; row < r; row++) {
+        int len = 0;
+        for (u16 col = 0; col < c; col++) {
+            u8 ch = buf[2 * (row * c + col)];
+            line[len++] = (ch == 0x00) ? ' ' : (ch < 0x20 || ch >= 0x7F) ? '.' : (char)ch;
+        }
+        while (len > 0 && line[len - 1] == ' ') len--;        // trim trailing spaces
+        line[len] = '\0';
+        fprintf(out, "%s\n", line);
+    }
 }

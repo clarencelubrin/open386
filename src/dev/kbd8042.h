@@ -11,9 +11,6 @@
 #include "types.h"
 #include "dev/irq.h"
 
-#define MAX(a,b) ((a) > (b) ? (a) : (b))
-#define MIN(a,b) ((a) < (b) ? (a) : (b))
-
 #define KBD_PORT_DATA   0x60
 #define KBD_PORT_STATUS 0x64    // read
 #define KBD_PORT_CMD    0x64    // write
