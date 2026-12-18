@@ -13,7 +13,7 @@
 #include "test.h"
 #include "dev/vga.h"
 
-static VGA vga;     // 256 KiB of VRAM: keep it static, not on the stack
+static VGA vga;     // 256 KiB of VRAM
 
 // Scratch buffers sized for the largest snapshot the renderers may produce
 static u8  cells[VGA_TEXT_MAX_COLS * VGA_TEXT_MAX_ROWS * 2];
@@ -40,18 +40,41 @@ static inline void fresh_mode(u8 mode) {
     vga_set_mode(&vga, mode, true);
 }
 /* port access, the way the I/O bus calls the handlers */
-static inline void out(u16 port, u8 size, u32 v) { vga_io_write(&vga, port, size, v); }
-static inline u32  in(u16 port, u8 size)         { return vga_io_read(&vga, port, size); }
+static inline void out(u16 port, u8 size, u32 v) { 
+    vga_io_write(&vga, port, size, v); 
+}
+static inline u32  in(u16 port, u8 size)         { 
+    return vga_io_read(&vga, port, size); 
+}
 /* memory access, the way the MMIO region calls the handlers */
-static inline void wr(u32 paddr, u8 size, u32 v) { vga_mmio_write(&vga, paddr, size, v); }
-static inline u32  rd(u32 paddr, u8 size)        { return vga_mmio_read(&vga, paddr, size); }
+static inline void wr(u32 paddr, u8 size, u32 v) { 
+    vga_mmio_write(&vga, paddr, size, v); 
+}
+static inline u32 rd(u32 paddr, u8 size) { 
+    return vga_mmio_read(&vga, paddr, size); 
+}
 /* indexed register writes as one 16-bit OUT (index low, data high) */
-static inline void seq_w(u8 i, u8 v)  { out(VGA_PORT_SEQ_INDEX,  2, ((u32)v << 8) | i); }
-static inline void gc_w(u8 i, u8 v)   { out(VGA_PORT_GC_INDEX,   2, ((u32)v << 8) | i); }
-static inline void crtc_w(u8 i, u8 v) { out(VGA_PORT_CRTC_INDEX, 2, ((u32)v << 8) | i); }
-static inline u8 seq_r(u8 i)  { out(VGA_PORT_SEQ_INDEX,  1, i); return (u8)in(VGA_PORT_SEQ_DATA,  1); }
-static inline u8 gc_r(u8 i)   { out(VGA_PORT_GC_INDEX,   1, i); return (u8)in(VGA_PORT_GC_DATA,   1); }
-static inline u8 crtc_r(u8 i) { out(VGA_PORT_CRTC_INDEX, 1, i); return (u8)in(VGA_PORT_CRTC_DATA, 1); }
+static inline void seq_w(u8 i, u8 v) {
+    out(VGA_PORT_SEQ_INDEX, 2, ((u32)v << 8) | i);
+}
+static inline void gc_w(u8 i, u8 v) {
+    out(VGA_PORT_GC_INDEX, 2, ((u32)v << 8) | i);
+}
+static inline void crtc_w(u8 i, u8 v) {
+    out(VGA_PORT_CRTC_INDEX, 2, ((u32)v << 8) | i);
+}
+static inline u8 seq_r(u8 i) {
+    out(VGA_PORT_SEQ_INDEX, 1, i);
+    return (u8)in(VGA_PORT_SEQ_DATA, 1);
+}
+static inline u8 gc_r(u8 i) {
+    out(VGA_PORT_GC_INDEX, 1, i);
+    return (u8)in(VGA_PORT_GC_DATA, 1);
+}
+static inline u8 crtc_r(u8 i) {
+    out(VGA_PORT_CRTC_INDEX, 1, i);
+    return (u8)in(VGA_PORT_CRTC_DATA, 1);
+}
 /* attribute controller: reset the flip-flop, index (bit 5 = PAS), then data */
 static inline void ac_w(u8 index, u8 v) {
     in(VGA_PORT_INSTAT1, 1);
