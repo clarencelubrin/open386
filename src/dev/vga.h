@@ -135,14 +135,14 @@ typedef struct vga {
     u8 vram[VGA_PLANE_COUNT][VGA_PLANE_SIZE];
     u8 misc_output;             // miscellaneous output register
     u8 feature_control;
-    u8 seq_index;               // sequencer
-    u8 seq[VGA_SEQ_REGS];
-    u8 crtc_index;              // CRT Controller
-    u8 crtc[VGA_CRTC_REGS];
-    u8 gc_index;                // graphics controller
-    u8 gc[VGA_GC_REGS];
-    u8 ac_index;                // attrbute controller
-    u8 ac[VGA_AC_REGS];
+    u8 seq_index;               
+    u8 seq[VGA_SEQ_REGS];       // sequencer
+    u8 crtc_index;              
+    u8 crtc[VGA_CRTC_REGS];     // CRT Controller
+    u8 gc_index;                
+    u8 gc[VGA_GC_REGS];         // graphics controller
+    u8 ac_index;                
+    u8 ac[VGA_AC_REGS];         // attrbute controller
     bool ac_flipflop;           // false = index expected
     bool ac_palette_enabled;    // bit 5 of the index write (screen on)
     u8 dac_read_index;          // sub_index counts R=0, G=1, B=2 within a triple
