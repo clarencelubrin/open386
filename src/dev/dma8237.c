@@ -2,7 +2,7 @@
 /********************************************* DMA 8237 *********************************************
  * @file dma8237.c
  * @author Lubrin, Clarence, U.
- * @details 8237A DMA (stub, M0).
+ * @details 8237A Direct Memory Access.
  */
 #include "dev/dma8237.h"
 

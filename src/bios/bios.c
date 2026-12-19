@@ -2,7 +2,7 @@
 /********************************************* HLE BIOS *********************************************
  * @file bios.c
  * @author Lubrin, Clarence, U.
- * @details HLE BIOS core: ROM construction, POST, trap dispatch, BDA helpers (stub, M0). PLAN.md §6.3.
+ * @details HLE BIOS core: ROM construction, POST, trap dispatch, BDA helpers.
  */
 #include "bios/bios.h"
 #include "machine/machine.h"
