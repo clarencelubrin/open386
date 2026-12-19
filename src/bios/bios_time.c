@@ -93,7 +93,7 @@ void bios_irq0_timer(BIOS *bios, CPU *cpu) {
     // The value 0Ch written to the controller's DOR keeps it out of reset 
     // with interrupts enabled, and all motor bits clear.
     u8 timeout = bios_bda_read8(bios, BDA_FLOPPY_TIMEOUT);
-    if(timeout > 0)
+    if(timeout > 0) {
         timeout = timeout - 1;
         bios_bda_write8(bios, BDA_FLOPPY_TIMEOUT, timeout);
         if(timeout == 0) {
@@ -101,6 +101,7 @@ void bios_irq0_timer(BIOS *bios, CPU *cpu) {
             bios_bda_write8(bios, BDA_FLOPPY_MOTOR, motors & 0xF0);   // clear the motor-on bits
             io_write(&m->io, 0x3F2, 1, 0x0C);                         // DOR: motors off, controller enabled
         }
+    }
 
     // Acknowledge the interrupt
     io_write(&m->io, 0x20, 1, 0x20);                                  // end-of-interrupt to the master PIC
