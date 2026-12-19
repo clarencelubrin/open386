@@ -31,6 +31,10 @@
 #define BIOS_STUB_COUNT         11
 #define BIOS_DISKETTE_TABLE     0xEFC7
 #define RESET_TARGET            0xE05B
+
+#define KBD_BUF_START  BDA_KBD_BUFFER            // 1Eh: first word of the buffer
+#define KBD_BUF_END    (BDA_KBD_BUFFER + 32)     // 3Eh: one past the last word
+
 /* BIOS data area offsets (from 0040:0000). */
 enum bda_offset {
     BDA_COM_PORTS       = 0x00,
