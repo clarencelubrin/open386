@@ -1,0 +1,1419 @@
+/********************************************* HLE BIOS Tests *********************************************
+ * @file test_bios.c
+ * @author Lubrin, Clarence, U.
+ * @details High-level-emulated BIOS tests: ROM layout and trap stubs, POST (vector table, BIOS data area, PIC / PIT
+ *          defaults, bootstrap), the trap / IRET mechanism, and the services INT 10h video, INT 11h equipment,
+ *          INT 12h memory size, INT 13h diskette, INT 15h system, INT 16h keyboard, INT 19h bootstrap, INT 1Ah time,
+ *          plus the IRQ0 / IRQ1 / IRQ6 handlers (PLAN.md 6.3; register contracts per Ralf Brown's Interrupt List).
+ *
+ * The BIOS is driven the way a guest drives it: registers are loaded, a real-mode interrupt is delivered through
+ * the vector table POST wrote, and the stub it lands on is handed to bios_trap(). The machine side is real memory,
+ * a real CPU and a real FDC with a temporary disk image. Every I/O port below 400h is a fake board that records
+ * the writes and plays back keyboard scan codes, CRTC registers and CMOS clock registers.
+ */
+#include <stdlib.h>
+#include <unistd.h>
+#include "test.h"
+#include "machine/machine.h"
+
+#define RAM_BYTES   (32u << 20)                 // 32 MiB: 15 MiB below 16 MiB + 16 MiB above it
+#define EXT_KB      ((RAM_BYTES >> 10) - 1024)  // 31744 KiB above 1 MiB
+#define SIZE_144M   1474560u
+#define TEXT_BASE   0xB8000u
+#define BLANK       0x0720                      // space, grey on black
+
+#define CALLER_CS   0x2000                      // where the "guest program" is when it issues INT n
+#define CALLER_IP   0x0100
+#define CALLER_SS   0x3000
+#define CALLER_SP   0x1000
+
+#define PORT_COUNT  0x400
+#define LOG_MAX     2048
+
+static Machine m;
+static Machine saved;           // the machine as it was just before bios_init
+static BIOS    kept;
+static bool    init_wiped;      // bios_init disturbed something outside the BIOS
+static int     init_result;
+static u8      text_ram[0x8000];            // B8000h-BFFFFh, plain RAM in place of the VGA
+static char    image_path[64];
+static u32     stub;                        // linear address the last INT landed on
+
+/* fake board: every write is logged, a few ports answer reads */
+static struct {
+    u16 port;
+    u8  value;
+} port_log[LOG_MAX];
+static int port_log_n;
+static u8  crtc[256], crtc_index;
+static u8  rtc[128],  rtc_index;
+static u8  scan_queue[16];
+static int scan_n, scan_pos;
+
+static u32 fake_io_read(void *ctx, u16 port, u8 size) {
+    (void) ctx;
+    (void) size;
+    switch(port) {
+        case 0x60:  return scan_pos < scan_n ? scan_queue[scan_pos++] : 0x00;
+        case 0x71:  return rtc[rtc_index & 0x7F];
+        case 0x3D5: return crtc[crtc_index];
+        default:    return 0xFF;
+    }
+}
+static void fake_io_write(void *ctx, u16 port, u8 size, u32 value) {
+    (void) ctx;
+    (void) size;
+    if(port_log_n < LOG_MAX) {
+        port_log[port_log_n].port  = port;
+        port_log[port_log_n].value = (u8) value;
+        port_log_n++;
+    }
+    switch(port) {
+        case 0x70:  rtc_index  = (u8) value;        break;
+        case 0x3D4: crtc_index = (u8) value;        break;
+        case 0x3D5: crtc[crtc_index] = (u8) value;  break;
+        default:    break;
+    }
+}
+static void fake_set_irq(void *ctx, u8 irq, bool level) {
+    (void) ctx;
+    (void) irq;
+    (void) level;
+}
+static const IRQLine line6 = { fake_set_irq, NULL, 6 };
+
+/* how many times `port` was written */
+static int writes_to(u16 port) {
+    int n = 0;
+    for(int i = 0; i < port_log_n; i++)
+        if(port_log[i].port == port) n++;
+    return n;
+}
+/* the n-th value written to `port` (0-based), -1 if there were fewer */
+static int nth_write(u16 port, int n) {
+    for(int i = 0; i < port_log_n; i++)
+        if(port_log[i].port == port && n-- == 0) return port_log[i].value;
+    return -1;
+}
+/* end-of-interrupt commands sent to the master PIC */
+static int eoi_count(void) {
+    int n = 0;
+    for(int i = 0; i < port_log_n; i++)
+        if(port_log[i].port == 0x20 && port_log[i].value == 0x20) n++;
+    return n;
+}
+static void scan(u8 code) {
+    scan_queue[scan_n++] = code;
+}
+
+static void set8(u8 reg, u8 v) {
+    cpu_set_reg(&m.cpu, reg, SIZE_BYTE, v);
+}
+static void set16(u8 reg, u16 v) {
+    cpu_set_reg(&m.cpu, reg, SIZE_WORD, v);
+}
+static void set32(u8 reg, u32 v) {
+    cpu_set_reg(&m.cpu, reg, SIZE_DWORD, v);
+}
+static u8 get8(u8 reg) {
+    return (u8) cpu_get_reg(&m.cpu, reg, SIZE_BYTE);
+}
+static u16 get16(u8 reg) {
+    return (u16) cpu_get_reg(&m.cpu, reg, SIZE_WORD);
+}
+static u32 get32(u8 reg) {
+    return cpu_get_reg(&m.cpu, reg, SIZE_DWORD);
+}
+static void set_flag(u32 mask, bool on) {
+    cpu_set_eflags(&m.cpu, on ? mask : 0, mask);
+}
+static bool flag(u32 mask) {
+    return (cpu_get_eflags(&m.cpu) & mask) != 0;
+}
+static u32 pc(void) {
+    return m.cpu.seg[SEG_CS].base + m.cpu.eip;
+}
+static bool at_caller(void) {
+    return m.cpu.seg[SEG_CS].selector == CALLER_CS && m.cpu.eip == CALLER_IP
+        && get16(REG_ESP) == CALLER_SP;
+}
+/* what INT n does in real mode, then the fetch hook: push the frame, jump through the vector, trap the stub */
+static bool call(u8 vector) {
+    cpu_deliver_real_mode(&m.cpu, vector);
+    stub = pc();
+    if(!bios_is_entry_point(&m.bios, stub)) return false;
+    bios_trap(&m.bios, stub);
+    return true;
+}
+static u16 cell(u8 row, u8 col) {
+    return mem_read16(&m.mem, TEXT_BASE + ((u32) row * 80 + col) * 2);
+}
+static void poke_cell(u8 row, u8 col, u16 value) {
+    mem_write16(&m.mem, TEXT_BASE + ((u32) row * 80 + col) * 2, value);
+}
+static void place_cursor(u8 row, u8 col) {
+    bios_bda_write16(&m.bios, BDA_CURSOR_POS, ((u16) row << 8) | col);
+}
+static u16 cursor(void) {
+    return bios_bda_read16(&m.bios, BDA_CURSOR_POS);    // row high byte, column low byte
+}
+static u16 crtc_cursor(void) {
+    return ((u16) crtc[0x0E] << 8) | crtc[0x0F];
+}
+/* true if the characters of `s` are on screen starting at row, col */
+static bool screen_shows(u8 row, u8 col, const char *s) {
+    for(size_t i = 0; s[i]; i++)
+        if((cell(row, (u8) (col + i)) & 0xFF) != (u8) s[i]) return false;
+    return true;
+}
+static void blank_screen(void) {
+    for(u32 c = 0; c < 80 * 25; c++)
+        mem_write16(&m.mem, TEXT_BASE + c * 2, BLANK);
+    place_cursor(0, 0);
+}
+static u32 ticks(void) {
+    return bios_bda_read16(&m.bios, BDA_TIMER_TICKS) | ((u32) bios_bda_read16(&m.bios, BDA_TIMER_TICKS + 2) << 16);
+}
+
+/* every byte of sector `lba` is a function of the lba and its offset, so any mix-up shows */
+static u8 pattern(u32 lba, u32 i) {
+    return (u8) (lba * 7 + i);
+}
+/* a patterned image in drive A; a bootable one ends sector 0 with 55h AAh */
+static void insert_disk(u32 size, bool bootable) {
+    strcpy(image_path, "/tmp/open386_bios_XXXXXX");
+    int fd = mkstemp(image_path);
+    FILE *f = fdopen(fd, "wb");
+    u8 sector[512];
+    for(u32 lba = 0; lba < size / 512; lba++) {
+        for(u32 i = 0; i < 512; i++)
+            sector[i] = pattern(lba, i);
+        if(lba == 0) {
+            sector[510] = bootable ? 0x55 : 0x00;
+            sector[511] = bootable ? 0xAA : 0x00;
+        }
+        fwrite(sector, 1, 512, f);
+    }
+    fclose(f);
+    fdc_attach_image(&m.fdc, 0, image_path, false);
+}
+static void eject_disk(void) {
+    fdc_detach_image(&m.fdc, 0);
+    if(image_path[0]) remove(image_path);
+    image_path[0] = '\0';
+}
+/* true if the 512 bytes of guest memory at `addr` are sector `lba` of the image */
+static bool memory_holds_sector(u32 addr, u32 lba) {
+    for(u32 i = 0; i < 512; i++)
+        if(mem_read8(&m.mem, addr + i) != pattern(lba, i)) return false;
+    return true;
+}
+/* INT 13h AH=02h: read `count` sectors at C/H/S of drive A to ES:BX */
+static void read_sectors(u16 cyl, u8 head, u8 sector, u8 count, u16 es, u16 bx) {
+    segment_load_real_mode(&m.cpu, SEG_ES, es);
+    set16(REG_EBX, bx);
+    set8(REG_AH, 0x02);
+    set8(REG_AL, count);
+    set8(REG_CH, cyl & 0xFF);
+    set8(REG_CL, (u8) (sector | ((cyl >> 8) << 6)));
+    set8(REG_DH, head);
+    set8(REG_DL, 0x00);
+    call(BIOS_INT_DISK);
+}
+
+/* a machine as machine_create leaves it: memory, CPU, FDC, BIOS initialised and its ROM mapped. No POST yet. */
+static void fresh(void) {
+    static const CPUHooks no_hooks;
+    if(m.mem.ram) mem_destroy(&m.mem);
+    memset(&m, 0, sizeof m);
+    memset(text_ram, 0, sizeof text_ram);
+    memset(crtc, 0, sizeof crtc);
+    memset(rtc, 0, sizeof rtc);
+    port_log_n = scan_n = scan_pos = 0;
+    crtc_index = rtc_index = 0;
+    image_path[0] = '\0';
+    stub = 0;
+
+    mem_init(&m.mem, RAM_BYTES);
+    mem_map_ram(&m.mem, TEXT_BASE, text_ram, sizeof text_ram, "text");
+    iobus_init(&m.io);
+    iobus_register(&m.io, 0x000, PORT_COUNT, fake_io_read, fake_io_write, NULL, "fake board");
+    cpu_init(&m.cpu, &cpu_model_i386dx, &m.mem, &m.io, &no_hooks);
+    fdc_init(&m.fdc, &line6, &m.dma);
+    m.fdc.clock = &m.clock;
+    cmos_set_floppy_types(&m.cmos, 4, 0);           // drive A is 1.44 MB, no drive B
+
+    // bios_init may only touch the BIOS. If it disturbs the rest of the machine, note it for
+    // init_leaves_the_rest_of_the_machine_alone and put the machine back so the other cases can still run.
+    saved = m;
+    init_result = bios_init(&m.bios, &m);
+    init_wiped = m.mem.ram != saved.mem.ram || m.cpu.mem != saved.cpu.mem;
+    if(init_wiped) {
+        kept = m.bios;
+        m = saved;
+        m.bios = kept;
+    }
+    bios_build_rom(&m.bios);
+    mem_map_rom(&m.mem, BIOS_ROM_BASE, m.bios.rom, BIOS_ROM_SIZE, "bios");
+}
+/* after POST with an empty drive, parked in a "guest program" that is about to issue INT n */
+static void fresh_ready(void) {
+    fresh();
+    bios_post(&m.bios);                             // no disk: prints its message and halts
+    m.cpu.halted = false;
+    segment_load_real_mode(&m.cpu, SEG_CS, CALLER_CS);
+    segment_load_real_mode(&m.cpu, SEG_SS, CALLER_SS);
+    segment_load_real_mode(&m.cpu, SEG_DS, 0x0000);
+    segment_load_real_mode(&m.cpu, SEG_ES, 0x0000);
+    m.cpu.eip = CALLER_IP;
+    set32(REG_ESP, CALLER_SP);
+    set32(REG_EAX, 0);
+    set32(REG_EBX, 0);
+    set32(REG_ECX, 0);
+    set32(REG_EDX, 0);
+    set_flag(EFLAGS_CF | EFLAGS_ZF, false);
+    set_flag(EFLAGS_IF, true);
+    blank_screen();
+    m.bios.trap_count = m.bios.services_handled = m.bios.services_unhandled = 0;
+    port_log_n = 0;
+}
+
+/* ---------------------------------------------------------------- init and ROM */
+
+TEST_CASE(init_leaves_the_rest_of_the_machine_alone) {
+    fresh();
+    TEST_ASSERT_EQ_U32(init_result, 0);
+    TEST_ASSERT(!init_wiped);                       // memory and CPU are as they were before bios_init
+    TEST_ASSERT(m.bios.m == &m);
+}
+TEST_CASE(init_sizes_memory_from_the_machine) {
+    fresh();
+    TEST_ASSERT_EQ_U32(m.bios.ext_mem_kb, EXT_KB);
+    // conventional memory ends where the EBDA begins
+    TEST_ASSERT_EQ_U32(m.bios.base_mem_kb * 1024, (u32) BIOS_EBDA_SEGMENT << 4);
+    TEST_ASSERT_EQ_U32(m.bios.boot_order[0], 0x00);
+    TEST_ASSERT(!m.bios.int13_extensions);
+}
+TEST_CASE(init_builds_the_e820_map) {
+    fresh();
+    TEST_ASSERT(m.bios.e820_count >= 2);
+    TEST_ASSERT(m.bios.e820_count <= BIOS_E820_MAX);
+    const E820Entry *first = &m.bios.e820[0];
+    const E820Entry *last  = &m.bios.e820[m.bios.e820_count - 1];
+    TEST_ASSERT(first->base == 0);
+    TEST_ASSERT(first->length == (u64) m.bios.base_mem_kb * 1024);
+    TEST_ASSERT_EQ_U32(first->type, E820_USABLE);
+    TEST_ASSERT(last->base == 0x100000);
+    TEST_ASSERT(last->length == RAM_BYTES - 0x100000);
+    TEST_ASSERT_EQ_U32(last->type, E820_USABLE);
+    // ascending, no overlap, and the BIOS ROM is never handed out as usable
+    for(u8 i = 0; i < m.bios.e820_count; i++) {
+        const E820Entry *e = &m.bios.e820[i];
+        if(i > 0) TEST_ASSERT(e->base >= e[-1].base + e[-1].length);
+        if(e->type == E820_USABLE)
+            TEST_ASSERT(e->base + e->length <= BIOS_ROM_BASE || e->base >= BIOS_ROM_BASE + BIOS_ROM_SIZE);
+    }
+}
+TEST_CASE(rom_has_reset_jump_and_id_bytes) {
+    fresh();
+    // read through guest memory, so the mapping is checked too
+    TEST_ASSERT_EQ_U32(mem_read8(&m.mem, 0xFFFF0), 0xEA);               // JMP FAR
+    u16 target = mem_read16(&m.mem, 0xFFFF1);
+    TEST_ASSERT_EQ_U32(mem_read16(&m.mem, 0xFFFF3), BIOS_ROM_SEGMENT);
+    TEST_ASSERT(!bios_is_entry_point(&m.bios, BIOS_ROM_BASE + target)); // lands on code, not on a trap stub
+    TEST_ASSERT_EQ_U32(mem_read8(&m.mem, 0xFFFFE), 0xFC);               // model byte: PC/AT
+    TEST_ASSERT_EQ_U32(mem_read8(&m.mem, 0xFFFF7), '/');                // date MM/DD/YY
+    TEST_ASSERT_EQ_U32(mem_read8(&m.mem, 0xFFFFA), '/');
+    // unused ROM reads as FFh from the first byte to the last gap
+    TEST_ASSERT_EQ_U32(mem_read8(&m.mem, BIOS_ROM_BASE), 0xFF);
+    TEST_ASSERT_EQ_U32(mem_read8(&m.mem, BIOS_ROM_BASE + 0x8000), 0xFF);
+    TEST_ASSERT_EQ_U32(mem_read8(&m.mem, 0xFFFFD), 0xFF);
+}
+TEST_CASE(rom_stubs_are_entry_points) {
+    static const u8 serviced[] = {
+        BIOS_INT_TIMER_IRQ0, BIOS_INT_KBD_IRQ1, BIOS_INT_FLOPPY_IRQ6, BIOS_INT_VIDEO, BIOS_INT_EQUIPMENT,
+        BIOS_INT_MEMSIZE, BIOS_INT_DISK, BIOS_INT_SYSTEM, BIOS_INT_KEYBOARD, BIOS_INT_BOOTSTRAP, BIOS_INT_TIME
+    };
+    fresh();
+    for(size_t i = 0; i < sizeof serviced; i++) {
+        u32 entry = m.bios.entry_points[serviced[i]];
+        TEST_ASSERT(entry >= BIOS_ROM_BASE && entry < BIOS_ROM_BASE + BIOS_ROM_SIZE);
+        TEST_ASSERT(bios_is_entry_point(&m.bios, entry));
+        TEST_ASSERT_EQ_U32(mem_read8(&m.mem, entry), 0xCF);             // IRET
+        for(size_t j = 0; j < i; j++)
+            TEST_ASSERT(entry != m.bios.entry_points[serviced[j]]);     // one stub per service
+    }
+    // the catch-all stub traps too
+    u32 catch_all = m.bios.entry_points[BIOS_INT_UNHANDLED];
+    TEST_ASSERT(catch_all != 0);
+    TEST_ASSERT(bios_is_entry_point(&m.bios, catch_all));
+    // ordinary addresses do not
+    TEST_ASSERT(!bios_is_entry_point(&m.bios, 0x00000));
+    TEST_ASSERT(!bios_is_entry_point(&m.bios, 0x07C00));
+    TEST_ASSERT(!bios_is_entry_point(&m.bios, BIOS_ROM_BASE));
+    TEST_ASSERT(!bios_is_entry_point(&m.bios, 0xFFFF0));
+    TEST_ASSERT(!bios_is_entry_point(&m.bios, BIOS_ROM_BASE + BIOS_DISKETTE_TABLE));
+}
+
+/* ---------------------------------------------------------------- POST */
+
+TEST_CASE(post_builds_the_vector_table) {
+    fresh();
+    bios_post(&m.bios);
+    // a serviced vector points at its own stub, segment F000h
+    TEST_ASSERT_EQ_U32(mem_read16(&m.mem, BIOS_INT_DISK * 4 + 2), BIOS_ROM_SEGMENT);
+    TEST_ASSERT_EQ_U32(BIOS_ROM_BASE + mem_read16(&m.mem, BIOS_INT_DISK * 4), m.bios.entry_points[BIOS_INT_DISK]);
+    TEST_ASSERT_EQ_U32(BIOS_ROM_BASE + mem_read16(&m.mem, BIOS_INT_TIMER_IRQ0 * 4),
+                       m.bios.entry_points[BIOS_INT_TIMER_IRQ0]);
+    // every other vector points at the catch-all, first and last included
+    u32 catch_all = m.bios.entry_points[BIOS_INT_UNHANDLED];
+    TEST_ASSERT_EQ_U32(BIOS_ROM_BASE + mem_read16(&m.mem, 0x00 * 4), catch_all);
+    TEST_ASSERT_EQ_U32(BIOS_ROM_BASE + mem_read16(&m.mem, 0x21 * 4), catch_all);
+    TEST_ASSERT_EQ_U32(BIOS_ROM_BASE + mem_read16(&m.mem, 0xFF * 4), catch_all);
+    TEST_ASSERT_EQ_U32(mem_read16(&m.mem, 0xFF * 4 + 2), BIOS_ROM_SEGMENT);
+    // vector 1Eh is data: the 11-byte diskette parameter table, 512-byte sectors, 18 per track
+    u32 table = ((u32) mem_read16(&m.mem, BIOS_INT_DISKETTE_PARMS * 4 + 2) << 4)
+              + mem_read16(&m.mem, BIOS_INT_DISKETTE_PARMS * 4);
+    TEST_ASSERT(!bios_is_entry_point(&m.bios, table));
+    TEST_ASSERT_EQ_U32(mem_read8(&m.mem, table + 3), 0x02);
+    TEST_ASSERT_EQ_U32(mem_read8(&m.mem, table + 4), 18);
+}
+TEST_CASE(post_fills_the_data_area) {
+    fresh();
+    bios_post(&m.bios);
+    u16 equipment = bios_bda_read16(&m.bios, BDA_EQUIPMENT);
+    TEST_ASSERT(equipment & 0x0001);                                    // diskette drive installed
+    TEST_ASSERT_EQ_U32(equipment & 0x0030, 0x0020);                     // 80x25 colour
+    TEST_ASSERT_EQ_U32(equipment & 0x00C0, 0x0000);                     // one drive
+    TEST_ASSERT_EQ_U32(bios_bda_read16(&m.bios, BDA_MEMORY_KB), m.bios.base_mem_kb);
+    TEST_ASSERT_EQ_U32(bios_bda_read16(&m.bios, BDA_EBDA_SEGMENT), BIOS_EBDA_SEGMENT);
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_VIDEO_MODE), 0x03);
+    TEST_ASSERT_EQ_U32(bios_bda_read16(&m.bios, BDA_VIDEO_COLS), 80);
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_VIDEO_ROWS), 24);    // rows - 1
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_VIDEO_PAGE), 0);
+    TEST_ASSERT_EQ_U32(bios_bda_read16(&m.bios, BDA_CRTC_BASE), 0x3D4);
+    // keyboard buffer empty, pointing at its first slot
+    TEST_ASSERT_EQ_U32(bios_bda_read16(&m.bios, BDA_KBD_BUF_HEAD), BDA_KBD_BUFFER);
+    TEST_ASSERT_EQ_U32(bios_bda_read16(&m.bios, BDA_KBD_BUF_TAIL), BDA_KBD_BUFFER);
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_KBD_FLAGS1), 0);
+    TEST_ASSERT_EQ_U32(ticks(), 0);
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_TIMER_OVERFLOW), 0);
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_FLOPPY_TIMEOUT), 0);
+}
+TEST_CASE(post_programs_the_pic_and_pit) {
+    fresh();
+    bios_post(&m.bios);
+    // master: ICW1, vector base 08h, slave on IRQ2, 8086 mode, then the mask
+    TEST_ASSERT_EQ_U32(nth_write(0x20, 0), 0x11);
+    TEST_ASSERT_EQ_U32(nth_write(0x21, 0), 0x08);
+    TEST_ASSERT_EQ_U32(nth_write(0x21, 1), 0x04);
+    TEST_ASSERT_EQ_U32(nth_write(0x21, 2), 0x01);
+    TEST_ASSERT(nth_write(0x21, 3) >= 0);
+    TEST_ASSERT_EQ_U32(nth_write(0x21, 3) & 0x43, 0x00);                // IRQ0, IRQ1, IRQ6 unmasked
+    // slave: vector base 70h, cascade identity 2
+    TEST_ASSERT_EQ_U32(nth_write(0xA0, 0), 0x11);
+    TEST_ASSERT_EQ_U32(nth_write(0xA1, 0), 0x70);
+    TEST_ASSERT_EQ_U32(nth_write(0xA1, 1), 0x02);
+    TEST_ASSERT_EQ_U32(nth_write(0xA1, 2), 0x01);
+    // PIT channel 0: low/high access, mode 3, divisor 0 (65536) = 18.2 Hz
+    TEST_ASSERT_EQ_U32(nth_write(0x43, 0), 0x36);
+    TEST_ASSERT_EQ_U32(writes_to(0x40), 2);
+    TEST_ASSERT_EQ_U32(nth_write(0x40, 0), 0x00);
+    TEST_ASSERT_EQ_U32(nth_write(0x40, 1), 0x00);
+}
+TEST_CASE(post_without_a_disk_reports_and_halts) {
+    fresh();
+    bios_post(&m.bios);
+    TEST_ASSERT(m.cpu.halted);
+    TEST_ASSERT(screen_shows(0, 0, "No bootable device."));
+    TEST_ASSERT_EQ_U32(cell(0, 0) >> 8, 0x07);                          // on a cleared grey-on-black screen
+    TEST_ASSERT_EQ_U32(cell(24, 79), BLANK);
+    TEST_ASSERT_EQ_U32(cursor(), 0x0100);                               // the message ended with CR LF
+    TEST_ASSERT_EQ_U32(mem_read8(&m.mem, 0x7C00), 0x00);                // nothing was loaded
+}
+TEST_CASE(post_boots_the_floppy) {
+    fresh();
+    insert_disk(SIZE_144M, true);
+    bios_post(&m.bios);
+    TEST_ASSERT(!m.cpu.halted);
+    // sector 0 is at 0000:7C00, signature included
+    for(u32 i = 0; i < 510; i++)
+        if(mem_read8(&m.mem, 0x7C00 + i) != pattern(0, i)) {
+            TEST_ASSERT_EQ_U32(mem_read8(&m.mem, 0x7C00 + i), pattern(0, i));
+            break;
+        }
+    TEST_ASSERT_EQ_U32(mem_read16(&m.mem, 0x7DFE), BIOS_BOOT_SIGNATURE);
+    // the CPU is handed over: CS:IP = 0000:7C00, DL = boot drive, interrupts on
+    TEST_ASSERT_EQ_U32(m.cpu.seg[SEG_CS].selector, BIOS_BOOT_SEGMENT);
+    TEST_ASSERT_EQ_U32(m.cpu.eip, BIOS_BOOT_OFFSET);
+    TEST_ASSERT_EQ_U32(get8(REG_DL), 0x00);
+    TEST_ASSERT_EQ_U32(m.cpu.seg[SEG_SS].selector, 0x0000);
+    TEST_ASSERT(get16(REG_ESP) != 0);
+    TEST_ASSERT(flag(EFLAGS_IF));
+    eject_disk();
+}
+TEST_CASE(post_refuses_a_disk_without_signature) {
+    fresh();
+    insert_disk(SIZE_144M, false);
+    bios_post(&m.bios);
+    TEST_ASSERT(m.cpu.halted);
+    TEST_ASSERT(screen_shows(0, 0, "No bootable device."));
+    TEST_ASSERT_EQ_U32(mem_read8(&m.mem, 0x7C01), 0x00);                // checked before copying
+    eject_disk();
+}
+
+/* ---------------------------------------------------------------- trap mechanism and helpers */
+
+TEST_CASE(trap_returns_to_the_caller) {
+    fresh_ready();
+    TEST_ASSERT(call(BIOS_INT_MEMSIZE));
+    TEST_ASSERT_EQ_U32(stub, m.bios.entry_points[BIOS_INT_MEMSIZE]);
+    TEST_ASSERT(at_caller());                       // CS:IP and SP as before the INT
+    TEST_ASSERT(flag(EFLAGS_IF));                   // the caller's flags came back
+    TEST_ASSERT_EQ_U32(m.bios.trap_count, 1);
+    TEST_ASSERT_EQ_U32(m.bios.services_handled, 1);
+    TEST_ASSERT_EQ_U32(m.bios.services_unhandled, 0);
+}
+TEST_CASE(unhandled_vector_changes_nothing) {
+    fresh_ready();
+    set32(REG_EAX, 0x11224C00);
+    set32(REG_EBX, 0x33445566);
+    set32(REG_ECX, 0x778899AA);
+    set32(REG_EDX, 0xBBCCDDEE);
+    set_flag(EFLAGS_CF | EFLAGS_ZF, true);
+    TEST_ASSERT(call(0x21));                        // DOS: nobody home
+    TEST_ASSERT_EQ_U32(stub, m.bios.entry_points[BIOS_INT_UNHANDLED]);
+    TEST_ASSERT(at_caller());
+    TEST_ASSERT_EQ_U32(get32(REG_EAX), 0x11224C00);
+    TEST_ASSERT_EQ_U32(get32(REG_EBX), 0x33445566);
+    TEST_ASSERT_EQ_U32(get32(REG_ECX), 0x778899AA);
+    TEST_ASSERT_EQ_U32(get32(REG_EDX), 0xBBCCDDEE);
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT(flag(EFLAGS_ZF));
+    TEST_ASSERT_EQ_U32(m.bios.services_unhandled, 1);
+    TEST_ASSERT_EQ_U32(m.bios.services_handled, 0);
+    TEST_ASSERT_EQ_U32(eoi_count(), 0);
+}
+TEST_CASE(carry_and_zero_live_in_the_stacked_flags) {
+    fresh_ready();
+    // inside a handler: the frame is on the stack, the live flags are not what the caller will see
+    cpu_deliver_real_mode(&m.cpu, BIOS_INT_SYSTEM);
+    bios_set_carry(&m.cpu, true);
+    bios_set_zero(&m.cpu, true);
+    u32 frame = m.cpu.seg[SEG_SS].base + get16(REG_ESP);
+    TEST_ASSERT_EQ_U32(mem_read16(&m.mem, frame + 4) & (EFLAGS_CF | EFLAGS_ZF), EFLAGS_CF | EFLAGS_ZF);
+    TEST_ASSERT_EQ_U32(mem_read16(&m.mem, frame + 0), CALLER_IP);       // return address untouched
+    TEST_ASSERT_EQ_U32(mem_read16(&m.mem, frame + 2), CALLER_CS);
+    cpu_iret(&m.cpu, SIZE_WORD);
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT(flag(EFLAGS_ZF));
+    TEST_ASSERT(flag(EFLAGS_IF));                   // other bits are left alone
+
+    // and each can be cleared on its own
+    cpu_deliver_real_mode(&m.cpu, BIOS_INT_SYSTEM);
+    bios_set_carry(&m.cpu, false);
+    cpu_iret(&m.cpu, SIZE_WORD);
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT(flag(EFLAGS_ZF));
+    cpu_deliver_real_mode(&m.cpu, BIOS_INT_SYSTEM);
+    bios_set_zero(&m.cpu, false);
+    cpu_iret(&m.cpu, SIZE_WORD);
+    TEST_ASSERT(!flag(EFLAGS_ZF));
+    TEST_ASSERT(at_caller());
+}
+TEST_CASE(bda_helpers_address_0040_0000) {
+    fresh_ready();
+    bios_bda_write32(&m.bios, BDA_TIMER_TICKS, 0x11223344);
+    TEST_ASSERT_EQ_U32(mem_read8(&m.mem, 0x46C), 0x44);                 // little-endian at 0040:006C
+    TEST_ASSERT_EQ_U32(mem_read8(&m.mem, 0x46F), 0x11);
+    TEST_ASSERT_EQ_U32(bios_bda_read16(&m.bios, BDA_TIMER_TICKS), 0x3344);
+    TEST_ASSERT_EQ_U32(bios_bda_read16(&m.bios, BDA_TIMER_TICKS + 2), 0x1122);
+    bios_bda_write16(&m.bios, BDA_EQUIPMENT, 0xBEEF);
+    TEST_ASSERT_EQ_U32(mem_read16(&m.mem, 0x410), 0xBEEF);
+    bios_bda_write8(&m.bios, BDA_VIDEO_MODE, 0x5A);
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_VIDEO_MODE), 0x5A);
+    TEST_ASSERT_EQ_U32(mem_read8(&m.mem, 0x449), 0x5A);
+}
+
+/* ---------------------------------------------------------------- INT 11h, 12h, 15h */
+
+TEST_CASE(int11_returns_the_equipment_word) {
+    fresh_ready();
+    set_flag(EFLAGS_CF, true);
+    TEST_ASSERT(call(BIOS_INT_EQUIPMENT));
+    TEST_ASSERT_EQ_U32(get16(REG_EAX), bios_bda_read16(&m.bios, BDA_EQUIPMENT));
+    TEST_ASSERT(get16(REG_EAX) & 0x0001);
+    TEST_ASSERT(flag(EFLAGS_CF));                   // no error reporting: flags pass through
+    // the BDA is the source of truth
+    bios_bda_write16(&m.bios, BDA_EQUIPMENT, 0x4227);
+    call(BIOS_INT_EQUIPMENT);
+    TEST_ASSERT_EQ_U32(get16(REG_EAX), 0x4227);
+    TEST_ASSERT(at_caller());
+}
+TEST_CASE(int12_returns_conventional_memory) {
+    fresh_ready();
+    TEST_ASSERT(call(BIOS_INT_MEMSIZE));
+    TEST_ASSERT_EQ_U32(get16(REG_EAX), m.bios.base_mem_kb);
+    TEST_ASSERT_EQ_U32((u32) get16(REG_EAX) * 1024, (u32) BIOS_EBDA_SEGMENT << 4);
+    // a guest that lowers the BDA value to reserve memory sees its own number
+    bios_bda_write16(&m.bios, BDA_MEMORY_KB, 600);
+    call(BIOS_INT_MEMSIZE);
+    TEST_ASSERT_EQ_U32(get16(REG_EAX), 600);
+}
+TEST_CASE(int15_88_reports_extended_memory) {
+    fresh_ready();
+    set_flag(EFLAGS_CF, true);
+    set8(REG_AH, 0x88);
+    TEST_ASSERT(call(BIOS_INT_SYSTEM));
+    TEST_ASSERT_EQ_U32(get16(REG_EAX), EXT_KB);     // 31744 KiB above 1 MiB
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT(at_caller());
+}
+TEST_CASE(int15_e801_splits_at_16_mib) {
+    fresh_ready();
+    set_flag(EFLAGS_CF, true);
+    set16(REG_EAX, 0xE801);
+    TEST_ASSERT(call(BIOS_INT_SYSTEM));
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get16(REG_EAX), 0x3C00);     // 15 MiB between 1 MiB and 16 MiB, in KiB
+    TEST_ASSERT_EQ_U32(get16(REG_ECX), 0x3C00);
+    TEST_ASSERT_EQ_U32(get16(REG_EBX), 0x0100);     // 16 MiB above 16 MiB, in 64 KiB blocks
+    TEST_ASSERT_EQ_U32(get16(REG_EDX), 0x0100);
+}
+TEST_CASE(int15_e820_walks_the_memory_map) {
+    fresh_ready();
+    const u32 buffer = 0x50010;                     // 5000:0010
+    u32 index = 0;
+    u8  seen = 0;
+    do {
+        for(u32 i = 0; i < 32; i++)
+            mem_write8(&m.mem, buffer + i, 0xCC);
+        segment_load_real_mode(&m.cpu, SEG_ES, 0x5000);
+        set16(REG_EDI, 0x0010);
+        set32(REG_EAX, 0x0000E820);
+        set32(REG_EDX, BIOS_E820_SIGNATURE);
+        set32(REG_EBX, index);
+        set32(REG_ECX, 24);                         // a bigger buffer still gets 20 bytes
+        set_flag(EFLAGS_CF, true);
+        TEST_ASSERT(call(BIOS_INT_SYSTEM));
+        TEST_ASSERT(!flag(EFLAGS_CF));
+        TEST_ASSERT_EQ_U32(get32(REG_EAX), BIOS_E820_SIGNATURE);
+        TEST_ASSERT_EQ_U32(get32(REG_ECX), 20);
+        if(flag(EFLAGS_CF) || seen >= m.bios.e820_count) break;
+
+        const E820Entry *e = &m.bios.e820[seen];
+        TEST_ASSERT_EQ_U32(mem_read32(&m.mem, buffer +  0), (u32) e->base);
+        TEST_ASSERT_EQ_U32(mem_read32(&m.mem, buffer +  4), (u32) (e->base >> 32));
+        TEST_ASSERT_EQ_U32(mem_read32(&m.mem, buffer +  8), (u32) e->length);
+        TEST_ASSERT_EQ_U32(mem_read32(&m.mem, buffer + 12), (u32) (e->length >> 32));
+        TEST_ASSERT_EQ_U32(mem_read32(&m.mem, buffer + 16), e->type);
+        TEST_ASSERT_EQ_U32(mem_read8(&m.mem, buffer + 20), 0xCC);       // exactly 20 bytes, no struct padding
+        seen++;
+        index = get32(REG_EBX);
+    } while(index != 0);
+    TEST_ASSERT_EQ_U32(seen, m.bios.e820_count);    // EBX = 0 came back with the last entry, not before
+    TEST_ASSERT(at_caller());
+}
+TEST_CASE(int15_e820_rejects_bad_requests) {
+    fresh_ready();
+    segment_load_real_mode(&m.cpu, SEG_ES, 0x5000);
+    // wrong signature
+    set32(REG_EAX, 0xE820);
+    set32(REG_EDX, 0x12345678);
+    set32(REG_EBX, 0);
+    set32(REG_ECX, 20);
+    call(BIOS_INT_SYSTEM);
+    TEST_ASSERT(flag(EFLAGS_CF));
+    // entry past the end of the map
+    set_flag(EFLAGS_CF, false);
+    set32(REG_EAX, 0xE820);
+    set32(REG_EDX, BIOS_E820_SIGNATURE);
+    set32(REG_EBX, m.bios.e820_count);
+    set32(REG_ECX, 20);
+    call(BIOS_INT_SYSTEM);
+    TEST_ASSERT(flag(EFLAGS_CF));
+    // buffer too small for one entry: nothing is written
+    mem_write8(&m.mem, 0x50000, 0xCC);
+    set_flag(EFLAGS_CF, false);
+    set32(REG_EAX, 0xE820);
+    set32(REG_EDX, BIOS_E820_SIGNATURE);
+    set32(REG_EBX, 0);
+    set32(REG_ECX, 19);
+    set16(REG_EDI, 0);
+    call(BIOS_INT_SYSTEM);
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(mem_read8(&m.mem, 0x50000), 0xCC);
+}
+TEST_CASE(int15_24xx_controls_the_a20_gate) {
+    fresh_ready();
+    mem_set_a20(&m.mem, false);
+    set_flag(EFLAGS_CF, true);
+    set16(REG_EAX, 0x2401);                         // enable
+    TEST_ASSERT(call(BIOS_INT_SYSTEM));
+    TEST_ASSERT(mem_get_a20(&m.mem));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x00);
+    TEST_ASSERT(!flag(EFLAGS_CF));
+
+    set16(REG_EAX, 0x2402);                         // query
+    call(BIOS_INT_SYSTEM);
+    TEST_ASSERT_EQ_U32(get8(REG_AL), 1);
+    TEST_ASSERT(!flag(EFLAGS_CF));
+
+    set16(REG_EAX, 0x2400);                         // disable
+    call(BIOS_INT_SYSTEM);
+    TEST_ASSERT(!mem_get_a20(&m.mem));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x00);
+
+    set16(REG_EAX, 0x2402);
+    call(BIOS_INT_SYSTEM);
+    TEST_ASSERT_EQ_U32(get8(REG_AL), 0);
+}
+TEST_CASE(int15_wait_and_unknown_functions) {
+    fresh_ready();
+    // 86h wait: returns at once, no error
+    set_flag(EFLAGS_CF, true);
+    set16(REG_EAX, 0x8600);
+    set16(REG_ECX, 0x000F);
+    set16(REG_EDX, 0x4240);
+    TEST_ASSERT(call(BIOS_INT_SYSTEM));
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    // anything else: AH = 86h, CF set, so the caller falls back to another method
+    set16(REG_EAX, 0x5300);                         // APM installation check
+    call(BIOS_INT_SYSTEM);
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x86);
+    TEST_ASSERT(at_caller());
+}
+
+/* ---------------------------------------------------------------- INT 10h */
+
+TEST_CASE(teletype_prints_and_advances) {
+    fresh_ready();
+    poke_cell(0, 1, 0x4E20);                        // a cell with its own colours
+    set16(REG_EAX, 0x0E00 | 'A');
+    set8(REG_BL, 0x1F);                             // ignored in text mode
+    TEST_ASSERT(call(BIOS_INT_VIDEO));
+    TEST_ASSERT_EQ_U32(cell(0, 0), 0x0741);         // character written, attribute kept
+    TEST_ASSERT_EQ_U32(cursor(), 0x0001);
+    TEST_ASSERT_EQ_U32(crtc_cursor(), 1);           // hardware cursor follows
+    set16(REG_EAX, 0x0E00 | 'B');
+    call(BIOS_INT_VIDEO);
+    TEST_ASSERT_EQ_U32(cell(0, 1), 0x4E42);
+    TEST_ASSERT_EQ_U32(cursor(), 0x0002);
+    TEST_ASSERT_EQ_U32(cell(0, 2), BLANK);
+    TEST_ASSERT(at_caller());
+}
+TEST_CASE(teletype_control_codes_move_the_cursor) {
+    fresh_ready();
+    place_cursor(3, 10);
+    bios_teletype(&m.bios, 0x0D, 0x07);             // CR: column 0, same row
+    TEST_ASSERT_EQ_U32(cursor(), 0x0300);
+    bios_teletype(&m.bios, 0x0A, 0x07);             // LF: next row, same column
+    TEST_ASSERT_EQ_U32(cursor(), 0x0400);
+    TEST_ASSERT_EQ_U32(crtc_cursor(), 4 * 80);
+    bios_teletype(&m.bios, 0x08, 0x07);             // BS at column 0: stays
+    TEST_ASSERT_EQ_U32(cursor(), 0x0400);
+    place_cursor(4, 7);
+    bios_teletype(&m.bios, 0x08, 0x07);             // BS: one left, erases nothing
+    TEST_ASSERT_EQ_U32(cursor(), 0x0406);
+    bios_teletype(&m.bios, 0x07, 0x07);             // BEL: nothing
+    TEST_ASSERT_EQ_U32(cursor(), 0x0406);
+    place_cursor(4, 79);
+    bios_teletype(&m.bios, 'x', 0x07);              // last column wraps to the next row
+    TEST_ASSERT_EQ_U32(cell(4, 79) & 0xFF, 'x');
+    TEST_ASSERT_EQ_U32(cursor(), 0x0500);
+    // none of the control codes drew anything
+    for(u8 col = 0; col < 79; col++)
+        if(cell(4, col) != BLANK || cell(3, col) != BLANK) {
+            TEST_ASSERT_EQ_U32(cell(4, col), BLANK);
+            TEST_ASSERT_EQ_U32(cell(3, col), BLANK);
+            break;
+        }
+}
+TEST_CASE(teletype_scrolls_at_the_bottom) {
+    fresh_ready();
+    poke_cell(0, 0, 0x0758);                        // 'X' on the top row: scrolled away
+    poke_cell(1, 0, 0x1F4D);                        // 'M' on row 1: ends on row 0, colours included
+    poke_cell(24, 5, 0x2E51);                       // 'Q' on the last row: ends on row 23
+    place_cursor(24, 79);
+    set16(REG_EAX, 0x0E00 | 'Z');
+    TEST_ASSERT(call(BIOS_INT_VIDEO));
+    TEST_ASSERT_EQ_U32(cell(0, 0), 0x1F4D);
+    TEST_ASSERT_EQ_U32(cell(23, 5), 0x2E51);
+    TEST_ASSERT_EQ_U32(cell(23, 79), 0x075A);       // the 'Z' itself moved up with its row
+    for(u8 col = 0; col < 80; col++)
+        if(cell(24, col) != BLANK) {
+            TEST_ASSERT_EQ_U32(cell(24, col), BLANK);
+            break;
+        }
+    TEST_ASSERT_EQ_U32(cursor(), 0x1800);           // row 24, column 0
+    TEST_ASSERT_EQ_U32(crtc_cursor(), 24 * 80);
+
+    // a line feed on the last row scrolls as well
+    poke_cell(24, 3, 0x0731);
+    bios_teletype(&m.bios, 0x0A, 0x07);
+    TEST_ASSERT_EQ_U32(cell(23, 3), 0x0731);
+    TEST_ASSERT_EQ_U32(cell(22, 79), 0x075A);
+    TEST_ASSERT_EQ_U32(cursor(), 0x1800);
+}
+TEST_CASE(int10_02_03_cursor_position_round_trip) {
+    fresh_ready();
+    set8(REG_AH, 0x02);
+    set8(REG_BH, 0);
+    set8(REG_DH, 5);
+    set8(REG_DL, 10);
+    TEST_ASSERT(call(BIOS_INT_VIDEO));
+    TEST_ASSERT_EQ_U32(cursor(), 0x050A);
+    TEST_ASSERT_EQ_U32(crtc_cursor(), 5 * 80 + 10);
+
+    set32(REG_ECX, 0);
+    set32(REG_EDX, 0);
+    set8(REG_AH, 0x03);
+    set8(REG_BH, 0);
+    call(BIOS_INT_VIDEO);
+    TEST_ASSERT_EQ_U32(get16(REG_EDX), 0x050A);     // DH = row, DL = column
+    TEST_ASSERT_EQ_U32(get16(REG_ECX), bios_bda_read16(&m.bios, BDA_CURSOR_SHAPE));
+
+    // a position off the screen is ignored
+    set8(REG_AH, 0x02);
+    set8(REG_DH, 25);
+    set8(REG_DL, 0);
+    call(BIOS_INT_VIDEO);
+    TEST_ASSERT_EQ_U32(cursor(), 0x050A);
+
+    // another page keeps its own position and does not move the hardware cursor
+    set8(REG_AH, 0x02);
+    set8(REG_BH, 1);
+    set8(REG_DH, 9);
+    set8(REG_DL, 9);
+    call(BIOS_INT_VIDEO);
+    TEST_ASSERT_EQ_U32(bios_bda_read16(&m.bios, BDA_CURSOR_POS + 2), 0x0909);
+    TEST_ASSERT_EQ_U32(cursor(), 0x050A);
+    TEST_ASSERT_EQ_U32(crtc_cursor(), 5 * 80 + 10);
+}
+TEST_CASE(int10_01_sets_the_cursor_shape) {
+    fresh_ready();
+    set8(REG_AH, 0x01);
+    set8(REG_CH, 0x0B);
+    set8(REG_CL, 0x0C);
+    TEST_ASSERT(call(BIOS_INT_VIDEO));
+    TEST_ASSERT_EQ_U32(bios_bda_read16(&m.bios, BDA_CURSOR_SHAPE), 0x0B0C);
+    TEST_ASSERT_EQ_U32(crtc[0x0A], 0x0B);           // cursor start scan line
+    TEST_ASSERT_EQ_U32(crtc[0x0B], 0x0C);           // cursor end scan line
+    set32(REG_ECX, 0);
+    set8(REG_AH, 0x03);
+    set8(REG_BH, 0);
+    call(BIOS_INT_VIDEO);
+    TEST_ASSERT_EQ_U32(get16(REG_ECX), 0x0B0C);     // CH = start, CL = end
+}
+TEST_CASE(int10_09_writes_character_and_attribute) {
+    fresh_ready();
+    place_cursor(2, 4);
+    set8(REG_AH, 0x09);
+    set8(REG_AL, 'x');
+    set8(REG_BH, 0);
+    set8(REG_BL, 0x1F);
+    set16(REG_ECX, 3);
+    TEST_ASSERT(call(BIOS_INT_VIDEO));
+    TEST_ASSERT_EQ_U32(cell(2, 3), BLANK);
+    TEST_ASSERT_EQ_U32(cell(2, 4), 0x1F78);
+    TEST_ASSERT_EQ_U32(cell(2, 5), 0x1F78);
+    TEST_ASSERT_EQ_U32(cell(2, 6), 0x1F78);
+    TEST_ASSERT_EQ_U32(cell(2, 7), BLANK);
+    TEST_ASSERT_EQ_U32(cursor(), 0x0204);           // the cursor does not move
+
+    // control codes are drawn, not obeyed
+    set8(REG_AH, 0x09);
+    set8(REG_AL, 0x0D);
+    set16(REG_ECX, 1);
+    call(BIOS_INT_VIDEO);
+    TEST_ASSERT_EQ_U32(cell(2, 4), 0x1F0D);
+    TEST_ASSERT_EQ_U32(cursor(), 0x0204);
+}
+TEST_CASE(int10_00_sets_mode_3_and_clears) {
+    fresh_ready();
+    poke_cell(0, 0, 0x4141);
+    poke_cell(24, 79, 0x4242);
+    place_cursor(7, 7);
+    set16(REG_EAX, 0x0003);
+    TEST_ASSERT(call(BIOS_INT_VIDEO));
+    TEST_ASSERT_EQ_U32(cell(0, 0), BLANK);
+    TEST_ASSERT_EQ_U32(cell(24, 79), BLANK);
+    TEST_ASSERT_EQ_U32(cursor(), 0x0000);
+    TEST_ASSERT_EQ_U32(crtc_cursor(), 0);
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_VIDEO_MODE), 0x03);
+
+    // bit 7 of AL: change mode without clearing
+    poke_cell(1, 1, 0x4343);
+    set16(REG_EAX, 0x0083);
+    call(BIOS_INT_VIDEO);
+    TEST_ASSERT_EQ_U32(cell(1, 1), 0x4343);
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_VIDEO_MODE), 0x03);
+
+    // 0Fh reports it: AL = mode, AH = columns, BH = page
+    set32(REG_EAX, 0x0F00);
+    set8(REG_BH, 0x55);
+    call(BIOS_INT_VIDEO);
+    TEST_ASSERT_EQ_U32(get8(REG_AL), 0x03);
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 80);
+    TEST_ASSERT_EQ_U32(get8(REG_BH), 0);
+    TEST_ASSERT(at_caller());
+}
+
+/* ---------------------------------------------------------------- keyboard */
+
+TEST_CASE(kbd_buffer_holds_15_keys_in_order) {
+    fresh_ready();
+    u16 key = 0xFFFF;
+    TEST_ASSERT(!bios_kbd_buffer_pop(&m.bios, &key, false));            // empty
+    TEST_ASSERT_EQ_U32(key, 0xFFFF);
+    for(u16 i = 0; i < 15; i++)
+        TEST_ASSERT(bios_kbd_buffer_push(&m.bios, 0x1000 + i));
+    TEST_ASSERT(!bios_kbd_buffer_push(&m.bios, 0x2222));                // the 16th slot is never used
+    for(u16 i = 0; i < 15; i++) {
+        TEST_ASSERT(bios_kbd_buffer_pop(&m.bios, &key, false));
+        TEST_ASSERT_EQ_U32(key, 0x1000 + i);
+    }
+    TEST_ASSERT(!bios_kbd_buffer_pop(&m.bios, &key, false));
+
+    // many round trips: the pointers wrap and stay inside 1Eh-3Dh
+    for(u16 i = 0; i < 100; i++) {
+        TEST_ASSERT(bios_kbd_buffer_push(&m.bios, 0x3000 + i));
+        TEST_ASSERT(bios_kbd_buffer_pop(&m.bios, &key, false));
+        TEST_ASSERT_EQ_U32(key, 0x3000 + i);
+        u16 head = bios_bda_read16(&m.bios, BDA_KBD_BUF_HEAD);
+        TEST_ASSERT(head >= BDA_KBD_BUFFER && head < BDA_KBD_BUFFER + 32 && (head & 1) == 0);
+    }
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_FLOPPY_RECAL), 0);   // the byte after the buffer is intact
+}
+TEST_CASE(kbd_buffer_peek_leaves_the_key) {
+    fresh_ready();
+    u16 key = 0;
+    bios_kbd_buffer_push(&m.bios, 0x1E61);
+    bios_kbd_buffer_push(&m.bios, 0x3062);
+    TEST_ASSERT(bios_kbd_buffer_pop(&m.bios, &key, true));
+    TEST_ASSERT_EQ_U32(key, 0x1E61);
+    TEST_ASSERT(bios_kbd_buffer_pop(&m.bios, &key, true));
+    TEST_ASSERT_EQ_U32(key, 0x1E61);                // still the first one
+    TEST_ASSERT(bios_kbd_buffer_pop(&m.bios, &key, false));
+    TEST_ASSERT_EQ_U32(key, 0x1E61);
+    TEST_ASSERT(bios_kbd_buffer_pop(&m.bios, &key, false));
+    TEST_ASSERT_EQ_U32(key, 0x3062);
+}
+TEST_CASE(irq1_queues_scan_code_and_ascii) {
+    fresh_ready();
+    u16 key = 0;
+    set32(REG_EAX, 0xCAFE1234);                     // the interrupted program's register
+    scan(0x1E);                                     // 'a' pressed
+    TEST_ASSERT(call(BIOS_INT_KBD_IRQ1));
+    TEST_ASSERT_EQ_U32(eoi_count(), 1);
+    TEST_ASSERT(bios_kbd_buffer_pop(&m.bios, &key, false));
+    TEST_ASSERT_EQ_U32(key, 0x1E61);
+    TEST_ASSERT_EQ_U32(get32(REG_EAX), 0xCAFE1234);
+    TEST_ASSERT(at_caller());
+
+    scan(0x9E);                                     // 'a' released: acknowledged, nothing queued
+    call(BIOS_INT_KBD_IRQ1);
+    TEST_ASSERT_EQ_U32(eoi_count(), 2);
+    TEST_ASSERT(!bios_kbd_buffer_pop(&m.bios, &key, false));
+
+    scan(0x1C);                                     // Enter
+    scan(0x39);                                     // space
+    scan(0x3B);                                     // F1: no ASCII
+    call(BIOS_INT_KBD_IRQ1);
+    call(BIOS_INT_KBD_IRQ1);
+    call(BIOS_INT_KBD_IRQ1);
+    TEST_ASSERT(bios_kbd_buffer_pop(&m.bios, &key, false));
+    TEST_ASSERT_EQ_U32(key, 0x1C0D);
+    TEST_ASSERT(bios_kbd_buffer_pop(&m.bios, &key, false));
+    TEST_ASSERT_EQ_U32(key, 0x3920);
+    TEST_ASSERT(bios_kbd_buffer_pop(&m.bios, &key, false));
+    TEST_ASSERT_EQ_U32(key, 0x3B00);
+}
+TEST_CASE(irq1_tracks_shift_ctrl_and_caps_lock) {
+    fresh_ready();
+    u16 key = 0;
+    scan(0x2A);                                     // left Shift down
+    call(BIOS_INT_KBD_IRQ1);
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_KBD_FLAGS1), 0x02);
+    TEST_ASSERT(!bios_kbd_buffer_pop(&m.bios, &key, true));             // modifiers are never queued
+    scan(0x1E);                                     // 'A'
+    scan(0x02);                                     // '!'
+    call(BIOS_INT_KBD_IRQ1);
+    call(BIOS_INT_KBD_IRQ1);
+    TEST_ASSERT(bios_kbd_buffer_pop(&m.bios, &key, false));
+    TEST_ASSERT_EQ_U32(key, 0x1E41);
+    TEST_ASSERT(bios_kbd_buffer_pop(&m.bios, &key, false));
+    TEST_ASSERT_EQ_U32(key, 0x0221);
+    scan(0xAA);                                     // left Shift up
+    scan(0x36);                                     // right Shift down
+    call(BIOS_INT_KBD_IRQ1);
+    call(BIOS_INT_KBD_IRQ1);
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_KBD_FLAGS1), 0x01);
+    scan(0xB6);                                     // right Shift up
+    call(BIOS_INT_KBD_IRQ1);
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_KBD_FLAGS1), 0x00);
+
+    scan(0x1D);                                     // Ctrl down
+    scan(0x2E);                                     // Ctrl+C
+    scan(0x9D);                                     // Ctrl up
+    call(BIOS_INT_KBD_IRQ1);
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_KBD_FLAGS1), 0x04);
+    call(BIOS_INT_KBD_IRQ1);
+    call(BIOS_INT_KBD_IRQ1);
+    TEST_ASSERT(bios_kbd_buffer_pop(&m.bios, &key, false));
+    TEST_ASSERT_EQ_U32(key, 0x2E03);
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_KBD_FLAGS1), 0x00);
+
+    scan(0x3A);                                     // Caps Lock press + release: toggles once
+    scan(0xBA);
+    call(BIOS_INT_KBD_IRQ1);
+    call(BIOS_INT_KBD_IRQ1);
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_KBD_FLAGS1), 0x40);
+    scan(0x1E);                                     // letters are upper case
+    scan(0x02);                                     // digits are not shifted
+    call(BIOS_INT_KBD_IRQ1);
+    call(BIOS_INT_KBD_IRQ1);
+    TEST_ASSERT(bios_kbd_buffer_pop(&m.bios, &key, false));
+    TEST_ASSERT_EQ_U32(key, 0x1E41);
+    TEST_ASSERT(bios_kbd_buffer_pop(&m.bios, &key, false));
+    TEST_ASSERT_EQ_U32(key, 0x0231);
+    scan(0x2A);                                     // Shift with Caps Lock: lower case again
+    scan(0x1E);
+    call(BIOS_INT_KBD_IRQ1);
+    call(BIOS_INT_KBD_IRQ1);
+    TEST_ASSERT(bios_kbd_buffer_pop(&m.bios, &key, false));
+    TEST_ASSERT_EQ_U32(key, 0x1E61);
+    TEST_ASSERT_EQ_U32(eoi_count(), 15);            // one acknowledge per interrupt, whatever the key
+}
+TEST_CASE(irq1_extended_prefix_covers_one_code) {
+    fresh_ready();
+    u16 key = 0;
+    scan(0xE0);                                     // prefix: nothing queued yet
+    call(BIOS_INT_KBD_IRQ1);
+    TEST_ASSERT(!bios_kbd_buffer_pop(&m.bios, &key, true));
+    TEST_ASSERT_EQ_U32(eoi_count(), 1);
+    scan(0x48);                                     // up arrow
+    call(BIOS_INT_KBD_IRQ1);
+    TEST_ASSERT(bios_kbd_buffer_pop(&m.bios, &key, false));
+    TEST_ASSERT_EQ_U32(key >> 8, 0x48);
+    scan(0xE0);                                     // grey '/': extended, so not the '/' of the main block
+    scan(0x35);
+    call(BIOS_INT_KBD_IRQ1);
+    call(BIOS_INT_KBD_IRQ1);
+    TEST_ASSERT(bios_kbd_buffer_pop(&m.bios, &key, false));
+    TEST_ASSERT_EQ_U32(key >> 8, 0x35);
+    scan(0x35);                                     // the prefix is gone: plain '/'
+    call(BIOS_INT_KBD_IRQ1);
+    TEST_ASSERT(bios_kbd_buffer_pop(&m.bios, &key, false));
+    TEST_ASSERT_EQ_U32(key, 0x352F);
+}
+TEST_CASE(int16_00_returns_the_oldest_key) {
+    fresh_ready();
+    bios_kbd_buffer_push(&m.bios, 0x1E61);
+    bios_kbd_buffer_push(&m.bios, 0x3062);
+    set32(REG_EAX, 0xAAAA0000);
+    TEST_ASSERT(call(BIOS_INT_KEYBOARD));
+    TEST_ASSERT_EQ_U32(get32(REG_EAX), 0xAAAA1E61); // AH = scan code, AL = ASCII, upper half untouched
+    TEST_ASSERT(at_caller());
+    set8(REG_AH, 0x10);                             // enhanced read: same buffer
+    call(BIOS_INT_KEYBOARD);
+    TEST_ASSERT_EQ_U32(get16(REG_EAX), 0x3062);
+    u16 key;
+    TEST_ASSERT(!bios_kbd_buffer_pop(&m.bios, &key, true));
+}
+TEST_CASE(int16_00_waits_on_its_stub_for_irq1) {
+    fresh_ready();
+    set_flag(EFLAGS_IF, true);
+    set8(REG_AH, 0x00);
+    TEST_ASSERT(call(BIOS_INT_KEYBOARD));           // buffer empty
+    TEST_ASSERT_EQ_U32(pc(), m.bios.entry_points[BIOS_INT_KEYBOARD]);   // parked on the stub: it traps again
+    TEST_ASSERT_EQ_U32(get16(REG_ESP), CALLER_SP - 6);                  // the caller's frame is still there
+    TEST_ASSERT(flag(EFLAGS_IF));                   // interrupts are open so IRQ1 can arrive
+
+    // trapping again without a key changes nothing
+    bios_trap(&m.bios, pc());
+    TEST_ASSERT_EQ_U32(pc(), m.bios.entry_points[BIOS_INT_KEYBOARD]);
+    TEST_ASSERT_EQ_U32(get16(REG_ESP), CALLER_SP - 6);
+
+    // IRQ1 interrupts the wait, queues the key and returns to the same stub
+    scan(0x23);                                     // 'h'
+    TEST_ASSERT(call(BIOS_INT_KBD_IRQ1));
+    TEST_ASSERT_EQ_U32(pc(), m.bios.entry_points[BIOS_INT_KEYBOARD]);
+    TEST_ASSERT_EQ_U32(get16(REG_ESP), CALLER_SP - 6);
+
+    // this time the service completes
+    bios_trap(&m.bios, pc());
+    TEST_ASSERT_EQ_U32(get16(REG_EAX), 0x2368);
+    TEST_ASSERT(at_caller());
+    TEST_ASSERT(flag(EFLAGS_IF));
+}
+TEST_CASE(int16_01_reports_through_zf) {
+    fresh_ready();
+    set16(REG_EAX, 0x0100);
+    set_flag(EFLAGS_ZF, false);
+    TEST_ASSERT(call(BIOS_INT_KEYBOARD));
+    TEST_ASSERT(flag(EFLAGS_ZF));                   // ZF = 1: no key
+    TEST_ASSERT_EQ_U32(get16(REG_EAX), 0x0100);     // AX unchanged
+    TEST_ASSERT(at_caller());
+
+    bios_kbd_buffer_push(&m.bios, 0x1E61);
+    set16(REG_EAX, 0x0100);
+    call(BIOS_INT_KEYBOARD);
+    TEST_ASSERT(!flag(EFLAGS_ZF));                  // ZF = 0: key in AX
+    TEST_ASSERT_EQ_U32(get16(REG_EAX), 0x1E61);
+    set16(REG_EAX, 0x1100);                         // and it is still there
+    call(BIOS_INT_KEYBOARD);
+    TEST_ASSERT(!flag(EFLAGS_ZF));
+    TEST_ASSERT_EQ_U32(get16(REG_EAX), 0x1E61);
+}
+TEST_CASE(int16_02_returns_the_shift_flags) {
+    fresh_ready();
+    scan(0x2A);                                     // left Shift
+    scan(0x1D);                                     // Ctrl
+    call(BIOS_INT_KBD_IRQ1);
+    call(BIOS_INT_KBD_IRQ1);
+    set16(REG_EAX, 0x0200);
+    TEST_ASSERT(call(BIOS_INT_KEYBOARD));
+    TEST_ASSERT_EQ_U32(get8(REG_AL), 0x06);
+    TEST_ASSERT(at_caller());
+}
+
+/* ---------------------------------------------------------------- time */
+
+TEST_CASE(irq0_counts_ticks_and_acknowledges) {
+    fresh_ready();
+    set32(REG_EAX, 0x12345678);
+    set_flag(EFLAGS_CF, true);
+    TEST_ASSERT(call(BIOS_INT_TIMER_IRQ0));
+    TEST_ASSERT_EQ_U32(ticks(), 1);
+    TEST_ASSERT_EQ_U32(eoi_count(), 1);
+    TEST_ASSERT_EQ_U32(get32(REG_EAX), 0x12345678); // the interrupted program sees nothing
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT(at_caller());
+    for(int i = 0; i < 9; i++)
+        call(BIOS_INT_TIMER_IRQ0);
+    TEST_ASSERT_EQ_U32(ticks(), 10);
+    TEST_ASSERT_EQ_U32(eoi_count(), 10);
+    // the low word carries into the high word
+    bios_bda_write32(&m.bios, BDA_TIMER_TICKS, 0x0000FFFF);
+    call(BIOS_INT_TIMER_IRQ0);
+    TEST_ASSERT_EQ_U32(ticks(), 0x00010000);
+    TEST_ASSERT_EQ_U32(writes_to(0x3F2), 0);        // an idle timeout never touches the floppy controller
+}
+TEST_CASE(irq0_wraps_at_midnight) {
+    fresh_ready();
+    bios_bda_write32(&m.bios, BDA_TIMER_TICKS, BIOS_TICKS_PER_DAY - 2);
+    call(BIOS_INT_TIMER_IRQ0);
+    TEST_ASSERT_EQ_U32(ticks(), BIOS_TICKS_PER_DAY - 1);
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_TIMER_OVERFLOW), 0);
+    call(BIOS_INT_TIMER_IRQ0);
+    TEST_ASSERT_EQ_U32(ticks(), 0);
+    TEST_ASSERT(bios_bda_read8(&m.bios, BDA_TIMER_OVERFLOW) != 0);
+}
+TEST_CASE(irq0_runs_the_floppy_motor_timeout) {
+    fresh_ready();
+    bios_bda_write8(&m.bios, BDA_FLOPPY_TIMEOUT, 2);
+    bios_bda_write8(&m.bios, BDA_FLOPPY_MOTOR, 0x21);                   // motor 0 on, upper bits in use
+    call(BIOS_INT_TIMER_IRQ0);
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_FLOPPY_TIMEOUT), 1);
+    TEST_ASSERT_EQ_U32(writes_to(0x3F2), 0);        // still running
+    call(BIOS_INT_TIMER_IRQ0);
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_FLOPPY_TIMEOUT), 0);
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_FLOPPY_MOTOR), 0x20);
+    TEST_ASSERT_EQ_U32(writes_to(0x3F2), 1);
+    TEST_ASSERT_EQ_U32(nth_write(0x3F2, 0), 0x0C);  // DOR: motors off, controller enabled
+    call(BIOS_INT_TIMER_IRQ0);                      // expired: nothing more happens
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_FLOPPY_TIMEOUT), 0);
+    TEST_ASSERT_EQ_U32(writes_to(0x3F2), 1);
+}
+TEST_CASE(int1a_00_reads_ticks_and_clears_midnight) {
+    fresh_ready();
+    bios_bda_write32(&m.bios, BDA_TIMER_TICKS, 0x00123456);
+    bios_bda_write8(&m.bios, BDA_TIMER_OVERFLOW, 1);
+    set_flag(EFLAGS_CF, true);
+    set16(REG_EAX, 0x0000);
+    TEST_ASSERT(call(BIOS_INT_TIME));
+    TEST_ASSERT_EQ_U32(get16(REG_ECX), 0x0012);     // CX:DX = ticks
+    TEST_ASSERT_EQ_U32(get16(REG_EDX), 0x3456);
+    TEST_ASSERT_EQ_U32(get8(REG_AL), 1);            // midnight passed since the last call
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    set16(REG_EAX, 0x00FF);
+    call(BIOS_INT_TIME);
+    TEST_ASSERT_EQ_U32(get8(REG_AL), 0);            // reported once
+    TEST_ASSERT_EQ_U32(ticks(), 0x00123456);        // reading does not change the count
+    TEST_ASSERT(at_caller());
+}
+TEST_CASE(int1a_01_sets_the_tick_count) {
+    fresh_ready();
+    bios_bda_write8(&m.bios, BDA_TIMER_OVERFLOW, 1);
+    set16(REG_EAX, 0x0100);
+    set16(REG_ECX, 0x000A);
+    set16(REG_EDX, 0xBCDE);
+    TEST_ASSERT(call(BIOS_INT_TIME));
+    TEST_ASSERT_EQ_U32(ticks(), 0x000ABCDE);
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_TIMER_OVERFLOW), 0);
+}
+TEST_CASE(int1a_02_reads_the_rtc) {
+    fresh_ready();
+    rtc[0x04] = 0x23;                               // hours, BCD
+    rtc[0x02] = 0x59;                               // minutes
+    rtc[0x00] = 0x07;                               // seconds
+    set_flag(EFLAGS_CF, true);
+    set16(REG_EAX, 0x0200);
+    TEST_ASSERT(call(BIOS_INT_TIME));
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_CH), 0x23);
+    TEST_ASSERT_EQ_U32(get8(REG_CL), 0x59);
+    TEST_ASSERT_EQ_U32(get8(REG_DH), 0x07);
+    // an unknown function reports CF
+    set16(REG_EAX, 0x7700);
+    call(BIOS_INT_TIME);
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT(at_caller());
+}
+
+/* ---------------------------------------------------------------- INT 13h, IRQ6, INT 19h */
+
+TEST_CASE(int13_00_01_reset_and_last_status) {
+    fresh_ready();
+    insert_disk(SIZE_144M, false);
+    set_flag(EFLAGS_CF, true);
+    set16(REG_EAX, 0x0000);
+    set8(REG_DL, 0x00);
+    TEST_ASSERT(call(BIOS_INT_DISK));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x00);
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT(at_caller());
+
+    // there is no hard disk: resetting drive 80h fails, and 01h hands that status back
+    set16(REG_EAX, 0x0000);
+    set8(REG_DL, 0x80);
+    call(BIOS_INT_DISK);
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x01);
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_FLOPPY_STATUS), 0x01);
+    set16(REG_EAX, 0x0100);
+    set8(REG_DL, 0x00);
+    call(BIOS_INT_DISK);
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x01);
+    eject_disk();
+}
+TEST_CASE(int13_02_reads_one_sector) {
+    fresh_ready();
+    insert_disk(SIZE_144M, false);
+    set_flag(EFLAGS_CF, true);
+    read_sectors(0, 0, 2, 1, 0x1000, 0x0200);       // LBA 1 to 1000:0200
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x00);
+    TEST_ASSERT_EQ_U32(get8(REG_AL), 1);            // sectors transferred
+    TEST_ASSERT(memory_holds_sector(0x10200, 1));
+    TEST_ASSERT_EQ_U32(mem_read8(&m.mem, 0x101FF), 0x00);               // nothing before the buffer
+    TEST_ASSERT_EQ_U32(mem_read8(&m.mem, 0x10400), 0x00);               // nothing after it
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_FLOPPY_STATUS), 0x00);
+    TEST_ASSERT(at_caller());
+    eject_disk();
+}
+TEST_CASE(int13_02_decodes_cylinder_head_sector) {
+    fresh_ready();
+    insert_disk(SIZE_144M, false);
+    read_sectors(2, 1, 5, 1, 0x1000, 0x0000);       // (2 * 2 + 1) * 18 + 4
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT(memory_holds_sector(0x10000, 94));
+    read_sectors(79, 1, 18, 1, 0x1000, 0x0000);     // the very last sector of the disk
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT(memory_holds_sector(0x10000, 2879));
+    eject_disk();
+}
+TEST_CASE(int13_02_runs_across_heads_and_cylinders) {
+    fresh_ready();
+    insert_disk(SIZE_144M, false);
+    read_sectors(0, 0, 18, 3, 0x1000, 0x0000);      // last sector of head 0, then head 1
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AL), 3);
+    TEST_ASSERT(memory_holds_sector(0x10000, 17));
+    TEST_ASSERT(memory_holds_sector(0x10200, 18));
+    TEST_ASSERT(memory_holds_sector(0x10400, 19));
+    read_sectors(0, 1, 18, 2, 0x1000, 0x0000);      // last sector of cylinder 0, then cylinder 1
+    TEST_ASSERT_EQ_U32(get8(REG_AL), 2);
+    TEST_ASSERT(memory_holds_sector(0x10000, 35));
+    TEST_ASSERT(memory_holds_sector(0x10200, 36));
+    // a buffer that ends exactly at the top of the segment is fine
+    read_sectors(0, 0, 1, 2, 0x1000, 0xFC00);
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT(memory_holds_sector(0x1FE00, 1));
+    eject_disk();
+}
+TEST_CASE(int13_02_reports_errors) {
+    fresh_ready();
+    // empty drive: not ready
+    read_sectors(0, 0, 1, 1, 0x1000, 0x0000);
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x80);
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_FLOPPY_STATUS), 0x80);
+
+    insert_disk(SIZE_144M, false);
+    read_sectors(0, 0, 0, 1, 0x1000, 0x0000);       // sectors are numbered from 1
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x04);
+    TEST_ASSERT_EQ_U32(get8(REG_AL), 0);
+    read_sectors(0, 0, 19, 1, 0x1000, 0x0000);      // 18 per track
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x04);
+    read_sectors(0, 2, 1, 1, 0x1000, 0x0000);       // 2 heads
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x04);
+    read_sectors(80, 0, 1, 1, 0x1000, 0x0000);      // 80 cylinders
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x04);
+    read_sectors(256, 0, 1, 1, 0x1000, 0x0000);     // cylinder bits 9-8 from CL are not dropped
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x04);
+    read_sectors(0, 0, 1, 0, 0x1000, 0x0000);       // zero sectors
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x01);
+    read_sectors(0, 0, 1, 2, 0x1000, 0xFE00);       // would run past the end of the segment
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x09);
+    TEST_ASSERT_EQ_U32(mem_read8(&m.mem, 0x1FE00), 0x00);
+
+    // running off the end of the disk: what was read is reported
+    read_sectors(79, 1, 18, 2, 0x1000, 0x0000);
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x04);
+    TEST_ASSERT_EQ_U32(get8(REG_AL), 1);
+    TEST_ASSERT(memory_holds_sector(0x10000, 2879));
+
+    // a good read afterwards clears the status again
+    read_sectors(0, 0, 1, 1, 0x1000, 0x0000);
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_FLOPPY_STATUS), 0x00);
+    eject_disk();
+}
+TEST_CASE(int13_08_reports_1440k_geometry) {
+    fresh_ready();
+    insert_disk(SIZE_144M, false);
+    set_flag(EFLAGS_CF, true);
+    set16(REG_EAX, 0x08FF);
+    set16(REG_EBX, 0xFFFF);
+    set8(REG_DL, 0x00);
+    TEST_ASSERT(call(BIOS_INT_DISK));
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get16(REG_EAX), 0x0000);
+    TEST_ASSERT_EQ_U32(get16(REG_EBX), 0x0004);     // BL = drive type 4: 1.44 MB
+    TEST_ASSERT_EQ_U32(get8(REG_CH), 79);           // highest cylinder
+    TEST_ASSERT_EQ_U32(get8(REG_CL), 18);           // sectors per track, cylinder bits 9-8 clear
+    TEST_ASSERT_EQ_U32(get8(REG_DH), 1);            // highest head
+    TEST_ASSERT_EQ_U32(get8(REG_DL), 1);            // number of drives
+    // ES:DI -> the same diskette parameter table vector 1Eh points at
+    TEST_ASSERT_EQ_U32(m.cpu.seg[SEG_ES].selector, mem_read16(&m.mem, BIOS_INT_DISKETTE_PARMS * 4 + 2));
+    TEST_ASSERT_EQ_U32(get16(REG_EDI), mem_read16(&m.mem, BIOS_INT_DISKETTE_PARMS * 4));
+    TEST_ASSERT(at_caller());
+
+    // a drive that does not exist
+    set16(REG_EAX, 0x0800);
+    set8(REG_DL, 0x80);
+    call(BIOS_INT_DISK);
+    TEST_ASSERT(flag(EFLAGS_CF));
+    eject_disk();
+}
+TEST_CASE(int13_41_extensions_are_absent) {
+    fresh_ready();
+    insert_disk(SIZE_144M, false);
+    set16(REG_EAX, 0x4100);
+    set16(REG_EBX, 0x55AA);
+    set8(REG_DL, 0x00);
+    TEST_ASSERT(call(BIOS_INT_DISK));
+    TEST_ASSERT(flag(EFLAGS_CF));                   // GRUB falls back to CHS
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x01);
+    TEST_ASSERT_EQ_U32(get16(REG_EBX), 0x55AA);     // not flipped to AA55h
+    // so does any function that is not there
+    set16(REG_EAX, 0x7700);
+    call(BIOS_INT_DISK);
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x01);
+    eject_disk();
+}
+TEST_CASE(irq6_marks_the_interrupt_and_acknowledges) {
+    fresh_ready();
+    bios_bda_write8(&m.bios, BDA_FLOPPY_RECAL, 0x01);
+    set32(REG_EAX, 0x0BADF00D);
+    TEST_ASSERT(call(BIOS_INT_FLOPPY_IRQ6));
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_FLOPPY_RECAL), 0x81);    // bit 7 set, the rest kept
+    TEST_ASSERT_EQ_U32(eoi_count(), 1);
+    TEST_ASSERT_EQ_U32(get32(REG_EAX), 0x0BADF00D);
+    TEST_ASSERT(at_caller());
+}
+TEST_CASE(int19_from_a_guest_boots_without_returning) {
+    fresh_ready();
+    insert_disk(SIZE_144M, true);
+    set8(REG_DL, 0x55);
+    TEST_ASSERT(call(BIOS_INT_BOOTSTRAP));
+    TEST_ASSERT_EQ_U32(m.cpu.seg[SEG_CS].selector, BIOS_BOOT_SEGMENT);
+    TEST_ASSERT_EQ_U32(m.cpu.eip, BIOS_BOOT_OFFSET);                    // no IRET back to the caller
+    TEST_ASSERT_EQ_U32(get8(REG_DL), 0x00);
+    TEST_ASSERT_EQ_U32(mem_read16(&m.mem, 0x7DFE), BIOS_BOOT_SIGNATURE);
+    TEST_ASSERT_EQ_U32(mem_read8(&m.mem, 0x7C00 + 100), pattern(0, 100));
+    TEST_ASSERT(!m.cpu.halted);
+    eject_disk();
+}
+TEST_CASE(int13_03_writes_sectors) {
+    // AH=03h write: memory at ES:BX -> image, AH=03h on a write protected disk. Not needed to boot GRUB.
+    TEST_SKIP(M4_int13_write);
+}
+
+TEST_MAIN_BEGIN("bios")
+TEST_RUN(init_leaves_the_rest_of_the_machine_alone);
+TEST_RUN(init_sizes_memory_from_the_machine);
+TEST_RUN(init_builds_the_e820_map);
+TEST_RUN(rom_has_reset_jump_and_id_bytes);
+TEST_RUN(rom_stubs_are_entry_points);
+TEST_RUN(post_builds_the_vector_table);
+TEST_RUN(post_fills_the_data_area);
+TEST_RUN(post_programs_the_pic_and_pit);
+TEST_RUN(post_without_a_disk_reports_and_halts);
+TEST_RUN(post_boots_the_floppy);
+TEST_RUN(post_refuses_a_disk_without_signature);
+TEST_RUN(trap_returns_to_the_caller);
+TEST_RUN(unhandled_vector_changes_nothing);
+TEST_RUN(carry_and_zero_live_in_the_stacked_flags);
+TEST_RUN(bda_helpers_address_0040_0000);
+TEST_RUN(int11_returns_the_equipment_word);
+TEST_RUN(int12_returns_conventional_memory);
+TEST_RUN(int15_88_reports_extended_memory);
+TEST_RUN(int15_e801_splits_at_16_mib);
+TEST_RUN(int15_e820_walks_the_memory_map);
+TEST_RUN(int15_e820_rejects_bad_requests);
+TEST_RUN(int15_24xx_controls_the_a20_gate);
+TEST_RUN(int15_wait_and_unknown_functions);
+TEST_RUN(teletype_prints_and_advances);
+TEST_RUN(teletype_control_codes_move_the_cursor);
+TEST_RUN(teletype_scrolls_at_the_bottom);
+TEST_RUN(int10_02_03_cursor_position_round_trip);
+TEST_RUN(int10_01_sets_the_cursor_shape);
+TEST_RUN(int10_09_writes_character_and_attribute);
+TEST_RUN(int10_00_sets_mode_3_and_clears);
+TEST_RUN(kbd_buffer_holds_15_keys_in_order);
+TEST_RUN(kbd_buffer_peek_leaves_the_key);
+TEST_RUN(irq1_queues_scan_code_and_ascii);
+TEST_RUN(irq1_tracks_shift_ctrl_and_caps_lock);
+TEST_RUN(irq1_extended_prefix_covers_one_code);
+TEST_RUN(int16_00_returns_the_oldest_key);
+TEST_RUN(int16_00_waits_on_its_stub_for_irq1);
+TEST_RUN(int16_01_reports_through_zf);
+TEST_RUN(int16_02_returns_the_shift_flags);
+TEST_RUN(irq0_counts_ticks_and_acknowledges);
+TEST_RUN(irq0_wraps_at_midnight);
+TEST_RUN(irq0_runs_the_floppy_motor_timeout);
+TEST_RUN(int1a_00_reads_ticks_and_clears_midnight);
+TEST_RUN(int1a_01_sets_the_tick_count);
+TEST_RUN(int1a_02_reads_the_rtc);
+TEST_RUN(int13_00_01_reset_and_last_status);
+TEST_RUN(int13_02_reads_one_sector);
+TEST_RUN(int13_02_decodes_cylinder_head_sector);
+TEST_RUN(int13_02_runs_across_heads_and_cylinders);
+TEST_RUN(int13_02_reports_errors);
+TEST_RUN(int13_08_reports_1440k_geometry);
+TEST_RUN(int13_41_extensions_are_absent);
+TEST_RUN(irq6_marks_the_interrupt_and_acknowledges);
+TEST_RUN(int19_from_a_guest_boots_without_returning);
+TEST_RUN(int13_03_writes_sectors);
+if(m.mem.ram) mem_destroy(&m.mem);
+TEST_MAIN_END()

@@ -12,7 +12,7 @@
 /* One-time setup: link to the machine and fill in the tables that never change. */
 int bios_init(BIOS *bios, Machine *m) {
     // zero the struct and store machine m
-    memset(m, 0, sizeof(*m));   
+    memset(bios, 0, sizeof(*bios));
     bios->m = m;
     // Set base_mem_kb and ext_mem_kb from the machine's RAM size.
     // Uses 639 KiB to keep the EBDA at segment 9FC0h, since that reserves the top 1 KiB.
@@ -211,7 +211,7 @@ void bios_trap(BIOS *bios, u32 phys_addr) {
     // if vector is one of the vector cases
     if(handled) (bios->services_handled)++;
     // Return to the caller, unless the handler took over CS:IP
-    if(!bios->skip_iret) cpu_iret(cpu, 16);
+    if(!bios->skip_iret) cpu_iret(cpu, SIZE_WORD);   // operand size in bytes: 16-bit real-mode frame
 }
 /* Describe one drive (number, geometry, type) to the disk services. */
 void bios_set_disk(BIOS *bios, u8 index, const BIOSDisk *disk) {
