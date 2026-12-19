@@ -2,14 +2,193 @@
 /********************************************* BIOS Video Services *********************************************
  * @file bios_video.c
  * @author Lubrin, Clarence, U.
- * @details INT 10h video services used by GRUB stage2: teletype 0Eh, cursor 01h/02h/03h, mode 00h, 09h (stub).
+ * @details INT 10h video services used by GRUB stage2: teletype 0Eh, cursor 01h/02h/03h, mode 00h, 09h.
  */
 #include "bios/bios.h"
 #include "machine/machine.h"
 
-void bios_int10_video(BIOS *bios, CPU *cpu) {
-    O386_STUB_TODO(M1);
+/* helper: store the cursor for a page in the BDA and, for the visible page, in the CRTC */
+static void set_cursor(BIOS *bios, u8 page, u8 row, u8 col) {
+    Machine *m = bios->m;
+    bios_bda_write16(bios, BDA_CURSOR_POS + page * 2, (row << 8) | col);   // column low byte, row high byte
+    if(page == bios_bda_read8(bios, BDA_VIDEO_PAGE)) {
+        u32 pos = row * 80 + col;
+        io_write(&m->io, 0x3D4, 1, 0x0E);  
+        io_write(&m->io, 0x3D5, 1, pos >> 8);
+        io_write(&m->io, 0x3D4, 1, 0x0F);  
+        io_write(&m->io, 0x3D5, 1, pos & 0xFF);
+    }
 }
+/* INT 10h: text-mode services (mode, cursor, character output). */
+void bios_int10_video(BIOS *bios, CPU *cpu) {
+    Machine *m = bios->m;
+
+    // Unpack the registers
+    u8 ah = cpu_get_reg(cpu, REG_AH,  SIZE_BYTE);      // function
+    u8 al = cpu_get_reg(cpu, REG_AL,  SIZE_BYTE);
+    u8 bh = cpu_get_reg(cpu, REG_BH,  SIZE_BYTE);      // page
+    u8 bl = cpu_get_reg(cpu, REG_BL,  SIZE_BYTE);      // attribute
+    u8 ch = cpu_get_reg(cpu, REG_CH,  SIZE_BYTE);
+    u8 cl = cpu_get_reg(cpu, REG_CL,  SIZE_BYTE);
+    u8 dh = cpu_get_reg(cpu, REG_DH,  SIZE_BYTE);      // row
+    u8 dl = cpu_get_reg(cpu, REG_DL,  SIZE_BYTE);      // column
+    u16 cx = cpu_get_reg(cpu, REG_ECX, SIZE_WORD);     // repeat count
+    
+    // Dispatch on AH, none of these use CF
+    // Every function that moves the cursor updates two places
+    // the BDA (BDA_CURSOR_POS, column in the low byte, row in the high byte) 
+    // and the CRTC registers 0Eh/0Fh through ports 3D4h/3D5h.
+    switch(ah) {
+        // Set video mode
+        case 0x00: {
+            u8 mode = al & 0x7F;
+            bool keep_text = (al & 0x80) != 0;  // bit 7 indicate clear the screen
+            if(mode != 0x03) {
+                LOG(LOG_WARN, LOGC_BIOS, "INT 10h: unsupported video mode %02Xh", mode);
+                break;
+            }
+            // Clear screen
+            if(!keep_text)
+                for (u32 cell = 0; cell < 80 * 25; cell++)
+                    mem_write16(&m->mem, 0xB8000 + cell * 2, 0x0720);   // space, grey on black
+            
+            bios_bda_write8 (bios, BDA_VIDEO_MODE, mode);
+            bios_bda_write16(bios, BDA_VIDEO_COLS, 80);
+            bios_bda_write8 (bios, BDA_VIDEO_ROWS, 24);
+            bios_bda_write8 (bios, BDA_VIDEO_PAGE, 0);
+
+            for (u8 page = 0; page < 8; page++)
+                set_cursor(bios, page, 0, 0);
+
+            bios->video.mode = mode;
+            break;
+        }
+        // Set cursor shape
+        case 0x01: {
+            u8 start = ch;  // first scan line; bit 5 set hides the cursor
+            u8 end   = cl;  // last scan line
+            bios_bda_write16(bios, BDA_CURSOR_SHAPE, ((u16)start << 8) | end);
+            io_write(&m->io, 0x3D4, 1, 0x0A);  
+            io_write(&m->io, 0x3D5, 1, start);
+            io_write(&m->io, 0x3D4, 1, 0x0B);  
+            io_write(&m->io, 0x3D5, 1, end);
+            bios->video.cursor_start = start;
+            bios->video.cursor_end   = end;
+            break;
+        }
+        // Set cursor position
+        case 0x02: {
+            u8 page = bh & 0x07;
+            if(dh < 25 && dl < 80)
+                set_cursor(bios, page, dh, dl);
+            break;
+        }
+        // get cursor position and shape
+        case 0x03: {
+            u8 page = bh & 0x07;
+            u16 pos = bios_bda_read16(bios, BDA_CURSOR_POS + page * 2);
+            u16 shape = bios_bda_read16(bios, BDA_CURSOR_SHAPE);
+            cpu_set_reg(cpu, REG_EDX, SIZE_WORD, pos);      // DH = row, DL = column
+            cpu_set_reg(cpu, REG_ECX, SIZE_WORD, shape);    // CH = start, CL = end
+            break;
+        }
+
+        // write character and attribute at the cursor, CX times
+        case 0x09: {
+            u8 page = bh & 0x07;
+            u16 pos = bios_bda_read16(bios, BDA_CURSOR_POS + page * 2);
+            u8 row = pos >> 8;
+            u8 col = pos & 0xFF;
+            u32 cell = (u32)row * 80 + col;
+            u32 base = 0xB8000 + (u32)page * bios_bda_read16(bios, BDA_VIDEO_PAGE_SIZE);
+            u16 value = ((u16)bl << 8) | al;               // attribute high, character low
+
+            for (u16 i = 0; i < cx && cell < 80 * 25; i++, cell++)
+                mem_write16(&m->mem, base + cell * 2, value);
+            // the cursor does not move
+            break;
+        }
+
+        // teletype output
+        case 0x0E:
+            bios_teletype(bios, al, bl);
+            break;
+
+        // get current video mode
+        case 0x0F:
+            cpu_set_reg(cpu, REG_AL, SIZE_BYTE, bios_bda_read8(bios, BDA_VIDEO_MODE));
+            cpu_set_reg(cpu, REG_AH, SIZE_BYTE, bios_bda_read16(bios, BDA_VIDEO_COLS) & 0xFF);
+            cpu_set_reg(cpu, REG_BH, SIZE_BYTE, bios_bda_read8(bios, BDA_VIDEO_PAGE));
+            break;
+
+        default:
+            LOG(LOG_WARN, LOGC_BIOS, "INT 10h: unsupported function %02Xh", ah);
+            break;
+    }
+}
+/* Print one character at the cursor, advancing and scrolling like a terminal. */
 void bios_teletype(BIOS *bios, u8 ch, u8 attr) {
-    O386_STUB_TODO(M1);
+    Machine *m = bios->m;
+
+    // Read the cursor from the BDA.
+    u8 page = bios_bda_read8(bios, BDA_VIDEO_PAGE);
+    u16 pos = bios_bda_read16(bios, BDA_CURSOR_POS + page * 2);
+    u8 row = pos >> 8;
+    u8 col = pos & 0xFF;
+    u32 base = 0xB8000 + (u32)page * bios_bda_read16(bios, BDA_VIDEO_PAGE_SIZE);
+    
+    // Control codes: 07h nothing, 08h column back one (not below 0), 
+    // 0Ah row down, 0Dh column to 0.
+    switch(ch) {
+        // bell: no sound, no movement
+        case 0x07:  
+            break;
+        // backspace: left one, never past column 0
+        case 0x08:  
+            if(col > 0)
+                col = col - 1;
+            break;
+        // line feed: down one, same column
+        case 0x0A:  
+            row = row + 1;
+            break;
+        // carriage return: back to column 0
+        case 0x0D:  
+            col = 0;
+            break;
+        // printable: draw it and advance
+        default: {  
+            u32 addr = base + ((u32)row * 80 + col) * 2;
+            // character byte only, attribute byte stays
+            mem_write8(&m->mem, addr, ch);  
+            col = col + 1;
+            if(col >= 80) { // past the right edge: wrap
+                col = 0;
+                row = row + 1;
+            }
+            break;
+        }
+    }
+    // Write the character byte at B8000h + (row x 80 + column) x 2, 
+    // leave the attribute byte as it is, and advance the column. 
+    // Past column 79, wrap to the next row.
+    if(row >= 25) {
+        // move rows 1..24 up to rows 0..23
+        for(u32 cell = 0; cell < 80 * 24; cell++) {
+            u16 value = mem_read16(&m->mem, base + (cell + 80) * 2);
+            mem_write16(&m->mem, base + cell * 2, value);
+        }
+        // blank the last row
+        for(u32 cell = 80 * 24; cell < 80 * 25; cell++)
+            mem_write16(&m->mem, base + cell * 2, 0x0720);   // space, grey on black
+        row = 24;
+    }
+    // Past row 24: move rows 1–24 up one, blank the last row with attribute 07h, and stay on row 24.
+    // Store the cursor in both places.
+    bios_bda_write16(bios, BDA_CURSOR_POS + page * 2, ((u16)row << 8) | col);
+    u16 index = (u16)row * 80 + col;
+    io_write(&m->io, 0x3D4, 1, 0x0E);  
+    io_write(&m->io, 0x3D5, 1, index >> 8);
+    io_write(&m->io, 0x3D4, 1, 0x0F);  
+    io_write(&m->io, 0x3D5, 1, index & 0xFF);
 }
