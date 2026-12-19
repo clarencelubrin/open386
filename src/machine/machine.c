@@ -36,6 +36,18 @@ static u32 cmos_port_read(void *ctx, u16 port, u8 size) {
     Machine *m = ctx;
     return cmos_io_read(&m->cmos, port, size);
 }
+/* Wrapper I/O write for FDC */
+static void fdc_port_write(void *ctx, u16 port, u8 size, u32 value) {
+    Machine *m = ctx;
+    fdc_io_write(&m->fdc, port, size, value);
+    machine_arm_timer(m, m->fdc_timer, fdc_next_deadline(&m->fdc));
+}
+/* Wrapper I/O read for FDC */
+static u32 fdc_port_read(void *ctx, u16 port, u8 size) {
+    Machine *m = ctx;
+    return fdc_io_read(&m->cmos, port, size);
+}
+
 static void pit_timer_fn(void *ctx, u64 now) {
     Machine *m = ctx;
     pit_tick(&m->pit, now);                                         // let the PIT advance and raise IRQ0
@@ -100,6 +112,7 @@ int machine_create(Machine *m, const Config *cfg) {
     // Later: kbd, vga timers
     m->vga.clock = &m->clock;
     m->vga.core_hz = m->core_hz;
+    m->fdc.clock = &m->clock;
 
     // Ports
     if(iobus_register(&m->io, 0x00, 0x10, dma_io_read, dma_io_write, &m->dma, "DMA") != 0) goto fail;
@@ -113,7 +126,7 @@ int machine_create(Machine *m, const Config *cfg) {
     if(iobus_register(&m->io, 0x70, 0x02, cmos_port_read, cmos_port_write, m, "CMOS") != 0) goto fail;
     if(iobus_register(&m->io, 0x80, 0x01, machine_port_io_read, machine_port_io_write, m, "board (POST)") != 0) goto fail;
     if(iobus_register(&m->io, 0x92, 0x01, machine_port_io_read, machine_port_io_write, m, "board (fast A20)") != 0) goto fail;
-    if(iobus_register(&m->io, 0x3F0, 0x08, fdc_io_read, fdc_io_write, &m->fdc, "FDC") != 0) goto fail;
+    if(iobus_register(&m->io, 0x3F0, 0x08, fdc_port_read, fdc_port_write, m, "FDC") != 0) goto fail;
     if(iobus_register(&m->io, 0x3B0, 0x30, vga_io_read, vga_io_write, &m->vga, "VGA") != 0) goto fail;
     if(iobus_register(&m->io, 0xE9, 0x01, debug_port_read, debug_port_write, NULL, "debug console") != 0) goto fail;
 
