@@ -62,6 +62,7 @@ void cmos_reset(CMOSRtc *cmos);
 u64 cmos_next_deadline(const CMOSRtc *cmos);
 void cmos_set_memory_sizes(CMOSRtc *cmos, u32 base_kb, u32 extended_kb);
 void cmos_set_floppy_types(CMOSRtc *cmos, u8 drive_a, u8 drive_b);
+u8 cmos_get_floppy_type(CMOSRtc *cmos);
 u32 cmos_io_read(void *ctx, u16 port, u8 size);
 void cmos_io_write(void *ctx, u16 port, u8 size, u32 value);
 void cmos_tick(CMOSRtc *cmos, u64 now_cycles);

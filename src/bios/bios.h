@@ -27,6 +27,10 @@
 #define BIOS_BOOT_SIGNATURE 0xAA55u
 #define BIOS_TICKS_PER_DAY  0x1800B0u
 
+#define BIOS_STUB_BASE          0xE100
+#define BIOS_STUB_COUNT         11
+#define BIOS_DISKETTE_TABLE     0xEFC7
+#define RESET_TARGET            0xE05B
 /* BIOS data area offsets (from 0040:0000). */
 enum bda_offset {
     BDA_COM_PORTS       = 0x00,
@@ -112,6 +116,11 @@ typedef struct bios_disk {
     u8   cmos_type;         // floppy type nibble (4 = 1.44 MB)
 } BIOSDisk;
 
+typedef struct bios_video {
+    u8 mode, cols, rows, active_page;
+    u8 cursor_start, cursor_end;
+} BIOSVideo;
+
 typedef struct machine Machine;
 typedef struct cpu CPU;
 
@@ -126,12 +135,10 @@ typedef struct bios {
     u32  base_mem_kb;         // 640
     u32  ext_mem_kb;          // above 1 MiB
     u8   boot_order[2];       // drive numbers to try
-    struct {
-        u8 mode, cols, rows, active_page;
-        u8 cursor_start, cursor_end;
-    } video;
+    BIOSVideo video;
     u64  tick_base_cycle;
     bool int13_extensions;    // report EDD support? GRUB falls back to CHS when false
+    bool skip_iret;
     u32  services_handled;
     u32  services_unhandled;
 } BIOS;

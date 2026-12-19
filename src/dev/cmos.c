@@ -170,6 +170,9 @@ void cmos_set_floppy_types(CMOSRtc *cmos, u8 drive_a, u8 drive_b) {
     cmos->ram[CMOS_FLOPPY_TYPE] = (drive_a << 4) | (drive_b & 0x0F);
     update_checksum(cmos);
 }
+u8 cmos_get_floppy_type(CMOSRtc *cmos) {
+    return cmos->ram[CMOS_FLOPPY_TYPE];
+}
 /* Read CMOS from port */
 u32 cmos_io_read(void *ctx, u16 port, u8 size) {
     CMOSRtc *cmos = (CMOSRtc *) ctx;
