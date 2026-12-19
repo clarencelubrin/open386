@@ -108,6 +108,8 @@ typedef struct e820_entry {
     u32 type;
 } E820Entry;
 #define BIOS_E820_MAX 8
+#define BIOS_E820_SIGNATURE  0x534D4150u // "SMAP"
+#define BIOS_E820_ENTRY_SIZE 20u         // bytes per entry as the guest sees it (base, length, type)
 
 typedef struct bios_disk {
     bool present;
