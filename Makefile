@@ -10,6 +10,14 @@ CFLAGS  += $(CSTD) $(WARN) $(OPT) -Isrc -D_POSIX_C_SOURCE=200809L
 LDFLAGS +=
 LDLIBS  += -lm
 
+# SDL2 front end (src/ui/display_sdl.c): on when sdl2-config is installed, `make SDL=0` turns it off.
+# Run `make clean` when switching, objects are not rebuilt when only the flags change.
+SDL ?= $(if $(shell command -v sdl2-config 2>/dev/null),1,0)
+ifeq ($(SDL),1)
+CFLAGS  += -Dopen386_WITH_SDL $(shell sdl2-config --cflags)
+LDLIBS  += $(shell sdl2-config --libs)
+endif
+
 BIN_DIR := bin
 OBJ_DIR := obj
 

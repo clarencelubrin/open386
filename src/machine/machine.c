@@ -5,6 +5,8 @@
  * @details Board wiring and run loop (stub, M0). PLAN.md §6.5.
  */
 #include "machine/machine.h"
+#include "ui/display.h"
+#include <stdlib.h>
 #include <string.h>
 
 static u32 debug_port_read(void *ctx, u16 port, u8 size) {
@@ -147,6 +149,14 @@ int machine_create(Machine *m, const Config *cfg) {
     u8 type_a = cfg->floppy_a_path ? 4 : 0; // 4 = 1.44MB
     u8 type_b = 0;                          // floppy b is never attached yet...
     cmos_set_floppy_types(&m->cmos, type_a, type_b);
+
+    // Front end, falls back to headless on its own when the chosen one cannot start
+    m->display = calloc(1, sizeof(*m->display));
+    if(!m->display || display_create(m->display, cfg->display, cfg) != 0) {
+        free(m->display);
+        m->display = NULL;
+        goto fail;
+    }
     return 0;
 
     fail:
@@ -154,6 +164,9 @@ int machine_create(Machine *m, const Config *cfg) {
         return -1;
 }
 void machine_destroy(Machine *m) {
+    display_destroy(m->display);    // closes the window, if any
+    free(m->display);
+    m->display = NULL;
     fdc_detach_image(&m->fdc, 0);   // closes the image file
     fdc_detach_image(&m->fdc, 1);
     mem_destroy(&m->mem);           // frees RAM
@@ -176,6 +189,16 @@ void machine_reset(Machine *m) {
 
     bios_post(&m->bios);
     m->reset_requested = false;
+}
+/* Host side of the loop: take input, move it into the 8042, show the frame. Clears running on quit. */
+static void machine_ui_poll(Machine *m) {
+    m->next_ui_poll = m->clock + MACHINE_UI_POLL_CYCLES;
+    if(!display_poll(m->display, &m->kbd)) {
+        m->running = false;         // window closed
+        return;
+    }
+    kbd_tick(&m->kbd, m->clock);    // queued scan codes reach port 60h and raise IRQ1
+    display_render(m->display, &m->vga);
 }
 int machine_run(Machine *m) {
     m->running = true;
@@ -210,6 +233,8 @@ int machine_run(Machine *m) {
                 }
                 m->clock = d;   // fast forward virtual time, no instruction in between
                 machine_process_timers(m);
+                if(m->clock >= m->next_ui_poll)
+                    machine_ui_poll(m);     // a halted guest still needs its window and keyboard
                 continue;       // Busy wait for future IRQ
             }
         }
@@ -217,10 +242,8 @@ int machine_run(Machine *m) {
         // Stop if it reached the max instructions, if any is set
         if(m->cfg.max_instructions && ++executed >= m->cfg.max_instructions)
             break;
-        if(m->clock >= m->next_ui_poll) {
-            // display poll/render
-            m->next_ui_poll = m->clock + MACHINE_UI_POLL_CYCLES;
-        }
+        if(m->clock >= m->next_ui_poll)
+            machine_ui_poll(m);
     }
     return m->exit_code;
 }
