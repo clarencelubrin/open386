@@ -2,7 +2,7 @@
 /********************************************* Trace *********************************************
  * @file trace.c
  * @author Lubrin, Clarence, U.
- * @details Trace writer. PLAN.md §7.
+ * @details Trace writer.
  *          Instruction line: CS:EIP  bytes  disasm  [EAX=… EFLAGS=… CPL=n MODE=x when TRACE_REGS is on]
  *          The instruction text comes from debugger/disasm.c.
  */

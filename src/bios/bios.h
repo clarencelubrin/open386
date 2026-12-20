@@ -2,7 +2,7 @@
 /********************************************* HLE BIOS *********************************************
  * @file bios.h
  * @author Lubrin, Clarence, U.
- * @details High-level-emulated (HLE) BIOS. PLAN.md §6.3.
+ * @details High-level-emulated (HLE) BIOS.
  *
  * The ROM at F0000h holds the IVT bootstrap, the reset-vector jump at FFFF0h and one stub per service whose
  * first bytes are a trap marker. When the CPU fetches an instruction at a registered entry point the machine

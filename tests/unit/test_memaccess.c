@@ -1,7 +1,8 @@
 /********************************************* Memory Access Test *********************************************
  * @file test_memaccess.c
  * @author Lubrin, Clarence, U.
- * @details i386 §14.1, §14.7 item 7, §17.1.3.
+ * @details Memory access tests: stack push/pop and wrap on 16-bit and 32-bit stacks, segment limit checks,
+ *          1 MiB wrap with A20 off.
  */
 #include "test.h"
 #include "cpu/cpu.h"

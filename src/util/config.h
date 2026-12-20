@@ -19,10 +19,10 @@ typedef struct config {
     const char *floppy_a_path;
     const char *floppy_b_path;
     const char *hd_path;             // optional IDE image (M7+)
-    const char *bios_rom_path;       // NULL = built-in HLE BIOS (PLAN.md §6.3)
+    const char *bios_rom_path;       // NULL = built-in HLE BIOS
     u32         ram_mb;              // default 64
     const char *cpu_model;           // "i386dx", "i386-icsos" (default), "i486dx", "pentium"
-    const char *cpu_overrides;       // e.g. "+cpuid,-fpu" (PLAN.md §4.3)
+    const char *cpu_overrides;       // e.g. "+cpuid,-fpu"
     u32         core_mhz;            // virtual core clock used to pace devices, default 33
     enum display_kind display;
     bool        start_stopped;       // wait for the debugger before the first instruction

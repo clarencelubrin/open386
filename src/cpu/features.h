@@ -2,7 +2,7 @@
 /********************************************* CPU Features *********************************************
  * @file features.h
  * @author Lubrin, Clarence, U.
- * @details CPU models and feature gates (the IA-32 extensibility layer, PLAN.md §4).
+ * @details CPU models and feature gates (the IA-32 extensibility layer).
  *
  * The core is the Intel386 of the 1986 manual. Every later feature is an opt-in gate.
  */
@@ -65,7 +65,7 @@ typedef struct cpu_model {
     size_t cpuid_leaf_count;
 } CPUModel;
 
-extern const CPUModel cpu_model_i386dx;     /* strict 80386 (PLAN.md §4.3) */
+extern const CPUModel cpu_model_i386dx;     /* strict 80386 */
 extern const CPUModel cpu_model_i386_icsos; /* 80386 + 387 + CPUID + 486 instructions; default */
 extern const CPUModel cpu_model_i486dx;     /* declared for M7 */
 extern const CPUModel cpu_model_pentium;    /* declared for M7 */

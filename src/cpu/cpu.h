@@ -90,7 +90,7 @@ typedef struct cpu_hooks {
     u8   (*intr_ack)(void *ctx);                       // interrupt-acknowledge cycle -> vector from the 8259A
     void (*halt)(void *ctx);                           // HLT entered
     void (*shutdown)(void *ctx);                       // triple fault / shutdown cycle
-    bool (*code_fetch_hook)(void *ctx, u32 phys_eip);  // HLE BIOS entry-point trap (PLAN.md §6.3)
+    bool (*code_fetch_hook)(void *ctx, u32 phys_eip);  // HLE BIOS entry-point trap
     void (*trace_insn)(void *ctx, const X86Insn *insn); // instruction decoded, handler not run yet. NULL = no trace
 } CPUHooks;
 

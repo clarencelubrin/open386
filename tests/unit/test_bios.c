@@ -4,7 +4,7 @@
  * @details High-level-emulated BIOS tests: ROM layout and trap stubs, POST (vector table, BIOS data area, PIC / PIT
  *          defaults, bootstrap), the trap / IRET mechanism, and the services INT 10h video, INT 11h equipment,
  *          INT 12h memory size, INT 13h diskette, INT 15h system, INT 16h keyboard, INT 19h bootstrap, INT 1Ah time,
- *          plus the IRQ0 / IRQ1 / IRQ6 handlers (PLAN.md 6.3; register contracts per Ralf Brown's Interrupt List).
+ *          plus the IRQ0 / IRQ1 / IRQ6 handlers (register contracts per Ralf Brown's Interrupt List).
  *
  * The BIOS is driven the way a guest drives it: registers are loaded, a real-mode interrupt is delivered through
  * the vector table POST wrote, and the stub it lands on is handed to bios_trap(). The machine side is real memory,

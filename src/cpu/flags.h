@@ -24,7 +24,7 @@
 #define EFLAGS_NT        (1u << 14)
 #define EFLAGS_RF        (1u << 16)
 #define EFLAGS_VM        (1u << 17)
-/* Post-386 bits, writable only when the matching feature gate is on (PLAN.md §4.2). */
+/* Post-386 bits, writable only when the matching feature gate is on. */
 #define EFLAGS_AC        (1u << 18) /* Intel486 */
 #define EFLAGS_VIF       (1u << 19) /* Pentium */
 #define EFLAGS_VIP       (1u << 20) /* Pentium */

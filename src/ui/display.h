@@ -2,7 +2,7 @@
 /********************************************* Display *********************************************
  * @file display.h
  * @author Lubrin, Clarence, U.
- * @details Front-end interface: renders the VGA state and feeds host input to the 8042. PLAN.md §6.6.
+ * @details Front-end interface: renders the VGA state and feeds host input to the 8042.
  */
 #ifndef open386_UI_DISPLAY_H
 #define open386_UI_DISPLAY_H

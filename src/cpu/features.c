@@ -2,7 +2,7 @@
 /********************************************* CPU Features *********************************************
  * @file features.c
  * @author Lubrin, Clarence, U.
- * @details CPU models and feature gates. PLAN.md §4.
+ * @details CPU models and feature gates.
  *          Model tables carry their documented reset values; CPUID leaf tables are M3/M7 work.
  */
 #include "cpu/cpu.h"
@@ -24,7 +24,7 @@ const CPUModel cpu_model_i386dx = {
     .cpuid_leaves = NULL, .cpuid_leaf_count = 0,
 };
 
-/* 80386 + 80387 + the post-386 instructions ICS-OS executes (PLAN.md §2.2, §4.3). */
+/* 80386 + 80387 + the post-386 instructions ICS-OS executes. */
 const CPUModel cpu_model_i386_icsos = {
     .name = "i386-icsos",
     .description = "80386 + 80387 + CPUID + Intel486 instructions (INVLPG/WBINVD/...) needed by ICS-OS",

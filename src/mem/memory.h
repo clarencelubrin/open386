@@ -4,7 +4,7 @@
  * @author Lubrin, Clarence, U.
  * @details Physical address space: RAM, BIOS ROM (with its two aliases), MMIO windows, A20 mask.
  *
- * Platform facts (PLAN.md §2.3, §6.1): 640 KiB conventional RAM, VGA window A0000h-BFFFFh, ROM F0000h-FFFFFh
+ * Platform facts: 640 KiB conventional RAM, VGA window A0000h-BFFFFh, ROM F0000h-FFFFFh
  * aliased at FFFF0000h so the reset vector FFFFFFF0h works, extended RAM from 100000h.
  * The 386 can emit 21-bit real-mode addresses; the board's A20 gate masks bit 20.
  */

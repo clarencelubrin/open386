@@ -255,7 +255,7 @@ void op_undefined(CPU *, X86Insn *);  /* #UD */
 /* ---- exec_fpu.c — ESC dispatch ---- */
 void op_esc(CPU *, X86Insn *);
 
-/* ---- IA-32 extensions (gated; PLAN.md §4.2) ---- */
+/* ---- IA-32 extensions (gated) ---- */
 void op_cpuid(CPU *, X86Insn *);      /* CPUF_CPUID */
 void op_invlpg(CPU *, X86Insn *);     /* CPUF_486_INSNS */
 void op_wbinvd(CPU *, X86Insn *);     /* CPUF_486_INSNS */
