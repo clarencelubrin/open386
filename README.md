@@ -1,5 +1,7 @@
 # Open386 Emulator
 
+https://github.com/user-attachments/assets/60e7365f-372c-4a02-82b6-1c287745c61f
+
 Open386 is an Intel 386 emulator implemented in C. It includes an emulation of the Intel 386 processor, support for I/O devices, paging and segmentation. This emulator is designed to run the ICS-OS operating system.
 
 The goal is a faithful software model of the 80386 written in portable C11, wrapped in just enough PC-compatible hardware to boot the ICS-OS floppy image through GRUB Legacy to its interactive console. The CPU core is built on a model and feature-flag layer, so later IA-32 features (i486, Pentium) can be turned on without changing the core.
