@@ -83,7 +83,7 @@ void op_pushf(CPU *cpu, X86Insn *insn) {
 }
 /* Pop stack into flags register */
 void op_popf(CPU *cpu, X86Insn *insn) {
-    u32 new_flags = flags_popf_writable_mask(cpu, insn->opsize);
-    // Update all flags except VM and RF flags
-    cpu_set_eflags(cpu, new_flags, EFLAGS_I386_WRITABLE);
+    u32 new_flags = cpu_pop(cpu, insn->opsize);
+    // Update only the flags POPF may change in the current mode
+    cpu_set_eflags(cpu, new_flags, flags_popf_writable_mask(cpu, insn->opsize));
 }
