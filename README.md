@@ -1,8 +1,21 @@
+<div align="center">
+<img src="assets/open386.svg" width="128" alt="Open386 icon">
+  
 # Open386 Emulator
 
 https://github.com/user-attachments/assets/60e7365f-372c-4a02-82b6-1c287745c61f
 
+<sub>Open386 demo of BASIC interpreter running next to the instruction trace, F-Bird and Space Invaders-style game. </sub>
+
+[![License: GPL v2](https://img.shields.io/badge/license-GPLv2-blue.svg)](LICENSE)
+![Language: C](https://img.shields.io/badge/language-C-00599C.svg?logo=c)
+![Platform: Linux](https://img.shields.io/badge/platform-linux-lightgrey.svg)
+![Status: WIP](https://img.shields.io/badge/status-work_in_progress-orange.svg)
+
+</div>
+
 Open386 is an Intel 386 emulator implemented in C. It includes an emulation of the Intel 386 processor, support for I/O devices, paging and segmentation. This emulator is designed to run the ICS-OS operating system.
+
 
 The goal is a faithful software model of the 80386 written in portable C11, wrapped in just enough PC-compatible hardware to boot the ICS-OS floppy image through GRUB Legacy to its interactive console. The CPU core is built on a model and feature-flag layer, so later IA-32 features (i486, Pentium) can be turned on without changing the core.
 
@@ -114,30 +127,6 @@ Each test binary is placed in `bin/tests/` and can also be run on its own.
 ```
 
 Tests for features from later milestones are reported as skipped until those milestones are implemented.
-
-## Project Structure
-
-```
-open386/
-├── src/
-│   ├── cpu/        80386 core: registers, decoder, instruction handlers, segmentation,
-│   │               paging, protection, interrupts, tasks, x87, debug registers
-│   ├── mem/        physical memory, ROM, MMIO regions, A20 gate
-│   ├── io/         I/O port bus
-│   ├── dev/        PIC 8259, PIT 8254, 8042 keyboard, DMA 8237, FDC 82077, VGA,
-│   │               CMOS/RTC, PC speaker, PCI, IDE, RTL8139
-│   ├── bios/       high-level emulated BIOS services
-│   ├── machine/    board wiring and the main run loop
-│   ├── debugger/   disassembler, monitor, tracer, GDB stub
-│   ├── ui/         display front ends (headless, terminal, SDL)
-│   ├── util/       configuration and logging
-│   └── main.c
-├── tests/
-│   ├── unit/       unit tests
-│   └── asm/        assembly micro-tests (planned)
-├── tools/          helper scripts (planned)
-└── Makefile
-```
 
 ## License
 
