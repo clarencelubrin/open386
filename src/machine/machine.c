@@ -6,6 +6,7 @@
  */
 #include "machine/machine.h"
 #include "ui/display.h"
+#include "debugger/trace.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -65,9 +66,24 @@ static void cmos_timer_fn(void *ctx, u64 now) {
     cmos_tick(&m->cmos, now);
     machine_arm_timer(m, m->cmos_timer, now + cmos_next_deadline(&m->cmos));
 }
+/* CPU hook: one trace line per instruction, after decode and before the handler runs */
+static void machine_trace_insn(void *ctx, const X86Insn *insn) {
+    Machine *m = ctx;
+    if(trace_enabled(m->trace, TRACE_CPU)) trace_instruction(m->trace, &m->cpu, insn);  // adds the registers when "regs" is on
+    else                                   trace_registers(m->trace, &m->cpu);          // "regs" alone
+}
 int machine_create(Machine *m, const Config *cfg) {
     memset(m, 0, sizeof *m);
     m->cfg = *cfg;
+
+    // Trace writer, only when -trace asked for something. No -trace-file means stderr
+    if(cfg->trace_mask) {
+        m->trace = calloc(1, sizeof(*m->trace));
+        if(!m->trace || trace_open(m->trace, cfg->trace_path, cfg->trace_mask) != 0) {
+            LOG(LOG_ERROR, LOGC_MACHINE, "cannot open trace file '%s'", cfg->trace_path ? cfg->trace_path : "(stderr)");
+            goto fail;
+        }
+    }
     m->core_hz = cfg->core_mhz ? cfg->core_mhz * 1000000 : MACHINE_DEFAULT_CORE_HZ;
     
     // Initialize memory and iobus
@@ -85,7 +101,9 @@ int machine_create(Machine *m, const Config *cfg) {
         .intr_ack   = machine_intr_ack,
         .halt       = machine_cpu_halted,
         .shutdown   = machine_request_shutdown,
-        .code_fetch_hook = machine_code_fetch_hook
+        .code_fetch_hook = machine_code_fetch_hook,
+        // Left NULL without -trace cpu/regs, so an untraced run only pays for the NULL test in cpu_step
+        .trace_insn = (cfg->trace_mask & (TRACE_CPU | TRACE_REGS)) ? machine_trace_insn : NULL
     };
     if(cpu_init(&m->cpu, model, &m->mem, &m->io, &hooks) != 0) goto fail;
 
@@ -160,6 +178,9 @@ int machine_create(Machine *m, const Config *cfg) {
     return 0;
 
     fail:
+        if(m->trace) trace_close(m->trace);
+        free(m->trace);
+        m->trace = NULL;
         mem_destroy(&m->mem); 
         return -1;
 }
@@ -170,6 +191,9 @@ void machine_destroy(Machine *m) {
     fdc_detach_image(&m->fdc, 0);   // closes the image file
     fdc_detach_image(&m->fdc, 1);
     mem_destroy(&m->mem);           // frees RAM
+    if(m->trace) trace_close(m->trace);     // flushes and closes the trace file
+    free(m->trace);
+    m->trace = NULL;
 }
 void machine_reset(Machine *m) {
     cpu_reset(&m->cpu);
@@ -287,6 +311,9 @@ void machine_set_a20(void *ctx, bool enabled) {
 bool machine_code_fetch_hook(void *ctx, u32 phys_eip) {
     Machine *m = (Machine *) ctx;
     if(!bios_is_entry_point(&m->bios, phys_eip)) return false;
+    // The trap replaces a whole BIOS routine, so no instruction line is written for it
+    if(trace_enabled(m->trace, TRACE_BIOS))
+        trace_event(m->trace, &m->cpu, "BIOS trap at %05Xh AX=%04X", phys_eip, m->cpu.gpr[REG_EAX] & 0xFFFF);
     bios_trap(&m->bios, phys_eip);
     return true;
 }

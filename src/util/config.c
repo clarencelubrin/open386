@@ -40,29 +40,23 @@ static bool parse_u64(const char *s, u64 *out) {
 }
 
 static int parse_trace_mask(const char *list, u32 *mask) {
-    static const struct { const char *name; u32 bit; } names[] = {
-        { "cpu",  TRACE_CPU  }, { "regs", TRACE_REGS }, { "int",  TRACE_INT  },
-        { "io",   TRACE_IO   }, { "pf",   TRACE_PF   }, { "task", TRACE_TASK },
-        { "bios", TRACE_BIOS }, { "dev",  TRACE_DEV  }, { "mode", TRACE_MODE },
-    };
+    // The category names live in debugger/trace.c. Each name is checked alone so an unknown one is reported
     const char *p = list;
     while (*p) {
         const char *q = strchr(p, ',');
         size_t n = q ? (size_t)(q - p) : strlen(p);
-        size_t i;
-        if (n == 3 && !strncmp(p, "all", 3)) {
-            *mask = ~0u;
-        } else {
-            for (i = 0; i < sizeof names / sizeof names[0]; i++)
-                if (strlen(names[i].name) == n && !strncmp(p, names[i].name, n)) {
-                    *mask |= names[i].bit;
-                    break;
-                }
-            if (i == sizeof names / sizeof names[0]) {
-                fprintf(stderr, "open386: unknown trace category '%.*s'\n", (int)n, p);
-                return -1;
-            }
+        char name[16];
+        u32 bits = 0;
+        if (n < sizeof name) {
+            memcpy(name, p, n);
+            name[n] = '\0';
+            bits = trace_parse_mask(name);
         }
+        if (bits == 0) {
+            fprintf(stderr, "open386: unknown trace category '%.*s'\n", (int)n, p);
+            return -1;
+        }
+        *mask |= bits;
         if (!q) break;
         p = q + 1;
     }

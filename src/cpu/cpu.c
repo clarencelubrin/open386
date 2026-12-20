@@ -117,6 +117,8 @@ u32 cpu_step(CPU *cpu) {
             // Decode the instruction at CS:EIP
             // It implicitly increments eip via cpu_fetch8/16/32
             decode_instruction(cpu, &cpu->cur);
+            // Trace line, while the registers still hold the state the instruction starts from
+            if(cpu->hooks.trace_insn) cpu->hooks.trace_insn(cpu->hooks.ctx, &cpu->cur);
             // Execute handler
             exec_instruction(cpu, &cpu->cur);
         }

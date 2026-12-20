@@ -91,6 +91,7 @@ typedef struct cpu_hooks {
     void (*halt)(void *ctx);                           // HLT entered
     void (*shutdown)(void *ctx);                       // triple fault / shutdown cycle
     bool (*code_fetch_hook)(void *ctx, u32 phys_eip);  // HLE BIOS entry-point trap (PLAN.md §6.3)
+    void (*trace_insn)(void *ctx, const X86Insn *insn); // instruction decoded, handler not run yet. NULL = no trace
 } CPUHooks;
 
 typedef struct memory PhysicalMemory;

@@ -52,7 +52,6 @@ enum operand_kind {
 };
 
 typedef struct operand {
-    char str[32];   // decompiled text, longest is "DWORD [EAX+EAX*8-0x80000000]" (28 + NUL)
     enum operand_kind kind;
     u8  size;     // bytes
     u8  reg;
