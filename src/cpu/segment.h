@@ -19,7 +19,7 @@
 #define SEL_RPL(s)          ((u8)((s) & SEL_RPL_MASK))
 #define SEL_IS_NULL(s)      (((s) & 0xFFFCu) == 0)
 
-/* Raw 8-byte descriptor as stored in memory. */
+/* Raw 8-byte descriptor as stored in memory. Little-endian */
 typedef struct descriptor_raw {
     u32 lo;         // bytes 0-3: limit 15:0, base 15:0
     u32 hi;         // bytes 4-7: base 23:16, access, limit 19:16 + flags, base 31:24
