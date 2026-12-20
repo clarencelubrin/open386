@@ -84,32 +84,6 @@
  *      > Interrupt gates
  *      > Trap gates
  * 
- * 80836 IDT Gate Descriptors
- * 
- *                          80836 Task Gate
- * 31               23              15               7               0
- * [           (Not Used)           |P|DPL |  TYPE   |  (Not Used)   ]
- * [                                | |    |0|0|1|0|1|               ]
- *
- * [            SELECTOR            |            (Not Used)          ]
- *               15..0                             15..0
- * 
- *                        80836 Interrupt Gate
- * 31               23              15               7               0
- * [             OFFSET             |P|DPL |  TYPE   |   |(Not Used) ]
- * [                                | |    |0|1|1|1|0|000|           ]
- *               31..16
- * [            SELECTOR            |             OFFSET             ]
- *               15..0                             15..0
- * 
- *                          80836 Trap Gate
- * 31               23              15               7               0
- * [             OFFSET             |P|DPL |  TYPE   |   |(Not Used) ]
- * [                                | |    |0|1|1|1|1|000|           ]
- *               31..16
- * [            SELECTOR            |             OFFSET             ]
- *               15..0                             15..0
- * 
  * Interrupt Task and Interrupt Procedures
  * - Interrupt or exception can call an interrupt handler that is either a procedure or a task
  * - When responding, the processor uses the interrupt or exception identify to index a descriptor in the IDT

@@ -8,6 +8,10 @@
 #include "mem/memory.h"
 #include "cpu/memaccess.h"
 
+u32 cpu_fetch(CPU *cpu, u8 seg, u32 offset, u8 size) {
+ u32 linear = cpu_logical_to_linear(cpu, seg, offset, size, ACCESS_EXEC);
+    return cpu_linear_read(cpu, linear, size, cpu_is_user_mode(cpu), ACCESS_EXEC);
+}
 u32 cpu_read(CPU *cpu, u8 seg, u32 offset, u8 size) {
     u32 linear = cpu_logical_to_linear(cpu, seg, offset, size, ACCESS_READ);
     return cpu_linear_read(cpu, linear, size, cpu_is_user_mode(cpu), ACCESS_READ);
@@ -33,17 +37,17 @@ void cpu_check_access(CPU *cpu, u8 seg, u32 offset, u32 len, enum mem_access acc
     O386_STUB_TODO(M1);
 }
 u8 cpu_fetch8(CPU *cpu) {
-    u32 value = cpu_read(cpu, SEG_CS, cpu->eip, SIZE_BYTE);
+    u32 value = cpu_fetch(cpu, SEG_CS, cpu->eip, SIZE_BYTE);
     (cpu->eip) += SIZE_BYTE;
     return value;
 }
 u16 cpu_fetch16(CPU *cpu) {
-    u32 value = cpu_read(cpu, SEG_CS, cpu->eip, SIZE_WORD);
+    u32 value = cpu_fetch(cpu, SEG_CS, cpu->eip, SIZE_WORD);
     (cpu->eip) += SIZE_WORD;
     return value;
 }
 u32 cpu_fetch32(CPU *cpu) {
-    u32 value = cpu_read(cpu, SEG_CS, cpu->eip, SIZE_DWORD);
+    u32 value = cpu_fetch(cpu, SEG_CS, cpu->eip, SIZE_DWORD);
     (cpu->eip) += SIZE_DWORD;
     return value;
 }

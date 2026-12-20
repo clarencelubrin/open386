@@ -11,29 +11,29 @@
 #include "cpu/regs.h"
 
 /* Selector fields. */
-#define SEL_RPL_MASK   0x0003u
-#define SEL_TI         0x0004u /* 1 = LDT */
-#define SEL_INDEX_MASK 0xFFF8u
-#define SEL_INDEX(s)   ((u16)(s) >> 3)
-#define SEL_IS_LDT(s)  (((s) & SEL_TI) != 0)
-#define SEL_RPL(s)     ((u8)((s) & SEL_RPL_MASK))
-#define SEL_IS_NULL(s) (((s) & 0xFFFCu) == 0)
+#define SEL_RPL_MASK        0x0003u
+#define SEL_TI              0x0004u         // 1 = LDT
+#define SEL_INDEX_MASK      0xFFF8u
+#define SEL_INDEX(s)        ((u16)(s) >> 3)
+#define SEL_IS_LDT(s)       (((s) & SEL_TI) != 0)
+#define SEL_RPL(s)          ((u8)((s) & SEL_RPL_MASK))
+#define SEL_IS_NULL(s)      (((s) & 0xFFFCu) == 0)
 
-/* Raw 8-byte descriptor as stored in memory. */
+/* Raw 8-byte descriptor as stored in memory. Little-endian */
 typedef struct descriptor_raw {
-    u32 lo; // bytes 0-3: limit 15:0, base 15:0
-    u32 hi; // bytes 4-7: base 23:16, access, limit 19:16 + flags, base 31:24
+    u32 lo;         // bytes 0-3: limit 15:0, base 15:0
+    u32 hi;         // bytes 4-7: base 23:16, access, limit 19:16 + flags, base 31:24
 } DescriptorRaw;
 
 /* Access-rights byte (byte 5) bits. */
 #define DESC_ACCESS_P       0x80u
 #define DESC_ACCESS_DPL(a)  (((a) >> 5) & 3u)
-#define DESC_ACCESS_S       0x10u /* 1 = code/data, 0 = system */
+#define DESC_ACCESS_S       0x10u           // 1 = code/data, 0 = system
 #define DESC_ACCESS_TYPE(a) ((a) & 0x0Fu)
 /* Flags nibble (byte 6 bits 7:4). */
 #define DESC_FLAG_G         0x8u
-#define DESC_FLAG_DB        0x4u /* D (code) / B (stack, expand-down) */
-#define DESC_FLAG_RSVD      0x2u /* bit 21 of hi dword: must be 0 on the 386 */
+#define DESC_FLAG_DB        0x4u            // D (code) / B (stack, expand-down)
+#define DESC_FLAG_RSVD      0x2u            // bit 21 of hi dword: must be 0 on the 386
 #define DESC_FLAG_AVL       0x1u
 
 /* Code/data type bits (S = 1). */
@@ -63,7 +63,7 @@ enum desc_sys_type {
     DESC_SYS_INTGATE32   = 14,
     DESC_SYS_TRAPGATE32  = 15
 };
-#define DESC_TSS_BUSY_BIT 0x2u /* type bit 1 distinguishes available (9) from busy (B) TSS */
+#define DESC_TSS_BUSY_BIT 0x2u  // type bit 1 distinguishes available (9) from busy (B) TSS
 
 /* Decoded segment (code/data/LDT/TSS) descriptor. */
 typedef struct segment_descriptor {
@@ -98,11 +98,12 @@ void descriptor_parse(const DescriptorRaw *raw, SegmentDescriptor *out);
 void gate_parse(const DescriptorRaw *raw, GateDescriptor *out);
 void descriptor_pack(const SegmentDescriptor *desc, DescriptorRaw *out);
 
-/* Fetch the descriptor for `selector` from the GDT or current LDT. Checks the table limit and raises
- * `fault_vector` with `fault_error_code` when out of range. Returns the linear address of the entry for
- * later Accessed/Busy updates. */
-u32 descriptor_fetch(CPU *cpu, u16 selector, DescriptorRaw *out, u8 fault_vector,
-                      u32 fault_error_code);
+/* 
+ * Fetch the descriptor for selector from the GDT or current LDT. Checks the table limit and raises
+ * fault_vector with fault_error_code when out of range. Returns the linear address of the entry for
+ * later Accessed/Busy updates. 
+ */
+u32 descriptor_fetch(CPU *cpu, u16 selector, DescriptorRaw *out, u8 fault_vector, u32 fault_error_code);
 bool descriptor_in_table_limit(const CPU *cpu, u16 selector);
 /* Locked read-modify-write of the Accessed bit (always performed on the 386). */
 void descriptor_set_accessed(CPU *cpu, u32 desc_linear_addr);
@@ -120,7 +121,7 @@ void segment_cache_init_real_mode(SegCache *cache, u16 selector);
 void segment_invalidate_for_cpl(CPU *cpu, u8 new_cpl);
 
 void ldtr_load(CPU *cpu, u16 selector);
-void tr_load(CPU *cpu, u16 selector);   /* marks the TSS busy */
+void tr_load(CPU *cpu, u16 selector);   // marks the TSS busy
 
 bool desc_is_code(const SegmentDescriptor *d);
 bool desc_is_data(const SegmentDescriptor *d);
@@ -133,4 +134,4 @@ bool desc_is_tss(const SegmentDescriptor *d);
 bool desc_is_gate(const SegmentDescriptor *d);
 const char *desc_type_name(const SegmentDescriptor *d);
 
-#endif /* open386_CPU_SEGMENT_H */
+#endif  // open386_CPU_SEGMENT_H

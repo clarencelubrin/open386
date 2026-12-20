@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /********************************************** Segmentation ********************************************
- * @file seg.c
+ * @file segment.c
  * @author Lubrin, Clarence, U.
  * @details Implements the seg-cache loading extension point and logical to linear address translation.
  * 
@@ -41,7 +41,7 @@
  * 
  * (A) Accessed     - set automatically by CPU when accessed
  * (AVL) Available for use by systems programmers
- * (B) Big          - 0=16-bit stack, use the 16-bit SP register; 
+ * (B) Big          - 0=16-bit mode, use the 16-bit SP register; 
  *                    1=32-bit mode, use the 32-bit ESP register
  * (C) Conforming   - 0=Non-comforming
  *                    1=Conforming (may execute at a privilege level equal to or more privileged than DPL)
@@ -51,25 +51,147 @@
  * (E) Expand-down  - 0=expand up (normal data); 
  *                    1=expand down (run only at privilege level of DPL unless transferred via a call gate);
  * (G) Granularity  - 0=limit is interpreted in units of one byte; 
- *                    1=limit is interpreted in units of 4 Kilobytes
+ *                    1=limit is interpreted in units of 4 KB
  * (P) Segment Present
  * (R) Readable     - 0=Execute-only;   1=Read and executable
  * (W) Writable     - 0=Read-only data; 1=RW-data
+ * 
+ * 80836 Gate Descriptors
+ *                          80836 Task Gate
+ * 31               23              15               7               0
+ * [           (Not Used)           |P|DPL |  TYPE   |  (Not Used)   ]
+ * [                                | |    |0|0|1|0|1|               ]
+ *
+ * [            SELECTOR            |            (Not Used)          ]
+ *               15..0                             15..0
+ * 
+ *                        80836 Interrupt Gate
+ * 31               23              15               7               0
+ * [             OFFSET             |P|DPL |  TYPE   |   |(Not Used) ]
+ * [                                | |    |0|1|1|1|0|000|           ]
+ *               31..16
+ * [            SELECTOR            |             OFFSET             ]
+ *               15..0                             15..0
+ * 
+ *                          80836 Trap Gate
+ * 31               23              15               7               0
+ * [             OFFSET             |P|DPL |  TYPE   |   |(Not Used) ]
+ * [                                | |    |0|1|1|1|1|000|           ]
+ *               31..16
+ * [            SELECTOR            |             OFFSET             ]
+ *               15..0                             15..0
+ * 
+*                          80836 Call Gate
+ * 31               23              15               7               0
+ * [             OFFSET             |P|DPL |  TYPE   |   |   DWORD   ]
+ * [                                | |    |0|1|1|0|0|000|   COUNT   ]
+ *               31..16
+ * [            SELECTOR            |             OFFSET             ]
+ *               15..0                             15..0
+ * 
  */
 #include "cpu/cpu.h"
 #include "cpu/segment.h"
 
+static const char *const system_names[16] = {
+    [DESC_SYS_RESERVED0]   = "Reserved",
+    [DESC_SYS_TSS16_AVAIL] = "16-bit TSS (Available)",
+    [DESC_SYS_LDT]         = "LDT",
+    [DESC_SYS_TSS16_BUSY]  = "16-bit TSS (Busy)",
+    [DESC_SYS_CALLGATE16]  = "16-bit Call Gate",
+    [DESC_SYS_TASKGATE]    = "Task Gate",
+    [DESC_SYS_INTGATE16]   = "16-bit Interrupt Gate",
+    [DESC_SYS_TRAPGATE16]  = "16-bit Trap Gate",
+    [DESC_SYS_RESERVED8]   = "Reserved",
+    [DESC_SYS_TSS32_AVAIL] = "32-bit TSS (Available)",
+    [DESC_SYS_RESERVED10]  = "Reserved",
+    [DESC_SYS_TSS32_BUSY]  = "32-bit TSS (Busy)",
+    [DESC_SYS_CALLGATE32]  = "32-bit Call Gate",
+    [DESC_SYS_RESERVED13]  = "Reserved",
+    [DESC_SYS_INTGATE32]   = "32-bit Interrupt Gate",
+    [DESC_SYS_TRAPGATE32]  = "32-bit Trap Gate",
+};
+
+/* Parse the descriptor from the low and high DWORD bytes to segment descriptor struct */
 void descriptor_parse(const DescriptorRaw *raw, SegmentDescriptor *out) {
-    O386_STUB_TODO(M2);
+    // Parse limit
+    u32 lim_hi  = raw->hi & 0x000F0000;
+    u16 lim_low = raw->lo & 0xFFFF;
+    out->limit  = lim_hi | lim_low;
+    out->limit_raw = lim_hi | lim_low;
+    
+    // Parse base
+    u32 base_hi  = (raw->hi & 0xFF000000);
+    u32 base_mid = (raw->hi & 0xFF) << 16;
+    u16 base_lo  = (raw->lo >> 16) & 0xFFFF;
+    out->base    = base_hi | base_mid | base_lo;
+    
+    out->type = (raw->hi >> 8) & 0xF;
+    out->s    = (raw->hi >> 12) & 1u;
+    out->dpl  = (raw->hi >> 13) & 0x3;
+    out->present = (raw->hi >> 15) & 1u;
+    out->avl  = (raw->hi >> 20) & 1u;
+    out->db   = (raw->hi >> 22) & 1u;
+    out->granularity = (raw->hi >> 23) & 1u;
+    out->reserved_set = (raw->hi >> 21) & 1u;
+
+    // Convert the limit to byte granular if granularity is set to 1
+    // If set, convert from units of 4KB to units of 1 bytes
+    if(out->granularity) 
+        out->limit = (out->limit << 12) | 0xFFF;
 }
+/* Parse the gate descriptor from the low and high DWORD bytes to gate descriptor struct */
 void gate_parse(const DescriptorRaw *raw, GateDescriptor *out) {
-    O386_STUB_TODO(M2);
+    // Parse the common gate descriptor entries among gate types
+    out->selector = (raw->lo >> 16) & 0xFFFF;
+    out->present  = (raw->hi >> 15) & 1u;
+    out->type = (raw->hi >> 8)  & 0xF;
+    out->dpl  = (raw->hi >> 13) & 3;
+    out->offset = 0;
+    out->param_count = 0;
+
+    // Task gate does not have an offset
+    if(out->type != DESC_SYS_TASKGATE) {
+        out->offset = raw->lo & 0xFFFF;
+        // Type bit 3 marks the 32-bit gates
+        // 286 gates have a 16-bit offset
+        if(out->type & 0x8)
+            out->offset |= raw->hi & 0xFFFF0000;
+    }
+
+    // For call gates, decode the 5-bit parameter count (dwords for 32-bit, words for 16-bit)
+    if(out->type == DESC_SYS_CALLGATE16 || out->type == DESC_SYS_CALLGATE32)
+        out->param_count = raw->hi & 0x1F;
 }
+/* Convert/pack segment descriptor struct to low and high DWORD bytes of descriptor */
 void descriptor_pack(const SegmentDescriptor *desc, DescriptorRaw *out) {
-    O386_STUB_TODO(M2);
+    // Convert limit to high (4-bits) and low bytes (16-bits)
+    u32 lim_hi  = desc->limit_raw & 0xF0000;
+    u32 lim_low = desc->limit_raw & 0x0FFFF;
+
+    // Convert base to high, mid, and low
+    u32 base_hi  = (desc->base & 0xFF000000);
+    u32 base_mid = (desc->base >> 16) & 0xFF;
+    u32 base_low = (desc->base & 0xFFFF) << 16;
+    
+    // Convert data bits
+    u32 type = (desc->type << 8);
+    u32 s    = (desc->s << 12);
+    u32 dpl  = (desc->dpl << 13);
+    u32 present = (desc->present << 15);
+    u32 avl  = (desc->avl << 20);
+    u32 db   = (desc->db << 22);
+    u32 granularity = (desc->granularity << 23);
+    u32 reserved_set = (desc->reserved_set << 21);
+    // Pack it into low and high DWORD bytes
+    out->lo = base_low | lim_low;
+    out->hi = base_hi | granularity | reserved_set | db | avl | lim_hi | 
+              present | dpl | s | type | base_mid; 
 }
-u32 descriptor_fetch(CPU *cpu, u16 selector, DescriptorRaw *out, u8 fault_vector,
-                      u32 fault_error_code) { O386_STUB_TODO(M2); return 0; }
+u32 descriptor_fetch(CPU *cpu, u16 selector, DescriptorRaw *out, u8 fault_vector, u32 fault_error_code) { 
+    O386_STUB_TODO(M2); 
+    return 0; 
+}
 bool descriptor_in_table_limit(const CPU *cpu, u16 selector) {
     O386_STUB_TODO(M2);
     return false;
@@ -108,42 +230,40 @@ void tr_load(CPU *cpu, u16 selector) {
     O386_STUB_TODO(M3);
 }
 bool desc_is_code(const SegmentDescriptor *d) {
-    O386_STUB_TODO(M2);
-    return false;
+    return (d->type & DESC_TYPE_CODE) && d->s;
 }
 bool desc_is_data(const SegmentDescriptor *d) {
-    O386_STUB_TODO(M2);
-    return false;
+    return !(d->type & DESC_TYPE_CODE) && d->s;
 }
 bool desc_is_system(const SegmentDescriptor *d) {
-    O386_STUB_TODO(M2);
-    return false;
+    return !d->s;
 }
 bool desc_is_writable_data(const SegmentDescriptor *d) {
-    O386_STUB_TODO(M2);
-    return false;
+    return desc_is_data(d) && (d->type & DESC_TYPE_DATA_WRITABLE);
 }
 bool desc_is_readable_code(const SegmentDescriptor *d) {
-    O386_STUB_TODO(M2);
-    return false;
+    return desc_is_code(d) && (d->type & DESC_TYPE_CODE_READABLE);
 }
 bool desc_is_conforming_code(const SegmentDescriptor *d) {
-    O386_STUB_TODO(M2);
-    return false;
+    return desc_is_code(d) && (d->type & DESC_TYPE_CODE_CONFORMING);
 }
 bool desc_is_expand_down(const SegmentDescriptor *d) {
-    O386_STUB_TODO(M2);
-    return false;
+    return desc_is_data(d) && (d->type & DESC_TYPE_DATA_EXPAND_DOWN);
 }
 bool desc_is_tss(const SegmentDescriptor *d) {
-    O386_STUB_TODO(M3);
-    return false;
+    if(d->s)
+        return false;           // code/data, not a system descriptor
+    return (d->type & 5) == 1;  // bit 0 set, bit 2 clear
 }
 bool desc_is_gate(const SegmentDescriptor *d) {
-    O386_STUB_TODO(M2);
-    return false;
+    if(d->s || d->type == DESC_SYS_RESERVED13) 
+        return false;
+    return (d->type & 4) != 0;
 }
 const char *desc_type_name(const SegmentDescriptor *d) {
-    O386_STUB_TODO(M2);
-    return "";
+    if(!d->s)
+        return system_names[d->type];   // static table of 16 strings, indexed by the table above
+    if(desc_is_code(d))
+        return "Code Segment";
+    return "Data Segment";
 }
