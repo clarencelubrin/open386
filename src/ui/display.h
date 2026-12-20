@@ -66,7 +66,7 @@ int display_create(Display *d, enum display_kind kind, const Config *cfg);
 void display_destroy(Display *d);
 void display_render(Display *d, const VGA *vga);
 bool display_poll(Display *d, KBD8042 *kbd);
-/* Host key (ASCII code or enum display_key) → scan code set 1 bytes; returns the count, 0 unknown, -1 too small. */
+/* Host key (ASCII code or enum display_key) -> scan code set 1 bytes; returns the count, 0 unknown, -1 too small. */
 int display_key_to_scancode(int host_key, bool pressed, u8 *out, size_t out_len);
 
 #endif /* open386_UI_DISPLAY_H */

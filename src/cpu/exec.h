@@ -192,7 +192,7 @@ void op_int_n(CPU *, X86Insn *);
 void op_int3(CPU *, X86Insn *);       /* one-byte CCh */
 void op_into(CPU *, X86Insn *);
 void op_iret(CPU *, X86Insn *);
-void op_bound(CPU *, X86Insn *);      /* → #BR */
+void op_bound(CPU *, X86Insn *);      /* -> #BR */
 
 /* ---- exec_string.c — string operations ---- */
 void op_movs(CPU *, X86Insn *);

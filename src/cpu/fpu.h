@@ -66,7 +66,7 @@ typedef struct x87_state {
     u32 fdp;                // last data operand offset
     u16 fds;                // last data operand selector
     u16 last_opcode;        // 11 bits
-    bool error_pending;     // unmasked exception awaiting the next ESC/WAIT → #MF
+    bool error_pending;     // unmasked exception awaiting the next ESC/WAIT -> #MF
 } X87State;
 
 /* Memory image formats for FSTENV/FLDENV/FNSAVE/FRSTOR. */

@@ -53,7 +53,7 @@
     MOV AL, 0x15
     SUB AL, 0x27                ; 0xEE, CF = 1 (borrow)
     DAS
-    CHECK(AX, 0x0088)           ; 15 - 27 = -12 → 88 with borrow
+    CHECK(AX, 0x0088)           ; 15 - 27 = -12 -> 88 with borrow
     CHECK_BRANCH(JS, 1)
     CHECK_CF(1)
     MOV AL, 0x50
@@ -92,7 +92,7 @@
     MOV AX, 0x0035              ; '5'
     SUB AL, 0x37                ; - '7' = 0xFE
     AAS
-    CHECK(AX, 0xFF08)           ; 5 - 7 = -2 → 8 with borrow, AH = 0xFF
+    CHECK(AX, 0xFF08)           ; 5 - 7 = -2 -> 8 with borrow, AH = 0xFF
     CHECK_CF(1)
 ; ======== AAM TEST CASE =========
     MOV AX, 0x003F              ; 63

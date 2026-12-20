@@ -29,7 +29,7 @@ enum tss32_offset {
     TSS32_TRAP = 100,      // bit 0 = T (debug trap on task switch)
     TSS32_IOMAP_BASE = 102,
     TSS32_SIZE = 104,
-    TSS32_MIN_LIMIT = 103  // limit < 103 → #TS
+    TSS32_MIN_LIMIT = 103  // limit < 103 -> #TS
 };
 
 /* Byte offsets inside a 16-bit (80286) TSS. */
@@ -74,10 +74,10 @@ typedef struct tss16 {
 
 /* What triggered the switch — decides privilege checks and busy/NT/back-link handling. */
 enum task_switch_reason {
-    TASK_SWITCH_JMP = 0,  // old TSS → available, no link
+    TASK_SWITCH_JMP = 0,  // old TSS -> available, no link
     TASK_SWITCH_CALL,     // old stays busy, NT=1, back link = old TR
     TASK_SWITCH_INT,      // interrupt/exception through a task gate: like CALL
-    TASK_SWITCH_IRET      // NT=1 return: old → available, new must be busy
+    TASK_SWITCH_IRET      // NT=1 return: old -> available, new must be busy
 };
 
 typedef struct cpu CPU;

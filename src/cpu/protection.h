@@ -14,7 +14,7 @@ typedef struct cpu CPU;
 
 /* Data-segment access rule: max(CPL, RPL) <= DPL (conforming code: no check). */
 bool prot_data_access_allowed(const CPU *cpu, const SegmentDescriptor *d, u8 rpl);
-/* Privileged instruction at CPL != 0 → #GP(0). */
+/* Privileged instruction at CPL != 0 -> #GP(0). */
 void prot_require_cpl0(CPU *cpu);
 /* IOPL check for CLI/STI/IN/OUT…: protected mode requires CPL <= IOPL; V86 uses the IOPB for I/O. */
 bool prot_iopl_permits(const CPU *cpu);

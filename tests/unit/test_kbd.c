@@ -500,9 +500,9 @@ TEST_CASE(mouse_status_after_reset) {
 }
 TEST_CASE(mouse_status_reports_mode_bits) {
     fresh();
-    mouse(0xF4); rd();   // enabled  → bit 5
-    mouse(0xE7); rd();   // 2:1      → bit 4
-    mouse(0xF0); rd();   // remote   → bit 6
+    mouse(0xF4); rd();   // enabled  -> bit 5
+    mouse(0xE7); rd();   // 2:1      -> bit 4
+    mouse(0xF0); rd();   // remote   -> bit 6
     mouse(0xE9);
     TEST_ASSERT_EQ_U32(rd(), 0xFA);
     TEST_ASSERT_EQ_U32(rd(), 0x70);
@@ -556,7 +556,7 @@ TEST_CASE(packet_has_sync_bit_and_flips_y) {
 TEST_CASE(negative_deltas_set_the_ninth_bit) {
     fresh();
     mouse(0xF4); rd();
-    // Host: left 1, down 2 → PS/2 dx = -1, dy = -2
+    // Host: left 1, down 2 -> PS/2 dx = -1, dy = -2
     kbd_mouse_event(&kbd, -1, 2, 0);
     TEST_ASSERT_EQ_U32(rd(), 0x38);      // sync | X sign | Y sign
     TEST_ASSERT_EQ_U32(rd(), 0xFF);
@@ -565,7 +565,7 @@ TEST_CASE(negative_deltas_set_the_ninth_bit) {
 TEST_CASE(large_deltas_clamp_and_flag_overflow) {
     fresh();
     mouse(0xF4); rd();
-    // X too far right, Y too far up (host -300 → PS/2 +300)
+    // X too far right, Y too far up (host -300 -> PS/2 +300)
     kbd_mouse_event(&kbd, 300, -300, 0);
     TEST_ASSERT_EQ_U32(rd(), 0xC8);      // sync | X overflow | Y overflow
     TEST_ASSERT_EQ_U32(rd(), 0xFF);      // +255

@@ -30,7 +30,7 @@
 #define FDC_MSR_DRV0_BUSY       (1u << 0)
 #define FDC_MSR_CB              (1u << 4)    // command busy
 #define FDC_MSR_NDMA            (1u << 5)
-#define FDC_MSR_DIO             (1u << 6)    // 1 = FIFO → CPU
+#define FDC_MSR_DIO             (1u << 6)    // 1 = FIFO -> CPU
 #define FDC_MSR_RQM             (1u << 7)
 
 /* Digital output register bits. */

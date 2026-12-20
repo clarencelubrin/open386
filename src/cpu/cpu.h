@@ -87,7 +87,7 @@ typedef struct desc_table_reg {
 /* Callbacks the machine installs so the CPU never includes device headers. */
 typedef struct cpu_hooks {
     void *ctx;
-    u8   (*intr_ack)(void *ctx);                       // interrupt-acknowledge cycle → vector from the 8259A
+    u8   (*intr_ack)(void *ctx);                       // interrupt-acknowledge cycle -> vector from the 8259A
     void (*halt)(void *ctx);                           // HLT entered
     void (*shutdown)(void *ctx);                       // triple fault / shutdown cycle
     bool (*code_fetch_hook)(void *ctx, u32 phys_eip);  // HLE BIOS entry-point trap (PLAN.md §6.3)

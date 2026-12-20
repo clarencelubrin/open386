@@ -25,8 +25,8 @@
 
 enum dma_transfer_type {
     DMA_XFER_VERIFY = 0,
-    DMA_XFER_WRITE  = 1, // I/O → memory
-    DMA_XFER_READ   = 2, // memory → I/O
+    DMA_XFER_WRITE  = 1, // I/O -> memory
+    DMA_XFER_READ   = 2, // memory -> I/O
     DMA_XFER_INVALID = 3
 };
 
@@ -68,7 +68,7 @@ void dma_io_write(void *ctx, u16 port, u8 size, u32 value);
 bool dma_channel_active(const DMA8237 *dma, u8 channel);
 u32 dma_physical_address(const DMA8237 *dma, u8 channel);
 u32 dma_remaining_bytes(const DMA8237 *dma, u8 channel);
-/* Device→memory and memory→device transfers; return bytes moved, set terminal count when exhausted. */
+/* Device->memory and memory->device transfers; return bytes moved, set terminal count when exhausted. */
 u32 dma_write_memory(DMA8237 *dma, u8 channel, const u8 *src, u32 len);
 u32 dma_read_memory(DMA8237 *dma, u8 channel, u8 *dst, u32 len);
 
