@@ -1,8 +1,11 @@
 <div align="center">
-<img src="assets/open386.svg" width="128" alt="Open386 icon">
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/open386-logo-dark.svg">
+    <img src="assets/open386-logo-light.svg" alt="Open386" height="72">
+  </picture>
+</p>  
   
-# Open386 Emulator
-
 https://github.com/user-attachments/assets/60e7365f-372c-4a02-82b6-1c287745c61f
 
 <sub>Open386 demo of BASIC interpreter running next to the instruction trace, F-Bird and Space Invaders-style game. </sub>
