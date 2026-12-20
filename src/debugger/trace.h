@@ -40,6 +40,6 @@ void trace_instruction(Trace *t, const CPU *cpu, const X86Insn *insn);
 void trace_registers(Trace *t, const CPU *cpu);
 void trace_event(Trace *t, const CPU *cpu, const char *fmt, ...);
 void trace_io(Trace *t, bool is_write, u16 port, u8 size, u32 value);
-u32 trace_parse_mask(const char *spec); /* "cpu,int,io" → bits */
+u32 trace_parse_mask(const char *spec); /* "cpu,int,io" -> bits */
 
 #endif /* open386_DEBUGGER_TRACE_H */

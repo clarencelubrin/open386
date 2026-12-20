@@ -33,8 +33,8 @@ Open386 is in early development. The emulator builds and parses its command line
 | Milestone | Scope | Status |
 |---|---|---|
 | M0 | Scaffolding: repository layout, headers, stubs, build, unit-test harness | Done |
-| M1 | Real-mode core: decoder, instruction handlers, memory, port I/O, BIOS, VGA text, PIC/PIT/8042/CMOS | In progress |
-| M2 | Protected mode: descriptors, GDT/LDT/IDT, privilege checks, gates, mode switching | Planned |
+| M1 | Real-mode core: decoder, instruction handlers, memory, port I/O, BIOS, VGA text, PIC/PIT/8042/CMOS | Done |
+| M2 | Protected mode: descriptors, GDT/LDT/IDT, privilege checks, gates, mode switching | In progress |
 | M3 | ICS-OS boots: paging and TLB, task switching, ring 3, x87 interface | Planned |
 | M4 | Interactive ICS-OS: keyboard, mouse, DMA, floppy controller | Planned |
 | M5 | Complete 80386: virtual-8086 mode, every remaining opcode, VGA graphics | Planned |

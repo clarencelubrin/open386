@@ -55,7 +55,7 @@ typedef struct pic_pair {
 void pic_init(PICPair *pic, void (*intr_out)(void *ctx, bool level), void *ctx);
 void pic_reset(PICPair *pic);
 void pic_set_irq(PICPair *pic, u8 irq, bool level);   /* 0-15 */
-u8 pic_acknowledge(PICPair *pic);                    /* INTA: returns vector, moves IRR→ISR; spurious IRQ7/15 */
+u8 pic_acknowledge(PICPair *pic);                    /* INTA: returns vector, moves IRR->ISR; spurious IRQ7/15 */
 bool pic_has_pending(const PICPair *pic);
 u32 pic_io_read(void *ctx, u16 port, u8 size);
 void pic_io_write(void *ctx, u16 port, u8 size, u32 value);

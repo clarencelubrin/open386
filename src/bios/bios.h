@@ -167,7 +167,7 @@ void bios_int16_keyboard(BIOS *bios, CPU *cpu);
 void bios_int19_bootstrap(BIOS *bios, CPU *cpu);
 void bios_int1a_time(BIOS *bios, CPU *cpu);
 void bios_irq0_timer(BIOS *bios, CPU *cpu);      /* BDA tick count, floppy motor timeout */
-void bios_irq1_keyboard(BIOS *bios, CPU *cpu);   /* scan code → BDA keyboard buffer */
+void bios_irq1_keyboard(BIOS *bios, CPU *cpu);   /* scan code -> BDA keyboard buffer */
 void bios_irq6_floppy(BIOS *bios, CPU *cpu);
 void bios_unhandled(BIOS *bios, CPU *cpu, u8 vector);
 

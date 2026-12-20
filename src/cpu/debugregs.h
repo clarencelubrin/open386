@@ -15,7 +15,7 @@
 #define DR7_LE            (1u << 8)
 #define DR7_GE            (1u << 9)
 #define DR7_RSVD_ONE      (1u << 10)  /* always reads 1 */
-#define DR7_GD            (1u << 13)  /* general detect: MOV DRn → #DB with DR6.BD */
+#define DR7_GD            (1u << 13)  /* general detect: MOV DRn -> #DB with DR6.BD */
 #define DR7_RW_SHIFT(n)   (16 + (n) * 4)
 #define DR7_LEN_SHIFT(n)  (18 + (n) * 4)
 #define DR7_RW(v, n)      (((v) >> DR7_RW_SHIFT(n)) & 3u)
@@ -44,7 +44,7 @@ enum dr_len {
 };
 
 typedef struct debug_state {
-    bool bp_hit_pending;     // data breakpoint matched during this instruction → #DB trap after it
+    bool bp_hit_pending;     // data breakpoint matched during this instruction -> #DB trap after it
     u32  pending_dr6_bits;
     bool single_step_armed;  // TF was set at the start of the instruction
     bool rf_suppress;        // RF=1: ignore instruction breakpoints for this fetch

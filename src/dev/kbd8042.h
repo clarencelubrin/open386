@@ -31,7 +31,7 @@
 #define KBD_CMDBYTE_SYS       (1u << 2)
 #define KBD_CMDBYTE_KBD_DIS   (1u << 4)
 #define KBD_CMDBYTE_AUX_DIS   (1u << 5)
-#define KBD_CMDBYTE_XLAT      (1u << 6) // scan code set 2 → set 1 translation
+#define KBD_CMDBYTE_XLAT      (1u << 6) // scan code set 2 -> set 1 translation
 
 /* Controller commands written to 64h. */
 #define KBD_CMD_READ_CMDBYTE  0x20
