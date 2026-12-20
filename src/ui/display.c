@@ -33,13 +33,13 @@ static const u8 key_shifted[0x3A] = {
     'B', 'N', 'M', '<', '>', '?', 0,   0,   0,   0
 };
 
-/* helper: host time in nanoseconds, from a clock that never jumps */
+/* Host time in nanoseconds, from a clock that never jumps */
 static u64 host_now_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (u64) ts.tv_sec * 1000000000ull + (u64) ts.tv_nsec;
 }
-/* helper: the ops table for a display kind */
+/* The ops table for a display kind */
 static const DisplayOps *ops_for(enum display_kind kind) {
     switch(kind) {
         case DISPLAY_TERM:  return &display_term_ops;

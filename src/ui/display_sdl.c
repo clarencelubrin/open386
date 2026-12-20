@@ -21,7 +21,7 @@
 #define SDL_WINDOW_HEIGHT       540
 #define KEY_EXTENDED            0x100   // table flag: the make code is sent after an E0h prefix
 
-typedef struct sdl_state {
+typedef struct {
     SDL_Window   *window;
     SDL_Renderer *renderer;
     SDL_Texture  *texture;      // streaming texture, same size as the VGA frame
@@ -274,12 +274,9 @@ static int sdl_init(Display *d, const Config *cfg) {
     LOG(LOG_ERROR, LOGC_UI, "sdl: this build has no SDL2 front end, rebuild with `make SDL=1`");
     return -1;
 }
-static void sdl_shutdown(Display *d) {
-}
-static void sdl_render_text(Display *d, const VGA *vga) {
-}
-static void sdl_render_graphics(Display *d, const VGA *vga) {
-}
+static void sdl_shutdown(Display *d) {}
+static void sdl_render_text(Display *d, const VGA *vga) {}
+static void sdl_render_graphics(Display *d, const VGA *vga) {}
 static bool sdl_poll_input(Display *d, KBD8042 *kbd) {
     return true;
 }

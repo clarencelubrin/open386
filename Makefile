@@ -18,6 +18,13 @@ CFLAGS  += -Dopen386_WITH_SDL $(shell sdl2-config --cflags)
 LDLIBS  += $(shell sdl2-config --libs)
 endif
 
+# Curses terminal front end (src/ui/display_term.c): on when ncursesw is installed, `make CURSES=0` turns it off.
+CURSES ?= $(if $(shell command -v ncursesw6-config 2>/dev/null),1,0)
+ifeq ($(CURSES),1)
+CFLAGS  += -Dopen386_WITH_CURSES
+LDLIBS  += $(shell ncursesw6-config --libs)
+endif
+
 BIN_DIR := bin
 OBJ_DIR := obj
 
