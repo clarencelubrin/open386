@@ -231,7 +231,7 @@ void bios_unhandled(BIOS *bios, CPU *cpu, u8 vector) {
 
     // Gather what helps you find the caller later
     u16 ax        = cpu_get_reg(cpu, REG_EAX, SIZE_WORD);
-    u32 frame     = cpu->seg[SEG_SS].base + cpu_get_reg(cpu, REG_EAX, SIZE_WORD);
+    u32 frame     = cpu->seg[SEG_SS].base + cpu_get_reg(cpu, REG_ESP, SIZE_WORD);    // SS:SP -> IP, CS, FLAGS
     u16 caller_ip = mem_read16(&bios->m->mem, frame + 0);
     u16 caller_cs = mem_read16(&bios->m->mem, frame + 2);
 

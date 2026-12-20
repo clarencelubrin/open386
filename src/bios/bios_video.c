@@ -43,17 +43,23 @@ void bios_int10_video(BIOS *bios, CPU *cpu) {
         case 0x00: {
             u8 mode = al & 0x7F;
             bool keep_text = (al & 0x80) != 0;  // bit 7 indicate clear the screen
-            if(mode != 0x03) {
+            // Modes the VGA can be programmed for
+            // 02h and 03h are the same 80x25 text screen on a VGA, 02h only turned the colour burst off on a CGA
+            // 12h is 640x480 in 16 colours, 13h is 320x200 in 256 colours
+            bool text = mode == 0x02 || mode == 0x03;
+            if(!text && mode != 0x12 && mode != 0x13) {
                 LOG(LOG_WARN, LOGC_BIOS, "INT 10h: unsupported video mode %02Xh", mode);
                 break;
             }
-            // Clear screen
-            if(!keep_text)
+            // Program the registers, palette and font, and clear the screen unless asked to keep it
+            vga_set_mode(&m->vga, text ? 0x03 : mode, !keep_text);
+            // Text screens are also cleared through guest memory, the way a real BIOS writes B8000h
+            if(text && !keep_text)
                 for (u32 cell = 0; cell < 80 * 25; cell++)
                     mem_write16(&m->mem, 0xB8000 + cell * 2, 0x0720);   // space, grey on black
-            
+
             bios_bda_write8 (bios, BDA_VIDEO_MODE, mode);
-            bios_bda_write16(bios, BDA_VIDEO_COLS, 80);
+            bios_bda_write16(bios, BDA_VIDEO_COLS, mode == 0x13 ? 40 : 80);     // text columns of 8 pixels
             bios_bda_write8 (bios, BDA_VIDEO_ROWS, 24);
             bios_bda_write8 (bios, BDA_VIDEO_PAGE, 0);
 
