@@ -41,7 +41,7 @@
  * 
  * (A) Accessed     - set automatically by CPU when accessed
  * (AVL) Available for use by systems programmers
- * (B) Big          - 0=16-bit stack, use the 16-bit SP register; 
+ * (B) Big          - 0=16-bit mode, use the 16-bit SP register; 
  *                    1=32-bit mode, use the 32-bit ESP register
  * (C) Conforming   - 0=Non-comforming
  *                    1=Conforming (may execute at a privilege level equal to or more privileged than DPL)
@@ -51,7 +51,7 @@
  * (E) Expand-down  - 0=expand up (normal data); 
  *                    1=expand down (run only at privilege level of DPL unless transferred via a call gate);
  * (G) Granularity  - 0=limit is interpreted in units of one byte; 
- *                    1=limit is interpreted in units of 4 Kilobytes
+ *                    1=limit is interpreted in units of 4 KB
  * (P) Segment Present
  * (R) Readable     - 0=Execute-only;   1=Read and executable
  * (W) Writable     - 0=Read-only data; 1=RW-data
@@ -68,8 +68,10 @@ void gate_parse(const DescriptorRaw *raw, GateDescriptor *out) {
 void descriptor_pack(const SegmentDescriptor *desc, DescriptorRaw *out) {
     O386_STUB_TODO(M2);
 }
-u32 descriptor_fetch(CPU *cpu, u16 selector, DescriptorRaw *out, u8 fault_vector,
-                      u32 fault_error_code) { O386_STUB_TODO(M2); return 0; }
+u32 descriptor_fetch(CPU *cpu, u16 selector, DescriptorRaw *out, u8 fault_vector, u32 fault_error_code) { 
+    O386_STUB_TODO(M2); 
+    return 0; 
+}
 bool descriptor_in_table_limit(const CPU *cpu, u16 selector) {
     O386_STUB_TODO(M2);
     return false;

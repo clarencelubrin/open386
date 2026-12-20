@@ -63,7 +63,7 @@ static char *put_registers(char *p, const CPU *cpu) {
     p = put_field(p, " GS=",  cpu->seg[SEG_GS].selector, 4);
     p = put_field(p, " EFLAGS=", eflags, 8);
     p = put_str(p, " CPL=");
-    *p++ = (char) ('0' + (cpu->cpl & 3));
+    *p++ = (char) ('0' + (cpu_get_cpl(cpu) & 3));
     p = put_str(p, " MODE=");
     return put_str(p, mode_name(cpu->mode));
 }

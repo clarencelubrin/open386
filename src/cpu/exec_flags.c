@@ -30,7 +30,7 @@ void op_std(CPU *cpu, X86Insn *insn) {
 /* Clear interrupt flag  */
 void op_cli(CPU *cpu, X86Insn *insn) {
     // Clear interrupt flag if the CPL <= IOPL
-    if(cpu->cpl <= IOPL(cpu->eflags))
+    if(cpu_get_cpl(cpu) <= IOPL(cpu->eflags))
         flags_set(cpu, EFLAGS_IF, false);
     else
         cpu_raise_exception(cpu, EXC_GP, 0);
@@ -38,7 +38,7 @@ void op_cli(CPU *cpu, X86Insn *insn) {
 /* Set interrupt flag */
 void op_sti(CPU *cpu, X86Insn *insn) {
     // Set interrupt flag if the CPL <= IOPL
-    if(cpu->cpl <= IOPL(cpu->eflags)) {
+    if(cpu_get_cpl(cpu) <= IOPL(cpu->eflags)) {
         if(!flags_get(cpu, EFLAGS_IF)) {
             flags_set(cpu, EFLAGS_IF, true);
             cpu->inhibit_interrupts = 1;
@@ -83,7 +83,7 @@ void op_pushf(CPU *cpu, X86Insn *insn) {
 }
 /* Pop stack into flags register */
 void op_popf(CPU *cpu, X86Insn *insn) {
-    u32 new_flags = cpu_pop(cpu, insn->opsize);
+    u32 new_flags = flags_popf_writable_mask(cpu, insn->opsize);
     // Update all flags except VM and RF flags
-    cpu_set_eflags(cpu, new_flags, EFLAGS_STATUS_MASK | EFLAGS_TF | EFLAGS_IF | EFLAGS_DF | EFLAGS_IOPL_MASK | EFLAGS_NT);
+    cpu_set_eflags(cpu, new_flags, EFLAGS_I386_WRITABLE);
 }

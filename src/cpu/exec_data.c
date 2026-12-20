@@ -36,15 +36,16 @@ void op_mov_sreg(CPU *cpu, X86Insn *insn) {
             if (seg == SEG_SS) cpu->inhibit_interrupts = 1; // set after the load succeeds
             break;
         }
-        case CPU_MODE_PROTECTED:
+        case CPU_MODE_PROTECTED: {
             O386_STUB_TODO(M2);
+            u8 cpl = cpu_get_cpl(cpu);
             // If SS is loaded
             if(seg == SEG_SS) {
                 if(selector <= 0x3      ||
                    selector >= s->limit ||
-                   SEL_RPL(selector) != cpu->cpl  ||
+                   SEL_RPL(selector) != cpl  ||
                    DESC_ACCESS_TYPE(s->type) == 0 ||
-                   s->dpl != cpu->cpl)             cpu_raise_exception(cpu, EXC_GP, selector);
+                   s->dpl != cpl)             cpu_raise_exception(cpu, EXC_GP, selector);
                 if(!s->present)                    cpu_raise_exception(cpu, EXC_SS, selector);
                 // Load SS with selector, then load SS with descriptor
                 s->selector = selector;
@@ -70,6 +71,7 @@ void op_mov_sreg(CPU *cpu, X86Insn *insn) {
                 }
             }
             break;
+        }
         case CPU_MODE_V8086:
             // V86 rules
             O386_STUB_TODO(M5);
