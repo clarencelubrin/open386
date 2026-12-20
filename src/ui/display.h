@@ -29,7 +29,34 @@ typedef struct display {
     void *priv;
     bool headless;
     u32  frames;
+    u64  last_render_ns;    // host time of the last frame shown, for pacing
 } Display;
+
+/* Keys that are not characters, for display_key_to_scancode. Characters are passed as their ASCII code. */
+enum display_key {
+    DISPLAY_KEY_UP = 0x100,
+    DISPLAY_KEY_DOWN,
+    DISPLAY_KEY_LEFT,
+    DISPLAY_KEY_RIGHT,
+    DISPLAY_KEY_HOME,
+    DISPLAY_KEY_END,
+    DISPLAY_KEY_PAGEUP,
+    DISPLAY_KEY_PAGEDOWN,
+    DISPLAY_KEY_INSERT,
+    DISPLAY_KEY_DELETE,
+    DISPLAY_KEY_F1,         // F1..F10 are consecutive
+    DISPLAY_KEY_F2,
+    DISPLAY_KEY_F3,
+    DISPLAY_KEY_F4,
+    DISPLAY_KEY_F5,
+    DISPLAY_KEY_F6,
+    DISPLAY_KEY_F7,
+    DISPLAY_KEY_F8,
+    DISPLAY_KEY_F9,
+    DISPLAY_KEY_F10,
+    DISPLAY_KEY_F11,
+    DISPLAY_KEY_F12
+};
 
 extern const DisplayOps display_null_ops;  /* headless */
 extern const DisplayOps display_term_ops;  /* curses text console */
@@ -39,7 +66,7 @@ int display_create(Display *d, enum display_kind kind, const Config *cfg);
 void display_destroy(Display *d);
 void display_render(Display *d, const VGA *vga);
 bool display_poll(Display *d, KBD8042 *kbd);
-/* Host key → scan code set 1 translation shared by the front ends. */
+/* Host key (ASCII code or enum display_key) → scan code set 1 bytes; returns the count, 0 unknown, -1 too small. */
 int display_key_to_scancode(int host_key, bool pressed, u8 *out, size_t out_len);
 
 #endif /* open386_UI_DISPLAY_H */
