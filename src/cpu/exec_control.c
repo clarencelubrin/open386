@@ -103,7 +103,7 @@ void op_jmp_rm(CPU *cpu, X86Insn *insn) {
     near_branch(cpu, insn, addr);
 }
 void op_jmp_far(CPU *cpu, X86Insn *insn) {
-    switch(cpu_current_mode(cpu)){
+    switch(cpu_get_mode(cpu)){
         case CPU_MODE_REAL: {
             u32 sel = 0, off = 0;
             read_far_pointer(cpu, insn, &sel, &off);
@@ -122,7 +122,7 @@ void op_jmp_far(CPU *cpu, X86Insn *insn) {
             O386_STUB_TODO(M5);
             break;
         default:
-            LOG(LOG_ERROR, LOGC_CPU, "op_jmp_far cpu mode unknown, currently set to %d", cpu_current_mode(cpu));
+            LOG(LOG_ERROR, LOGC_CPU, "op_jmp_far cpu mode unknown, currently set to %d", cpu_get_mode(cpu));
             break;
     }
 }
@@ -144,7 +144,7 @@ void op_call_rm(CPU *cpu, X86Insn *insn) {
     call_relative(cpu, insn, OPC_CALL_RM);
 }
 void op_call_far(CPU *cpu, X86Insn *insn) {
-    switch(cpu_current_mode(cpu)){
+    switch(cpu_get_mode(cpu)){
         case CPU_MODE_REAL: {
             u32 sel = 0, off = 0;
             read_far_pointer(cpu, insn, &sel, &off);        // read selector and offset
@@ -167,7 +167,7 @@ void op_call_far(CPU *cpu, X86Insn *insn) {
             O386_STUB_TODO(M5);
             break;
         default:
-            LOG(LOG_ERROR, LOGC_CPU, "op_call_far cpu mode unknown, currently set to %d", cpu_current_mode(cpu));
+            LOG(LOG_ERROR, LOGC_CPU, "op_call_far cpu mode unknown, currently set to %d", cpu_get_mode(cpu));
             break;
     }
 }
@@ -179,7 +179,7 @@ void op_ret_near(CPU *cpu, X86Insn *insn) {
     cpu->eip = ip;
 }
 void op_ret_far(CPU *cpu, X86Insn *insn) {
-    switch(cpu_current_mode(cpu)){
+    switch(cpu_get_mode(cpu)){
         case CPU_MODE_REAL: {
             u32 ip = cpu_stack_peek(cpu, 0, insn->opsize);  // get saved IP in the stack
             u32 cs = cpu_stack_peek(cpu, insn->opsize, insn->opsize) & 0xFFFF;
@@ -200,7 +200,7 @@ void op_ret_far(CPU *cpu, X86Insn *insn) {
             O386_STUB_TODO(M5);
             break;
         default:
-            LOG(LOG_ERROR, LOGC_CPU, "op_ret_far cpu mode unknown, currently set to %d", cpu_current_mode(cpu));
+            LOG(LOG_ERROR, LOGC_CPU, "op_ret_far cpu mode unknown, currently set to %d", cpu_get_mode(cpu));
             break;
     }
 }

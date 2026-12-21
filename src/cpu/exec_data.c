@@ -27,7 +27,7 @@ void op_mov_sreg(CPU *cpu, X86Insn *insn) {
     u8 seg = insn->ops[0].reg;
     SegCache *s = &cpu->seg[seg];
     u32 selector = exec_read_operand(cpu, insn, &insn->ops[1]);
-    switch(cpu_current_mode(cpu)){
+    switch(cpu_get_mode(cpu)){
         case CPU_MODE_REAL: {
             // Write to segment register
             // Mask the selector to 16-bit value
@@ -77,7 +77,7 @@ void op_mov_sreg(CPU *cpu, X86Insn *insn) {
             O386_STUB_TODO(M5);
             break;
         default:
-            LOG(LOG_ERROR, LOGC_CPU, "op_mov_sreg cpu mode unknown, currently set to %d", cpu_current_mode(cpu));
+            LOG(LOG_ERROR, LOGC_CPU, "op_mov_sreg cpu mode unknown, currently set to %d", cpu_get_mode(cpu));
             break;
     }
 }
@@ -108,7 +108,7 @@ void op_pop_sreg(CPU *cpu, X86Insn *insn) {
     u8 seg = insn->ops[0].reg;
     u32 v = cpu_pop(cpu, insn->opsize);
     // Load segment by mode
-    switch(cpu_current_mode(cpu)){
+    switch(cpu_get_mode(cpu)){
         case CPU_MODE_REAL: {
             segment_load_real_mode(cpu, seg, v & 0xFFFF);
             break;
@@ -122,7 +122,7 @@ void op_pop_sreg(CPU *cpu, X86Insn *insn) {
             O386_STUB_TODO(M5);
             break;
         default:
-            LOG(LOG_ERROR, LOGC_CPU, "op_pop_sreg cpu mode unknown, currently set to %d", cpu_current_mode(cpu));
+            LOG(LOG_ERROR, LOGC_CPU, "op_pop_sreg cpu mode unknown, currently set to %d", cpu_get_mode(cpu));
             break;
     }
     if (seg == SEG_SS) cpu->inhibit_interrupts = 1; // set after the load succeeds

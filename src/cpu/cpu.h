@@ -150,8 +150,7 @@ void cpu_reset(CPU *cpu);                      /* architectural reset + model-sp
 u32 cpu_step(CPU *cpu);
 void cpu_set_intr(CPU *cpu, bool level);
 void cpu_raise_nmi(CPU *cpu);
-void cpu_update_mode(CPU *cpu);                /* recompute mode/CPL after CR0 or EFLAGS.VM change */
-enum cpu_mode cpu_current_mode(const CPU *cpu);
+enum cpu_mode cpu_get_mode(const CPU *cpu);
 void cpu_set_mode(CPU *cpu, u8 mode);
 u8 cpu_get_cpl(const CPU *cpu);
 void cpu_set_cpl(CPU *cpu, u8 cpl);

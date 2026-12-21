@@ -194,7 +194,7 @@ void cpu_deliver_event(CPU *cpu, u8 vector, enum event_source source, bool has_e
     // An interrupt wakes HLT, pushes IP = after halt
     if(cpu->halted) cpu->halted = false;
     if(source == EVENT_NMI) cpu->nmi_masked = true;
-    switch(cpu_current_mode(cpu)) {     // always read cpu_current_mode(cpu) from cpu_current_mode function
+    switch(cpu_get_mode(cpu)) {     // always read cpu_get_mode(cpu) from cpu_get_mode function
         case CPU_MODE_REAL:         cpu_deliver_real_mode(cpu, vector); break; // error code dropped
         case CPU_MODE_PROTECTED:
         case CPU_MODE_V8086:        cpu_deliver_protected_mode(cpu, vector, source, has_error_code, error_code); break;
@@ -344,7 +344,7 @@ void cpu_push_interrupt_frame(CPU *cpu, bool to_32bit_gate, bool privilege_chang
     O386_STUB_TODO(M2); 
 }
 void cpu_iret(CPU *cpu, u8 opsize) {
-    switch(cpu_current_mode(cpu)) {
+    switch(cpu_get_mode(cpu)) {
         case CPU_MODE_REAL: {
             // Read the stack frame
             u32 new_ip      = cpu_stack_peek(cpu, 0, opsize);
@@ -372,7 +372,7 @@ void cpu_iret(CPU *cpu, u8 opsize) {
             O386_STUB_TODO(M5);
             break;
         default:
-            LOG(LOG_ERROR, LOGC_CPU, "cpu_iret cpu mode unknown, currently set to %d", cpu_current_mode(cpu));
+            LOG(LOG_ERROR, LOGC_CPU, "cpu_iret cpu mode unknown, currently set to %d", cpu_get_mode(cpu));
             break;
     }
 }
