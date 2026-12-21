@@ -230,6 +230,7 @@ void cpu_write_cr0(CPU *cpu, u32 value) {
     u32 new = value & CR0_I386_WRITABLE;
     new |= old & CR0_ET;
     cpu->cr[0] = new;
+    if((old ^ new) & CR0_PE) cpu_set_cpl(cpu, 0);
     if((old ^ new) & CR0_PG) tlb_flush_all(cpu);
 }
 void cpu_write_cr3(CPU *cpu, u32 value) {
