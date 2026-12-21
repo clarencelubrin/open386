@@ -43,6 +43,35 @@ static SegmentDescriptor descriptor_of_type(bool s, u8 type) {
     u32 access = DESC_ACCESS_P | (s ? DESC_ACCESS_S : 0) | type;
     return parse_descriptor(access << 8, 0x00000067);
 }
+/* write a raw descriptor into the entry of a descriptor table that selector points to */
+static void write_table_entry(CPU *cpu, u32 table_base, u16 selector, u32 hi, u32 lo) {
+    u32 entry_address = table_base + SEL_INDEX(selector) * 8;
+    mem_write32(cpu->mem, entry_address,     lo);   // low dword first
+    mem_write32(cpu->mem, entry_address+4,   hi);   // then high dword
+}
+/* point GDTR to the five entries of the GRUB Legacy GDT, the base is not a multiple of 8 */
+static void load_grub_gdt(CPU *cpu) {
+    cpu->gdtr.base = 0x8E84;
+    cpu->gdtr.limit = 0x27;
+    write_table_entry(cpu, cpu->gdtr.base, 0x00, 0x00000000, 0x00000000);   // null descriptor
+    write_table_entry(cpu, cpu->gdtr.base, 0x08, 0x00CF9A00, 0x0000FFFF);   // 32-bit code
+    write_table_entry(cpu, cpu->gdtr.base, 0x10, 0x00CF9200, 0x0000FFFF);   // 32-bit data
+    write_table_entry(cpu, cpu->gdtr.base, 0x18, 0x00009E00, 0x0000FFFF);   // 16-bit code
+    write_table_entry(cpu, cpu->gdtr.base, 0x20, 0x00009200, 0x0000FFFF);   // 16-bit data
+}
+/* arguments and results of descriptor_fetch */
+typedef struct {
+    u16 selector;
+    u8 fault_vector;
+    u32 fault_error_code;
+    DescriptorRaw raw;
+    u32 address;
+} FetchArgs;
+/* wrapper function for descriptor_fetch used for exception_wrapper func arg */
+static void descriptor_fetch_wrapper(CPU *cpu, void *_args) {
+    FetchArgs *args = (FetchArgs*) _args;
+    args->address = descriptor_fetch(cpu, args->selector, &args->raw, args->fault_vector, args->fault_error_code);
+}
 TEST_CASE(descriptor_parse_base_fragments_and_limit_granularity) {
     // hi: base 31..24 = 0x9A, flags = 0101, limit 19..16 = 0x3, access = 0xB2, base 23..16 = 0xBC
     // lo: base 15..0 = 0x5678, limit 15..0 = 0x1234
@@ -585,6 +614,263 @@ TEST_CASE(gate_parse_writes_every_field) {
     TEST_ASSERT_EQ_U32(zeros.present, ones.present);
     TEST_ASSERT_EQ_U32(zeros.param_count, ones.param_count);
 }
+TEST_CASE(table_limit_covers_last_byte_of_entry) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Five entries, last valid byte is 0x27
+    cpu.gdtr.limit = 0x27;
+
+    // Expected
+    TEST_ASSERT(descriptor_in_table_limit(&cpu, 0x08));     // bytes 0x08..0x0F
+    TEST_ASSERT(descriptor_in_table_limit(&cpu, 0x20));     // bytes 0x20..0x27, ends on the limit
+    TEST_ASSERT(!descriptor_in_table_limit(&cpu, 0x28));    // first entry after the table
+
+    // One byte shorter, the last entry is cut
+    cpu.gdtr.limit = 0x26;
+
+    // Expected
+    TEST_ASSERT(descriptor_in_table_limit(&cpu, 0x18));     // bytes 0x18..0x1F
+    TEST_ASSERT(!descriptor_in_table_limit(&cpu, 0x20));    // byte 0x27 is outside
+    fixture_destroy();
+}
+TEST_CASE(table_limit_ignores_rpl_bits) {
+    fixture_init(MEM_EXTENDED_BASE);
+    cpu.gdtr.limit = 0x27;
+
+    // Same entries with RPL=3
+    TEST_ASSERT(descriptor_in_table_limit(&cpu, 0x23));     // index 4, inside
+    TEST_ASSERT(!descriptor_in_table_limit(&cpu, 0x2B));    // index 5, outside
+    fixture_destroy();
+}
+TEST_CASE(table_limit_smallest_and_largest_gdt) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // limit=0: one valid byte, not enough for an entry
+    cpu.gdtr.limit = 0x0000;
+    TEST_ASSERT(!descriptor_in_table_limit(&cpu, 0x00));
+
+    // limit=7: exactly one entry
+    cpu.gdtr.limit = 0x0007;
+    TEST_ASSERT(descriptor_in_table_limit(&cpu, 0x00));
+    TEST_ASSERT(!descriptor_in_table_limit(&cpu, 0x08));
+
+    // limit=0xFFFF: all 8192 entries
+    cpu.gdtr.limit = 0xFFFF;
+    TEST_ASSERT(descriptor_in_table_limit(&cpu, 0x0008));
+    TEST_ASSERT(descriptor_in_table_limit(&cpu, 0xFFF8));   // last entry, bytes 0xFFF8..0xFFFF
+    fixture_destroy();
+}
+TEST_CASE(table_limit_ldt_selector_uses_ldtr) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // GDT of five entries, LDT of three entries
+    cpu.gdtr.limit = 0x27;
+    cpu.ldtr.valid = true;
+    cpu.ldtr.limit = 0x17;
+
+    // Expected: TI=1 is checked against the LDT limit
+    TEST_ASSERT(descriptor_in_table_limit(&cpu, 0x04));     // LDT index 0
+    TEST_ASSERT(descriptor_in_table_limit(&cpu, 0x14));     // LDT index 2, ends on the limit
+    TEST_ASSERT(!descriptor_in_table_limit(&cpu, 0x1C));    // LDT index 3, outside
+    TEST_ASSERT(descriptor_in_table_limit(&cpu, 0x17));     // LDT index 2 with RPL=3
+
+    // Expected: TI=0 with the same index is still checked against the GDT limit
+    TEST_ASSERT(descriptor_in_table_limit(&cpu, 0x18));     // GDT index 3, inside
+    fixture_destroy();
+}
+TEST_CASE(table_limit_ldt_not_loaded_is_out_of_range) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // No LDT is loaded, the limit left in the cache does not count
+    cpu.gdtr.limit = 0xFFFF;
+    cpu.ldtr.valid = false;
+    cpu.ldtr.limit = 0xFFFF;
+
+    // Expected
+    TEST_ASSERT(!descriptor_in_table_limit(&cpu, 0x04));    // LDT index 0
+    TEST_ASSERT(!descriptor_in_table_limit(&cpu, 0x0C));    // LDT index 1
+    TEST_ASSERT(descriptor_in_table_limit(&cpu, 0x08));     // GDT selectors are not affected
+    fixture_destroy();
+}
+TEST_CASE(descriptor_fetch_reads_entry_and_returns_its_address) {
+    fixture_init(MEM_EXTENDED_BASE);
+    FetchArgs args;
+    memset(&args, 0, sizeof(args));
+
+    // Initial values: every byte of entry 0x10 is different
+    load_grub_gdt(&cpu);
+    write_table_entry(&cpu, cpu.gdtr.base, 0x10, 0x9A53B2BC, 0x56781234);
+
+    // Fetch selector 0x10
+    args.selector = 0x10;
+    args.fault_vector = EXC_GP;
+    args.fault_error_code = 0x10;
+    RaisedException exc = exception_wrapper(descriptor_fetch_wrapper, (void *) &args);
+
+    // Expected
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(args.raw.lo, 0x56781234);        // bytes 0..3
+    TEST_ASSERT_EQ_U32(args.raw.hi, 0x9A53B2BC);        // bytes 4..7
+    TEST_ASSERT_EQ_U32(args.address, 0x8E84 + 0x10);    // linear address of the entry
+
+    // Fetch the last entry
+    args.selector = 0x20;
+    exc = exception_wrapper(descriptor_fetch_wrapper, (void *) &args);
+
+    // Expected
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(args.raw.lo, 0x0000FFFF);
+    TEST_ASSERT_EQ_U32(args.raw.hi, 0x00009200);
+    TEST_ASSERT_EQ_U32(args.address, 0x8E84 + 0x20);
+    fixture_destroy();
+}
+TEST_CASE(descriptor_fetch_ignores_rpl_bits) {
+    fixture_init(MEM_EXTENDED_BASE);
+    FetchArgs args;
+    memset(&args, 0, sizeof(args));
+    load_grub_gdt(&cpu);
+
+    // Fetch selector 0x0B: index 1 with RPL=3
+    args.selector = 0x0B;
+    args.fault_vector = EXC_GP;
+    args.fault_error_code = 0x08;
+    RaisedException exc = exception_wrapper(descriptor_fetch_wrapper, (void *) &args);
+
+    // Expected: same entry as selector 0x08
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(args.raw.lo, 0x0000FFFF);
+    TEST_ASSERT_EQ_U32(args.raw.hi, 0x00CF9A00);
+    TEST_ASSERT_EQ_U32(args.address, 0x8E84 + 0x08);
+    fixture_destroy();
+}
+TEST_CASE(descriptor_fetch_does_not_write_the_table) {
+    fixture_init(MEM_EXTENDED_BASE);
+    FetchArgs args;
+    memset(&args, 0, sizeof(args));
+    load_grub_gdt(&cpu);
+
+    // Fetch selector 0x10, its Accessed bit is clear
+    args.selector = 0x10;
+    args.fault_vector = EXC_GP;
+    args.fault_error_code = 0x10;
+    exception_wrapper(descriptor_fetch_wrapper, (void *) &args);
+
+    // Expected: the entry in memory is unchanged, the Accessed bit is set by the load and not by the fetch
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x8E84 + 0x10),     0x0000FFFF);
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x8E84 + 0x10 + 4), 0x00CF9200);
+    fixture_destroy();
+}
+TEST_CASE(descriptor_fetch_outside_limit_raises_callers_fault) {
+    fixture_init(MEM_EXTENDED_BASE);
+    FetchArgs args;
+    memset(&args, 0, sizeof(args));
+    load_grub_gdt(&cpu);
+
+    // Fetch selector 0x28 as a segment load would: #GP with the selector
+    args.selector = 0x28;
+    args.fault_vector = EXC_GP;
+    args.fault_error_code = 0x28;
+    RaisedException exc = exception_wrapper(descriptor_fetch_wrapper, (void *) &args);
+
+    // Expected
+    TEST_ASSERT(exc.raised);
+    TEST_ASSERT_EQ_U32(exc.vector, EXC_GP);
+    TEST_ASSERT_EQ_U32(exc.error_code, 0x28);
+
+    // Fetch it again as a task switch would: #TS with the selector and EXT set
+    args.fault_vector = EXC_TS;
+    args.fault_error_code = 0x29;
+    exc = exception_wrapper(descriptor_fetch_wrapper, (void *) &args);
+
+    // Expected: vector and error code are the caller's, they are not worked out again
+    TEST_ASSERT(exc.raised);
+    TEST_ASSERT_EQ_U32(exc.vector, EXC_TS);
+    TEST_ASSERT_EQ_U32(exc.error_code, 0x29);
+    fixture_destroy();
+}
+TEST_CASE(descriptor_fetch_ldt_selector_reads_from_ldt) {
+    fixture_init(MEM_EXTENDED_BASE);
+    FetchArgs args;
+    memset(&args, 0, sizeof(args));
+
+    // Initial values: LDT of two entries at 0x9000
+    load_grub_gdt(&cpu);
+    cpu.ldtr.valid = true;
+    cpu.ldtr.base = 0x9000;
+    cpu.ldtr.limit = 0x0F;
+    write_table_entry(&cpu, cpu.ldtr.base, 0x08, 0x1140F322, 0x33440FFF);
+
+    // Fetch selector 0x0C: index 1 with TI=1
+    args.selector = 0x0C;
+    args.fault_vector = EXC_GP;
+    args.fault_error_code = 0x0C;
+    RaisedException exc = exception_wrapper(descriptor_fetch_wrapper, (void *) &args);
+
+    // Expected: entry 1 of the LDT, not entry 1 of the GDT
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(args.raw.lo, 0x33440FFF);
+    TEST_ASSERT_EQ_U32(args.raw.hi, 0x1140F322);
+    TEST_ASSERT_EQ_U32(args.address, 0x9000 + 0x08);
+    fixture_destroy();
+}
+TEST_CASE(descriptor_fetch_ldt_not_loaded_raises_callers_fault) {
+    fixture_init(MEM_EXTENDED_BASE);
+    FetchArgs args;
+    memset(&args, 0, sizeof(args));
+    load_grub_gdt(&cpu);
+    cpu.ldtr.valid = false;
+
+    // Fetch selector 0x0C: index 1 with TI=1
+    args.selector = 0x0C;
+    args.fault_vector = EXC_GP;
+    args.fault_error_code = 0x0C;
+    RaisedException exc = exception_wrapper(descriptor_fetch_wrapper, (void *) &args);
+
+    // Expected
+    TEST_ASSERT(exc.raised);
+    TEST_ASSERT_EQ_U32(exc.vector, EXC_GP);
+    TEST_ASSERT_EQ_U32(exc.error_code, 0x0C);
+    fixture_destroy();
+}
+TEST_CASE(set_accessed_sets_bit_0_of_access_byte) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values: every byte of entry 0x10 is different, access=0xB2
+    load_grub_gdt(&cpu);
+    write_table_entry(&cpu, cpu.gdtr.base, 0x10, 0x9A53B2BC, 0x56781234);
+
+    descriptor_set_accessed(&cpu, cpu.gdtr.base + 0x10);
+
+    // Expected
+    TEST_ASSERT_EQ_U32(mem_read8(cpu.mem, 0x8E84 + 0x10 + 5), 0xB3);            // access=0xB3
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x8E84 + 0x10),     0x56781234);     // low dword unchanged
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x8E84 + 0x10 + 4), 0x9A53B3BC);     // only bit 8 of the high dword
+    fixture_destroy();
+}
+TEST_CASE(set_accessed_leaves_neighbour_entries_alone) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_grub_gdt(&cpu);
+
+    descriptor_set_accessed(&cpu, cpu.gdtr.base + 0x10);
+
+    // Expected: entry 0x10 has the bit
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x8E84 + 0x10 + 4), 0x00CF9300);
+
+    // Expected: entry 0x08 before it and entry 0x18 after it are unchanged
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x8E84 + 0x08),     0x0000FFFF);
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x8E84 + 0x08 + 4), 0x00CF9A00);
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x8E84 + 0x18),     0x0000FFFF);
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x8E84 + 0x18 + 4), 0x00009E00);
+    fixture_destroy();
+}
+TEST_CASE(set_accessed_keeps_bit_when_already_set) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values: access=0x9B, readable code that is already accessed
+    load_grub_gdt(&cpu);
+    write_table_entry(&cpu, cpu.gdtr.base, 0x08, 0x00CF9B00, 0x0000FFFF);
+
+    descriptor_set_accessed(&cpu, cpu.gdtr.base + 0x08);
+
+    // Expected: the entry is the same as before
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x8E84 + 0x08),     0x0000FFFF);
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x8E84 + 0x08 + 4), 0x00CF9B00);
+    fixture_destroy();
+}
 TEST_CASE(expand_down_limit_range_with_b_bit) {
     TEST_SKIP(M2);
 }
@@ -632,6 +918,20 @@ TEST_RUN(gate_parse_16bit_gates_use_16bit_offset);
 TEST_RUN(gate_parse_present_and_dpl);
 TEST_RUN(gate_parse_task_gate_uses_selector_only);
 TEST_RUN(gate_parse_writes_every_field);
+TEST_RUN(table_limit_covers_last_byte_of_entry);
+TEST_RUN(table_limit_ignores_rpl_bits);
+TEST_RUN(table_limit_smallest_and_largest_gdt);
+TEST_RUN(table_limit_ldt_selector_uses_ldtr);
+TEST_RUN(table_limit_ldt_not_loaded_is_out_of_range);
+TEST_RUN(descriptor_fetch_reads_entry_and_returns_its_address);
+TEST_RUN(descriptor_fetch_ignores_rpl_bits);
+TEST_RUN(descriptor_fetch_does_not_write_the_table);
+TEST_RUN(descriptor_fetch_outside_limit_raises_callers_fault);
+TEST_RUN(descriptor_fetch_ldt_selector_reads_from_ldt);
+TEST_RUN(descriptor_fetch_ldt_not_loaded_raises_callers_fault);
+TEST_RUN(set_accessed_sets_bit_0_of_access_byte);
+TEST_RUN(set_accessed_leaves_neighbour_entries_alone);
+TEST_RUN(set_accessed_keeps_bit_when_already_set);
 TEST_RUN(expand_down_limit_range_with_b_bit);
 TEST_RUN(null_selector_into_ss_faults_into_ds_defers);
 TEST_RUN(real_mode_load_keeps_limit_and_rights);
