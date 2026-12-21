@@ -7,9 +7,14 @@
 #include "cpu/cpu.h"
 #include "cpu/protection.h"
 
+/* Perform protection check for data segments*/
 bool prot_data_access_allowed(const CPU *cpu, const SegmentDescriptor *d, u8 rpl) {
-    O386_STUB_TODO(M2);
-    return false;
+    // System descriptors are never loaded into a data segment register
+    if(desc_is_system(d)) return false;
+    // Conforming code is accessible from any privilege level, no check
+    if(desc_is_conforming_code(d)) return true;
+    // Data or nonconforming code: both RPL and CPL must be less than or equal to DPL
+    return (rpl <= d->dpl) && (cpu_get_cpl(cpu) <= d->dpl);
 }
 void prot_require_cpl0(CPU *cpu) {
     O386_STUB_TODO(M2);
