@@ -122,7 +122,7 @@ void op_jmp_far(CPU *cpu, X86Insn *insn) {
             O386_STUB_TODO(M5);
             break;
         default:
-            LOG(LOG_ERROR, LOGC_CPU, "op_jmp_far cpu mode unknown, currently set to %d", cpu->mode);
+            LOG(LOG_ERROR, LOGC_CPU, "op_jmp_far cpu mode unknown, currently set to %d", cpu_current_mode(cpu));
             break;
     }
 }
@@ -167,7 +167,7 @@ void op_call_far(CPU *cpu, X86Insn *insn) {
             O386_STUB_TODO(M5);
             break;
         default:
-            LOG(LOG_ERROR, LOGC_CPU, "op_call_far cpu mode unknown, currently set to %d", cpu->mode);
+            LOG(LOG_ERROR, LOGC_CPU, "op_call_far cpu mode unknown, currently set to %d", cpu_current_mode(cpu));
             break;
     }
 }
@@ -200,7 +200,7 @@ void op_ret_far(CPU *cpu, X86Insn *insn) {
             O386_STUB_TODO(M5);
             break;
         default:
-            LOG(LOG_ERROR, LOGC_CPU, "op_ret_far cpu mode unknown, currently set to %d", cpu->mode);
+            LOG(LOG_ERROR, LOGC_CPU, "op_ret_far cpu mode unknown, currently set to %d", cpu_current_mode(cpu));
             break;
     }
 }

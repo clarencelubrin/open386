@@ -42,7 +42,7 @@ void op_lxs(CPU *cpu, X86Insn *insn) {
             O386_STUB_TODO(M5);
             break;
         default:
-            LOG(LOG_ERROR, LOGC_CPU, "op_lxs cpu mode unknown, currently set to %d", cpu->mode);
+            LOG(LOG_ERROR, LOGC_CPU, "op_lxs cpu mode unknown, currently set to %d", cpu_current_mode(cpu));
             abort();
     }
 

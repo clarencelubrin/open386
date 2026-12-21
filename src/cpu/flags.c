@@ -184,6 +184,6 @@ u32 flags_popf_writable_mask(const CPU *cpu, u8 opsize) {
             O386_STUB_TODO(M5);
             break;
     }
-    LOG(LOG_ERROR, LOGC_CPU, "flags_popf_writable_mask cpu mode unknown, currently set to %d", cpu->mode);
+    LOG(LOG_ERROR, LOGC_CPU, "flags_popf_writable_mask cpu mode unknown, currently set to %d", cpu_current_mode(cpu));
     abort();
 }

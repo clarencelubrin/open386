@@ -65,7 +65,7 @@ static char *put_registers(char *p, const CPU *cpu) {
     p = put_str(p, " CPL=");
     *p++ = (char) ('0' + (cpu_get_cpl(cpu) & 3));
     p = put_str(p, " MODE=");
-    return put_str(p, mode_name(cpu->mode));
+    return put_str(p, mode_name(cpu_current_mode(cpu)));
 }
 /* "CS:EIP  " in front of every line */
 static inline char *put_address(char *p, u16 cs, u32 eip) {

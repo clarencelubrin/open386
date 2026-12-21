@@ -90,7 +90,7 @@ void cpu_reset(CPU *cpu) {
     cpu->nmi_pending = false;
     cpu->inhibit_interrupts = 0;
     cpu->lazy.op = FLAGOP_NONE;
-    cpu->mode = CPU_MODE_REAL;     
+    cpu_set_mode(cpu, CPU_MODE_REAL);
     cpu->cpl = 0;
 
     // TODO: TLB Flush, for paging
@@ -162,10 +162,32 @@ enum cpu_mode cpu_current_mode(const CPU *cpu) {
     // EFLAGS.VM=1 indicates that the new task is executin 8086 instructions, 
     // or from IRET indicates that the procedure to which control is being returned is an 8086 procedure
     if(cpu->eflags & EFLAGS_VM) return CPU_MODE_V8086;
+    
     // Real-address mode is in effect after a signal on the RESET pin
     // Processor enters protected mode when CR0.PE (protection enable) bit is enabled
     if(cpu->cr[CREG_CR0] & CR0_PE) return CPU_MODE_PROTECTED;
+
     return CPU_MODE_REAL;
+}
+void cpu_set_mode(CPU *cpu, u8 mode) {
+    // TODO: Perform mode transfer from one mode to another
+    // Entering protected mode by MOV CR0 or LMSW
+    // Leaving protected mode, and what software must load into the segment registers first
+    // defined in i386 manual section 14.5
+
+    // For now, directly manipulate VM and PE flags according to mode
+    switch(mode) {
+        case CPU_MODE_REAL:
+            cpu->eflags &= ~(EFLAGS_VM);
+            cpu->cr[CREG_CR0] &= ~(CR0_PE);
+            break;
+        case CPU_MODE_PROTECTED:
+            cpu->eflags |= (EFLAGS_VM);
+            break;
+        case CPU_MODE_V8086:
+            cpu->cr[CREG_CR0] |= (CR0_PE);
+            break;
+    }
 }
 u8 cpu_get_cpl(const CPU *cpu) {
     O386_STUB_TODO(M2);
