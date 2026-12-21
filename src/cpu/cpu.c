@@ -176,25 +176,28 @@ void cpu_set_mode(CPU *cpu, u8 mode) {
             cpu->cr[CREG_CR0] &= ~(CR0_PE);
             break;
         case CPU_MODE_PROTECTED:
-            cpu->eflags |= (EFLAGS_VM);
+            cpu->eflags &= ~(EFLAGS_VM);
+            cpu->cr[CREG_CR0] |= (CR0_PE);
             break;
         case CPU_MODE_V8086:
+            cpu->eflags |= (EFLAGS_VM);
             cpu->cr[CREG_CR0] |= (CR0_PE);
             break;
     }
 }
 u8 cpu_get_cpl(const CPU *cpu) {
-    // For real mode and V86 mode, cpl always return 0
+    // For real mode, cpl always return 0 
+    // While for V86 mode, cpl returns 3
     // regardless of the actual value of cpl
     enum cpu_mode mode = cpu_get_mode(cpu);
-    if(mode == CPU_MODE_REAL || mode == CPU_MODE_V8086)
-        return 0;
+    if(mode == CPU_MODE_REAL)  return 0;
+    if(mode == CPU_MODE_V8086) return 3;
     // Else return the set value of cpl
     return cpu->cpl;
 }
 void cpu_set_cpl(CPU *cpu, u8 cpl) {
-    O386_STUB_TODO(M2);
     // Set the cpu->cpl value
+    cpu->cpl = cpl;
 }
 bool cpu_is_user_mode(const CPU *cpu) {
     O386_STUB_TODO(M3);
