@@ -92,6 +92,7 @@
  */
 #include "cpu/cpu.h"
 #include "cpu/segment.h"
+#include "cpu/memaccess.h"
 
 static const char *const system_names[16] = {
     [DESC_SYS_RESERVED0]   = "Reserved",
@@ -188,16 +189,45 @@ void descriptor_pack(const SegmentDescriptor *desc, DescriptorRaw *out) {
     out->hi = base_hi | granularity | reserved_set | db | avl | lim_hi | 
               present | dpl | s | type | base_mid; 
 }
+/* Fetch the descriptor table entry from the selector index */
 u32 descriptor_fetch(CPU *cpu, u16 selector, DescriptorRaw *out, u8 fault_vector, u32 fault_error_code) { 
-    O386_STUB_TODO(M2); 
-    return 0; 
+    // Reject out-of-range selector first
+    if(!descriptor_in_table_limit(cpu, selector)) cpu_raise_exception(cpu, fault_vector, fault_error_code);
+    // Calculate the linear address of the entry
+    // base + index*8
+    u32 desc_laddr = SEL_INDEX(selector) * 8;
+    u32 entry_laddr = (SEL_IS_LDT(selector)) ? cpu->ldtr.base + desc_laddr : cpu->gdtr.base + desc_laddr;
+    // Read 8 bytes into out
+    out->lo = cpu_sys_read(cpu, entry_laddr, SIZE_DWORD);
+    out->hi = cpu_sys_read(cpu, entry_laddr+4, SIZE_DWORD);
+    return entry_laddr; 
 }
+/* Check if a selector is within the descriptor table limit */
 bool descriptor_in_table_limit(const CPU *cpu, u16 selector) {
-    O386_STUB_TODO(M2);
-    return false;
+    // Table limit is checked to the last valid byte of the descriptor
+    // Convert selector to appropriate segment descriptor location (by multiplying 8)
+    u32 base_entry = SEL_INDEX(selector) * 8;
+    // TI bit decides between gdtr and ldtr registers.
+    // LDTR register branch. Uses 32-bit limit and valid flag
+    if(SEL_IS_LDT(selector)) {
+        // Limit is the address of the last valid byte
+        if(!cpu->ldtr.valid || base_entry + 7 > cpu->ldtr.limit) 
+            return false;
+    }
+    // GDTR register branch. Uses 16-bit limit
+    else {
+        if(base_entry + 7 > cpu->gdtr.limit) 
+            return false;
+    }
+    return true;
 }
+/* Set accessed bit on the descriptor table entry. Must only be called for code and data descriptors (S=1) */
 void descriptor_set_accessed(CPU *cpu, u32 desc_linear_addr) {
-    O386_STUB_TODO(M2);
+    // Access bit on lowest bit of the type bits of the descriptor
+    // Type bits located on the 6th byte of desc_linear_addr
+    u8 desc_byte = cpu_sys_read(cpu, desc_linear_addr+5, SIZE_BYTE);
+    // Write the 6th byte of desc_linear_address with access byte set
+    cpu_sys_write(cpu, desc_linear_addr+5, SIZE_BYTE, desc_byte | DESC_TYPE_ACCESSED);
 }
 void descriptor_set_tss_busy(CPU *cpu, u32 desc_linear_addr, bool busy) {
     O386_STUB_TODO(M3);
