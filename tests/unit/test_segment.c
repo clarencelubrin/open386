@@ -72,6 +72,16 @@ static void descriptor_fetch_wrapper(CPU *cpu, void *_args) {
     FetchArgs *args = (FetchArgs*) _args;
     args->address = descriptor_fetch(cpu, args->selector, &args->raw, args->fault_vector, args->fault_error_code);
 }
+/* arguments of segment_load */
+typedef struct {
+    u8 reg;
+    u16 selector;
+} LoadArgs;
+/* wrapper function for segment_load used for exception_wrapper func arg */
+static void segment_load_wrapper(CPU *cpu, void *_args) {
+    LoadArgs *args = (LoadArgs*) _args;
+    segment_load(cpu, args->reg, args->selector);
+}
 TEST_CASE(descriptor_parse_base_fragments_and_limit_granularity) {
     // hi: base 31..24 = 0x9A, flags = 0101, limit 19..16 = 0x3, access = 0xB2, base 23..16 = 0xBC
     // lo: base 15..0 = 0x5678, limit 15..0 = 0x1234
@@ -875,7 +885,68 @@ TEST_CASE(expand_down_limit_range_with_b_bit) {
     TEST_SKIP(M2);
 }
 TEST_CASE(null_selector_into_ss_faults_into_ds_defers) {
-    TEST_SKIP(M2);
+    fixture_init(MEM_EXTENDED_BASE);
+    LoadArgs args;
+
+    // Initial values: protected mode at CPL=0, SS and DS hold the 32-bit data segment
+    load_grub_gdt(&cpu);
+    cpu_set_mode(&cpu, CPU_MODE_PROTECTED);
+    cpu_set_cpl(&cpu, 0);
+    cpu.seg[SEG_SS].selector = 0x10;
+    cpu.seg[SEG_SS].limit = 0xFFFFFFFF;
+    cpu.seg[SEG_SS].valid = true;
+    cpu.seg[SEG_DS].selector = 0x10;
+    cpu.seg[SEG_DS].limit = 0xFFFFFFFF;
+    cpu.seg[SEG_DS].valid = true;
+    cpu.seg[SEG_ES].selector = 0x10;
+    cpu.seg[SEG_ES].valid = true;
+
+    // Load SS with selector 0x0000
+    args.reg = SEG_SS;
+    args.selector = 0x0000;
+    RaisedException exc = exception_wrapper(segment_load_wrapper, (void *) &args);
+
+    // Expected: #GP(0), SS is the same as before
+    TEST_ASSERT(exc.raised);
+    TEST_ASSERT_EQ_U32(exc.vector, EXC_GP);
+    TEST_ASSERT_EQ_U32(exc.error_code, 0);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_SS].selector, 0x10);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_SS].limit, 0xFFFFFFFF);
+    TEST_ASSERT(cpu.seg[SEG_SS].valid);
+
+    // Load SS with selector 0x0003: still null, the RPL bits do not count
+    args.selector = 0x0003;
+    exc = exception_wrapper(segment_load_wrapper, (void *) &args);
+
+    // Expected
+    TEST_ASSERT(exc.raised);
+    TEST_ASSERT_EQ_U32(exc.vector, EXC_GP);
+    TEST_ASSERT_EQ_U32(exc.error_code, 0);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_SS].selector, 0x10);
+
+    // Load DS with selector 0x0000
+    args.reg = SEG_DS;
+    args.selector = 0x0000;
+    exc = exception_wrapper(segment_load_wrapper, (void *) &args);
+
+    // Expected: no fault now, the register holds the selector and is marked not usable
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_DS].selector, 0x0000);
+    TEST_ASSERT(!cpu.seg[SEG_DS].valid);
+
+    // Load ES with selector 0x0003
+    args.reg = SEG_ES;
+    args.selector = 0x0003;
+    exc = exception_wrapper(segment_load_wrapper, (void *) &args);
+
+    // Expected: the selector is kept with its RPL bits
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_ES].selector, 0x0003);
+    TEST_ASSERT(!cpu.seg[SEG_ES].valid);
+
+    // Expected: the null descriptor in the GDT is not marked accessed
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x8E84 + 4), 0x00000000);
+    fixture_destroy();
 }
 TEST_CASE(real_mode_load_keeps_limit_and_rights) {
     fixture_init(MEM_EXTENDED_BASE);
@@ -895,7 +966,61 @@ TEST_CASE(real_mode_load_keeps_limit_and_rights) {
     fixture_destroy();
 }
 TEST_CASE(accessed_bit_written_on_every_load) {
-    TEST_SKIP(M2);
+    fixture_init(MEM_EXTENDED_BASE);
+    LoadArgs args;
+
+    // Initial values: protected mode at CPL=0, entry 0x18 is data that is not present
+    load_grub_gdt(&cpu);
+    write_table_entry(&cpu, cpu.gdtr.base, 0x18, 0x00CF1200, 0x0000FFFF);
+    cpu_set_mode(&cpu, CPU_MODE_PROTECTED);
+    cpu_set_cpl(&cpu, 0);
+
+    // Load DS with selector 0x10, access=0x92
+    args.reg = SEG_DS;
+    args.selector = 0x10;
+    RaisedException exc = exception_wrapper(segment_load_wrapper, (void *) &args);
+
+    // Expected: bit set in the table and in the register
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(mem_read8(cpu.mem, 0x8E84 + 0x10 + 5), 0x93);    // access=0x93
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_DS].type, 0x3);                      // type=0x3
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_DS].limit, 0xFFFFFFFF);
+    TEST_ASSERT(cpu.seg[SEG_DS].valid);
+
+    // Load ES with the same selector, the bit is already set
+    args.reg = SEG_ES;
+    exc = exception_wrapper(segment_load_wrapper, (void *) &args);
+
+    // Expected: the entry is the same as after the first load
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x8E84 + 0x10),     0x0000FFFF);
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x8E84 + 0x10 + 4), 0x00CF9300);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_ES].type, 0x3);
+
+    // Load SS with selector 0x20, access=0x92
+    args.reg = SEG_SS;
+    args.selector = 0x20;
+    exc = exception_wrapper(segment_load_wrapper, (void *) &args);
+
+    // Expected
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(mem_read8(cpu.mem, 0x8E84 + 0x20 + 5), 0x93);    // access=0x93
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_SS].type, 0x3);
+
+    // Load FS with selector 0x18, the load faults
+    args.reg = SEG_FS;
+    args.selector = 0x18;
+    exc = exception_wrapper(segment_load_wrapper, (void *) &args);
+
+    // Expected: #NP(0x18), the bit is not written when the load faults
+    TEST_ASSERT(exc.raised);
+    TEST_ASSERT_EQ_U32(exc.vector, EXC_NP);
+    TEST_ASSERT_EQ_U32(exc.error_code, 0x18);
+    TEST_ASSERT_EQ_U32(mem_read8(cpu.mem, 0x8E84 + 0x18 + 5), 0x12);    // access=0x12
+
+    // Expected: entry 0x08 was never loaded
+    TEST_ASSERT_EQ_U32(mem_read8(cpu.mem, 0x8E84 + 0x08 + 5), 0x9A);    // access=0x9A
+    fixture_destroy();
 }
 
 TEST_MAIN_BEGIN("segment")
