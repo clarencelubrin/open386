@@ -29,7 +29,6 @@ void op_std(CPU *cpu, X86Insn *insn) {
 }
 /* Clear interrupt flag  */
 void op_cli(CPU *cpu, X86Insn *insn) {
-    exec_precheck(cpu, insn);
     // Clear interrupt flag if the CPL <= IOPL
     if(cpu_get_cpl(cpu) <= IOPL(cpu->eflags))
         flags_set(cpu, EFLAGS_IF, false);
@@ -38,7 +37,6 @@ void op_cli(CPU *cpu, X86Insn *insn) {
 }
 /* Set interrupt flag */
 void op_sti(CPU *cpu, X86Insn *insn) {
-    exec_precheck(cpu, insn);
     // Set interrupt flag if the CPL <= IOPL
     if(cpu_get_cpl(cpu) <= IOPL(cpu->eflags)) {
         if(!flags_get(cpu, EFLAGS_IF)) {

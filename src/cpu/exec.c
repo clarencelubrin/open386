@@ -32,7 +32,7 @@ void exec_precheck(CPU *cpu, const X86Insn *insn) {
     // IOPL sensitive insn in protected mode checks cpl <= iopl
     if(insn->entry->flags & OPF_IOPL_SENSITIVE  && 
         cpu_get_mode(cpu) == CPU_MODE_PROTECTED && 
-        prot_iopl_permits(cpu))
+        !prot_iopl_permits(cpu))
         cpu_raise_exception(cpu, EXC_GP, 0);
     // V8086 iopl sensitive requires iopl=3
     if(insn->entry->flags & OPF_IOPL_SENSITIVE && 
