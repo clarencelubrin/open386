@@ -26,10 +26,9 @@ void prot_far_jump(CPU *cpu, u16 selector, u32 offset, u8 opsize);
 void prot_far_call(CPU *cpu, u16 selector, u32 offset, u8 opsize);
 void prot_far_return(CPU *cpu, u16 pop_bytes, u8 opsize);
 /* Transfer through a call gate: privilege check, parameter copy, stack switch. */
-void prot_call_gate_transfer(CPU *cpu, u16 gate_selector, const GateDescriptor *gate,
-                             bool is_call, u8 opsize);
+void prot_call_gate_transfer(CPU *cpu, u16 gate_selector, const GateDescriptor *gate, u8 opsize);
 /* Direct transfer to a code segment (conforming or not). Sets the Accessed bit in d on success. */
-void prot_code_segment_transfer(CPU *cpu, u16 selector, SegmentDescriptor *d, u32 desc_linear_addr, u32 offset, bool is_call, u8 opsize);
+void prot_code_segment_transfer(CPU *cpu, u16 selector, SegmentDescriptor *d, u32 desc_linear_addr, u32 offset, u8 opsize, u8 operation);
 /* Copy `count` parameters from the outer stack during an inter-level call. */
 void prot_copy_gate_parameters(CPU *cpu, u16 old_ss, u32 old_esp, u8 count, bool dword_params);
 

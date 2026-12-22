@@ -142,9 +142,9 @@ void op_call_rm(CPU *cpu, X86Insn *insn) {
     call_relative(cpu, insn, OPC_CALL_RM);
 }
 void op_call_far(CPU *cpu, X86Insn *insn) {
+    u32 sel = 0, off = 0;
     switch(cpu_get_mode(cpu)){
         case CPU_MODE_REAL: {
-            u32 sel = 0, off = 0;
             read_far_pointer(cpu, insn, &sel, &off);        // read selector and offset
             off = cpu_check_target(cpu, insn->opsize, off, cpu->seg[SEG_CS].limit);
             // Push CS first, 32-bit opsize pushes a dword
@@ -158,7 +158,8 @@ void op_call_far(CPU *cpu, X86Insn *insn) {
         }
         case CPU_MODE_PROTECTED:
             // Protected rules
-            O386_STUB_TODO(M2);
+            read_far_pointer(cpu, insn, &sel, &off);        // read selector and offset
+            prot_far_call(cpu, sel, off, insn->opsize);
             break;
         case CPU_MODE_V8086:
             // V86 rules
@@ -191,7 +192,7 @@ void op_ret_far(CPU *cpu, X86Insn *insn) {
         }
         case CPU_MODE_PROTECTED:
             // Protected rules
-            O386_STUB_TODO(M2);
+            prot_far_return(cpu, insn->op_count ? insn->ops[0].imm : 0, insn->opsize);
             break;
         case CPU_MODE_V8086:
             // V86 rules

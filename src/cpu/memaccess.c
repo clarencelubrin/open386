@@ -34,7 +34,9 @@ void cpu_write_bytes(CPU *cpu, u8 seg, u32 offset, const void *src, u32 len) {
     O386_STUB_TODO(M1);
 }
 void cpu_check_access(CPU *cpu, u8 seg, u32 offset, u32 len, enum mem_access access) {
-    O386_STUB_TODO(M1);
+    SegCache *sc = &cpu->seg[seg];
+    cpu_check_segment_limit(cpu, sc, seg, offset, len, access);
+    cpu_check_segment_type(cpu, sc, seg, access);
 }
 u8 cpu_fetch8(CPU *cpu) {
     u32 value = cpu_fetch(cpu, SEG_CS, cpu->eip, SIZE_BYTE);
