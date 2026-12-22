@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include "cpu/cpu.h"
 #include "cpu/protection.h"
+#include "cpu/memaccess.h"
 
 /* Perform protection check for data segments*/
 bool prot_data_access_allowed(const CPU *cpu, const SegmentDescriptor *d, u8 rpl) {
@@ -30,8 +31,8 @@ void prot_check_io(CPU *cpu, u16 port, u8 size) {
 void prot_check_iopl_sensitive(CPU *cpu) {
     O386_STUB_TODO(M2);
 }
-/* Validates the selector, fetches descriptor, and decides which path handles it */
-void prot_far_jump(CPU *cpu, u16 selector, u32 offset, u8 opsize) {
+/* Shared code for far jump and far call, let the caller choose the is_call option */
+static void prot_far_control(CPU *cpu, u16 selector, u32 offset, bool is_call, u8 opsize) {
     // Reject the null selector for the far jump
     if(SEL_IS_NULL(selector)) cpu_raise_exception(cpu, EXC_GP, 0);
     // Fetch the descriptor then parse the raw descriptor
@@ -43,31 +44,35 @@ void prot_far_jump(CPU *cpu, u16 selector, u32 offset, u8 opsize) {
     // Dispatch the type
     // Code segment
     if(desc_is_code(&desc)){
-        prot_code_segment_transfer(cpu, selector, &desc, desc_linear_addr, offset, false, opsize);
+        prot_code_segment_transfer(cpu, selector, &desc, desc_linear_addr, offset, is_call, opsize);
     }
     // Call gate, 16-bit or 32-bit
     else if(!desc.s && (desc.type == DESC_SYS_CALLGATE16 || desc.type == DESC_SYS_CALLGATE32)) {
         O386_STUB_TODO(M2);
-        LOG(LOG_ERROR, LOGC_CPU, "prot_far_jump call gate not implemented, selector %04X type %d", selector, desc.type);
+        LOG(LOG_ERROR, LOGC_CPU, "prot_far_control call gate not implemented, selector %04X type %d", selector, desc.type);
         abort();
     }
     // Task gate
     else if(!desc.s && desc.type == DESC_SYS_TASKGATE) {
         O386_STUB_TODO(M3);
-        LOG(LOG_ERROR, LOGC_CPU, "prot_far_jump task gate not implemented, selector %04X", selector);
+        LOG(LOG_ERROR, LOGC_CPU, "prot_far_control task gate not implemented, selector %04X", selector);
         abort();
     }
     // Task state segment
     else if(desc_is_tss(&desc)) {
         O386_STUB_TODO(M3);
-        LOG(LOG_ERROR, LOGC_CPU, "prot_far_jump TSS not implemented, selector %04X type %d", selector, desc.type);
+        LOG(LOG_ERROR, LOGC_CPU, "prot_far_control TSS not implemented, selector %04X type %d", selector, desc.type);
         abort();
     }
     // Anything else is not a jump target: data, LDT, interrupt and trap gates, reserved types
     else cpu_raise_exception(cpu, EXC_GP, ERRCODE_SELECTOR(selector, false));
 }
+/* Validates the selector, fetches descriptor, and decides which path handles it */
+void prot_far_jump(CPU *cpu, u16 selector, u32 offset, u8 opsize) {
+    prot_far_control(cpu, selector, offset, false, opsize);
+}
 void prot_far_call(CPU *cpu, u16 selector, u32 offset, u8 opsize) {
-    O386_STUB_TODO(M2);
+    prot_far_control(cpu, selector, offset, true, opsize);
 }
 void prot_far_return(CPU *cpu, u16 pop_bytes, u8 opsize) {
     O386_STUB_TODO(M2);
@@ -88,13 +93,24 @@ void prot_code_segment_transfer(CPU *cpu, u16 selector, SegmentDescriptor *d, u3
     // Present check for the descriptor
     if(!d->present)
         cpu_raise_exception(cpu, EXC_NP, ERRCODE_SELECTOR(selector, false));
+    // For a call, the stack must have room for the return address
+    // Both pushes land just below the stack pointer, wrapped by the stack width
+    if(is_call) {
+        u32 mask = cpu_stack_mask(cpu);
+        u32 esp  = cpu->gpr[REG_ESP];
+        u32 cs_slot  = (esp - opsize)     & mask;   // first push: old CS
+        u32 eip_slot = (esp - 2 * opsize) & mask;   // second push: old EIP
+        cpu_check_access(cpu, SEG_SS, cs_slot,  opsize, ACCESS_WRITE);
+        cpu_check_access(cpu, SEG_SS, eip_slot, opsize, ACCESS_WRITE);
+    }
     // Offset check
     // Mask the offset according to the offsize
     // then compare againts the new descriptor limit
     u32 masked_offset = cpu_check_target(cpu, opsize, offset, d->limit);
     // For a call, push the old CS and EIP after every check and before the commit
     if(is_call) {
-        O386_STUB_TODO(M2); 
+        cpu_push(cpu, cpu->seg[SEG_CS].selector, opsize);
+        cpu_push(cpu, cpu->eip, opsize);
     }
     // Commit the new descriptor
     d->type |= DESC_TYPE_ACCESSED;
