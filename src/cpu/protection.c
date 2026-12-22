@@ -4,12 +4,18 @@
  * @author Lubrin, Clarence, U.
  * @details Privilege checks and gated transfers.
  */
+#include <stdlib.h>
 #include "cpu/cpu.h"
 #include "cpu/protection.h"
 
+/* Perform protection check for data segments*/
 bool prot_data_access_allowed(const CPU *cpu, const SegmentDescriptor *d, u8 rpl) {
-    O386_STUB_TODO(M2);
-    return false;
+    // System descriptors are never loaded into a data segment register
+    if(desc_is_system(d)) return false;
+    // Conforming code is accessible from any privilege level, no check
+    if(desc_is_conforming_code(d)) return true;
+    // Data or nonconforming code: both RPL and CPL must be less than or equal to DPL
+    return (rpl <= d->dpl) && (cpu_get_cpl(cpu) <= d->dpl);
 }
 void prot_require_cpl0(CPU *cpu) {
     O386_STUB_TODO(M2);
@@ -24,8 +30,41 @@ void prot_check_io(CPU *cpu, u16 port, u8 size) {
 void prot_check_iopl_sensitive(CPU *cpu) {
     O386_STUB_TODO(M2);
 }
+/* Validates the selector, fetches descriptor, and decides which path handles it */
 void prot_far_jump(CPU *cpu, u16 selector, u32 offset, u8 opsize) {
-    O386_STUB_TODO(M2);
+    // Reject the null selector for the far jump
+    if(SEL_IS_NULL(selector)) cpu_raise_exception(cpu, EXC_GP, 0);
+    // Fetch the descriptor then parse the raw descriptor
+    // to the segment descriptor
+    DescriptorRaw raw; 
+    SegmentDescriptor desc;
+    u32 desc_linear_addr = descriptor_fetch(cpu, selector, &raw, EXC_GP, ERRCODE_SELECTOR(selector, false));
+    descriptor_parse(&raw, &desc);
+    // Dispatch the type
+    // Code segment
+    if(desc_is_code(&desc)){
+        prot_code_segment_transfer(cpu, selector, &desc, desc_linear_addr, offset, false, opsize);
+    }
+    // Call gate, 16-bit or 32-bit
+    else if(!desc.s && (desc.type == DESC_SYS_CALLGATE16 || desc.type == DESC_SYS_CALLGATE32)) {
+        O386_STUB_TODO(M2);
+        LOG(LOG_ERROR, LOGC_CPU, "prot_far_jump call gate not implemented, selector %04X type %d", selector, desc.type);
+        abort();
+    }
+    // Task gate
+    else if(!desc.s && desc.type == DESC_SYS_TASKGATE) {
+        O386_STUB_TODO(M3);
+        LOG(LOG_ERROR, LOGC_CPU, "prot_far_jump task gate not implemented, selector %04X", selector);
+        abort();
+    }
+    // Task state segment
+    else if(desc_is_tss(&desc)) {
+        O386_STUB_TODO(M3);
+        LOG(LOG_ERROR, LOGC_CPU, "prot_far_jump TSS not implemented, selector %04X type %d", selector, desc.type);
+        abort();
+    }
+    // Anything else is not a jump target: data, LDT, interrupt and trap gates, reserved types
+    else cpu_raise_exception(cpu, EXC_GP, ERRCODE_SELECTOR(selector, false));
 }
 void prot_far_call(CPU *cpu, u16 selector, u32 offset, u8 opsize) {
     O386_STUB_TODO(M2);
@@ -33,10 +72,36 @@ void prot_far_call(CPU *cpu, u16 selector, u32 offset, u8 opsize) {
 void prot_far_return(CPU *cpu, u16 pop_bytes, u8 opsize) {
     O386_STUB_TODO(M2);
 }
-void prot_call_gate_transfer(CPU *cpu, u16 gate_selector, const GateDescriptor *gate,
-                             bool is_call, u8 opsize) { O386_STUB_TODO(M2); }
-void prot_code_segment_transfer(CPU *cpu, u16 selector, const SegmentDescriptor *d, u32 offset,
-                                bool is_call, u8 opsize) { O386_STUB_TODO(M2); }
+void prot_call_gate_transfer(CPU *cpu, u16 gate_selector, const GateDescriptor *gate, bool is_call, u8 opsize) {
+    O386_STUB_TODO(M2); 
+}
+/* Holds every check for direct transfer to a code segment, then commits */
+void prot_code_segment_transfer(CPU *cpu, u16 selector, SegmentDescriptor *d, u32 desc_linear_addr, u32 offset, bool is_call, u8 opsize) {
+    u8 cpl = cpu_get_cpl(cpu);
+    // Privilege check by conforming bit
+    // For conforming descriptor, RPL is not checked, DPL <= CPL
+    if(desc_is_conforming_code(d) && d->dpl > cpl) 
+        cpu_raise_exception(cpu, EXC_GP, ERRCODE_SELECTOR(selector, false));
+    // While for nonconforming descriptor, RPL <= CPL, DPL = CPL
+    if(!desc_is_conforming_code(d) && (SEL_RPL(selector) > cpl || d->dpl != cpl)) 
+        cpu_raise_exception(cpu, EXC_GP, ERRCODE_SELECTOR(selector, false));
+    // Present check for the descriptor
+    if(!d->present)
+        cpu_raise_exception(cpu, EXC_NP, ERRCODE_SELECTOR(selector, false));
+    // Offset check
+    // Mask the offset according to the offsize
+    // then compare againts the new descriptor limit
+    u32 masked_offset = cpu_check_target(cpu, opsize, offset, d->limit);
+    // For a call, push the old CS and EIP after every check and before the commit
+    if(is_call) {
+        O386_STUB_TODO(M2); 
+    }
+    // Commit the new descriptor
+    d->type |= DESC_TYPE_ACCESSED;
+    segment_load_cs(cpu, selector, d, cpu_get_cpl(cpu));
+    descriptor_set_accessed(cpu, desc_linear_addr);
+    cpu->eip = masked_offset;
+}
 void prot_copy_gate_parameters(CPU *cpu, u16 old_ss, u32 old_esp, u8 count, bool dword_params) {
     O386_STUB_TODO(M2);
 }

@@ -166,7 +166,7 @@ bool flags_parity_even(u8 v) {
     return (v & 1) == 0;
 }
 u32 flags_popf_writable_mask(const CPU *cpu, u8 opsize) {
-    switch(cpu_current_mode(cpu)) {
+    switch(cpu_get_mode(cpu)) {
         case CPU_MODE_REAL: {
             // Real mode runs at CPL 0, so IOPL and IF are writable
             u32 mask = (EFLAGS_STATUS_MASK | EFLAGS_TF | EFLAGS_IF | EFLAGS_DF | EFLAGS_IOPL_MASK | EFLAGS_NT);
@@ -184,6 +184,6 @@ u32 flags_popf_writable_mask(const CPU *cpu, u8 opsize) {
             O386_STUB_TODO(M5);
             break;
     }
-    LOG(LOG_ERROR, LOGC_CPU, "flags_popf_writable_mask cpu mode unknown, currently set to %d", cpu->mode);
+    LOG(LOG_ERROR, LOGC_CPU, "flags_popf_writable_mask cpu mode unknown, currently set to %d", cpu_get_mode(cpu));
     abort();
 }

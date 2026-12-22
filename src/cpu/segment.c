@@ -92,6 +92,8 @@
  */
 #include "cpu/cpu.h"
 #include "cpu/segment.h"
+#include "cpu/memaccess.h"
+#include "cpu/protection.h"
 
 static const char *const system_names[16] = {
     [DESC_SYS_RESERVED0]   = "Reserved",
@@ -188,34 +190,138 @@ void descriptor_pack(const SegmentDescriptor *desc, DescriptorRaw *out) {
     out->hi = base_hi | granularity | reserved_set | db | avl | lim_hi | 
               present | dpl | s | type | base_mid; 
 }
+/* Fetch the descriptor table entry from the selector index */
 u32 descriptor_fetch(CPU *cpu, u16 selector, DescriptorRaw *out, u8 fault_vector, u32 fault_error_code) { 
-    O386_STUB_TODO(M2); 
-    return 0; 
+    // Reject out-of-range selector first
+    if(!descriptor_in_table_limit(cpu, selector)) cpu_raise_exception(cpu, fault_vector, fault_error_code);
+    // Calculate the linear address of the entry
+    // base + index*8
+    u32 desc_laddr = SEL_INDEX(selector) * 8;
+    u32 entry_laddr = (SEL_IS_LDT(selector)) ? cpu->ldtr.base + desc_laddr : cpu->gdtr.base + desc_laddr;
+    // Read 8 bytes into out
+    out->lo = cpu_sys_read(cpu, entry_laddr, SIZE_DWORD);
+    out->hi = cpu_sys_read(cpu, entry_laddr+4, SIZE_DWORD);
+    return entry_laddr; 
 }
+/* Check if a selector is within the descriptor table limit */
 bool descriptor_in_table_limit(const CPU *cpu, u16 selector) {
-    O386_STUB_TODO(M2);
-    return false;
+    // Table limit is checked to the last valid byte of the descriptor
+    // Convert selector to appropriate segment descriptor location (by multiplying 8)
+    u32 base_entry = SEL_INDEX(selector) * 8;
+    // TI bit decides between gdtr and ldtr registers.
+    // LDTR register branch. Uses 32-bit limit and valid flag
+    if(SEL_IS_LDT(selector)) {
+        // Limit is the address of the last valid byte
+        if(!cpu->ldtr.valid || base_entry + 7 > cpu->ldtr.limit) 
+            return false;
+    }
+    // GDTR register branch. Uses 16-bit limit
+    else {
+        if(base_entry + 7 > cpu->gdtr.limit) 
+            return false;
+    }
+    return true;
 }
 void descriptor_set_accessed(CPU *cpu, u32 desc_linear_addr) {
-    O386_STUB_TODO(M2);
+    // Access bit on lowest bit of the type bits of the descriptor
+    // Type bits located on the 6th byte of desc_linear_addr
+    u8 desc_byte = cpu_sys_read(cpu, desc_linear_addr+5, SIZE_BYTE);
+    // Write the 6th byte of desc_linear_address with access byte set
+    cpu_sys_write(cpu, desc_linear_addr+5, SIZE_BYTE, desc_byte | DESC_TYPE_ACCESSED);
 }
 void descriptor_set_tss_busy(CPU *cpu, u32 desc_linear_addr, bool busy) {
     O386_STUB_TODO(M3);
 }
+void segment_cache_from_descriptor(SegCache *cache, u16 selector, const SegmentDescriptor *desc) {
+    // Selector is not part of the descriptor, the caller gives it
+    cache->selector = selector;
+    cache->base = desc->base;
+    // Byte-granular limit, already expanded when G=1
+    cache->limit = desc->limit;
+    cache->type = desc->type;
+    cache->s = desc->s;
+    cache->dpl = desc->dpl;
+    cache->present = desc->present;
+    cache->db = desc->db;
+    cache->granularity = desc->granularity;
+    cache->avl = desc->avl;
+    // A loaded descriptor makes the register usable
+    cache->valid = true;
+}
 void segment_load(CPU *cpu, enum x86_sreg reg, u16 selector) {
-    O386_STUB_TODO(M2);
+    switch(reg) {
+        case SEG_SS: {
+            // Null selector can never be loaded into SS
+            if(SEL_IS_NULL(selector)) 
+                cpu_raise_exception(cpu, EXC_GP, 0);
+            // Selector RPL must equal CPL
+            if(SEL_RPL(selector) != cpu_get_cpl(cpu)) 
+                cpu_raise_exception(cpu, EXC_GP, ERRCODE_SELECTOR(selector, false));
+            // Selector index must be within its descriptor table limits (checked within descriptor fetch)
+            DescriptorRaw raw;
+            SegmentDescriptor desc;
+            u32 desc_addr = descriptor_fetch(cpu, selector, &raw, EXC_GP, ERRCODE_SELECTOR(selector, false));
+            descriptor_parse(&raw, &desc);
+            // AR byte must indicate a writable data segment
+            if(!desc_is_writable_data(&desc))   
+                cpu_raise_exception(cpu, EXC_GP, ERRCODE_SELECTOR(selector, false));
+            // DPL in the AR byte must equal CPL
+            if(desc.dpl != cpu_get_cpl(cpu)) 
+                cpu_raise_exception(cpu, EXC_GP, ERRCODE_SELECTOR(selector, false));
+            // Segment must be marked present
+            if(!desc.present)  
+                cpu_raise_exception(cpu, EXC_SS, ERRCODE_SELECTOR(selector, false));
+            // Every check passed: set the Accessed bit in the table and in the loaded type
+            descriptor_set_accessed(cpu, desc_addr);
+            desc.type |= DESC_TYPE_ACCESSED;
+            segment_cache_from_descriptor(&cpu->seg[reg], selector, &desc);
+            break;
+        }
+        case SEG_DS: case SEG_ES: case SEG_FS: case SEG_GS: {
+            // If loaded with null selector, load segment register with selector
+            // Then clear descriptor valid bit. The descriptor table is not read
+            if(SEL_IS_NULL(selector)) {
+                cpu->seg[reg].selector = selector;
+                cpu->seg[reg].valid = false;
+                break;
+            }
+            // Selector index must be within its descriptor table limits (checked within descriptor fetch)
+            DescriptorRaw raw;
+            SegmentDescriptor desc;
+            u32 desc_addr = descriptor_fetch(cpu, selector, &raw, EXC_GP, ERRCODE_SELECTOR(selector, false));
+            descriptor_parse(&raw, &desc);
+            // AR byte must indicate data or readable code segment
+            if(!desc_is_data(&desc) && !desc_is_readable_code(&desc))   
+                cpu_raise_exception(cpu, EXC_GP, ERRCODE_SELECTOR(selector, false));
+            // IF data or nonconforming code segment
+            // THEN both the RPL and the CPL must be less than or equal to DPL in AR byte
+            if(!prot_data_access_allowed(cpu, &desc, SEL_RPL(selector))) 
+                cpu_raise_exception(cpu, EXC_GP, ERRCODE_SELECTOR(selector, false));
+            // Segment must be marked present
+            if(!desc.present)  
+                cpu_raise_exception(cpu, EXC_NP, ERRCODE_SELECTOR(selector, false));
+            // Every check passed: set the Accessed bit in the table and in the loaded type
+            descriptor_set_accessed(cpu, desc_addr);
+            desc.type |= DESC_TYPE_ACCESSED;
+            segment_cache_from_descriptor(&cpu->seg[reg], selector, &desc);
+            break;
+        }
+        default: break;
+    }
 }
 void segment_load_cs(CPU *cpu, u16 selector, const SegmentDescriptor *desc, u8 new_cpl) {
-    O386_STUB_TODO(M2);
+    // Replace the RPL bits of the selector with the new CPL
+    u16 cs_selector = (selector & ~SEL_RPL_MASK) | (new_cpl & SEL_RPL_MASK);
+    // Fill the CS cache
+    segment_cache_from_descriptor(&cpu->seg[SEG_CS], cs_selector, desc);
+    // Then set the new cpl to the CPU's cpl
+    cpu_set_cpl(cpu, new_cpl);
 }
 void segment_load_real_mode(CPU *cpu, enum x86_sreg reg, u16 selector) {
     cpu->seg[reg].selector = selector;          // Set the selector
     cpu->seg[reg].base = (u32) selector << 4;   // base = sel << 4
     cpu->seg[reg].valid = true;
     // leave limit/rights as they are
-}
-void segment_cache_from_descriptor(SegCache *cache, u16 selector, const SegmentDescriptor *desc) {
-    O386_STUB_TODO(M2);
 }
 void segment_cache_init_real_mode(SegCache *cache, u16 selector) {
     O386_STUB_TODO(M1);

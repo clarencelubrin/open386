@@ -14,6 +14,7 @@
 #ifdef open386_WITH_SDL
 #include <stdlib.h>
 #include <SDL.h>
+#include "ui/icon.h"
 
 #define SDL_WINDOW_TITLE        "open386"
 #define SDL_WINDOW_TITLE_GRAB   "open386 - Ctrl+Alt+G releases the mouse"
@@ -95,6 +96,20 @@ static void set_grab(SDLState *s, bool grab) {
     SDL_SetRelativeMouseMode(grab ? SDL_TRUE : SDL_FALSE);          // hides the pointer, reports motion only
     SDL_SetWindowTitle(s->window, grab ? SDL_WINDOW_TITLE_GRAB : SDL_WINDOW_TITLE);
 }
+/* helper: give the window the open386 mark as its icon, the window just keeps the host default if this fails */
+static void set_icon(SDL_Window *window) {
+    // The surface only wraps the table, SDL copies the pixels when the icon is set
+    // The cast drops const because the surface API takes a writable pointer, nothing writes through it
+    SDL_Surface *icon = SDL_CreateRGBSurfaceWithFormatFrom((void *) icon_argb, ICON_SIZE, ICON_SIZE, 32,
+                                                           ICON_SIZE * (int) sizeof(u32),
+                                                           SDL_PIXELFORMAT_ARGB8888);
+    if(!icon) {
+        LOG(LOG_WARN, LOGC_UI, "sdl: cannot build the window icon: %s", SDL_GetError());
+        return;
+    }
+    SDL_SetWindowIcon(window, icon);
+    SDL_FreeSurface(icon);
+}
 /* helper: draw the current VGA frame into the window, used for text and graphics modes alike */
 static void present(Display *d, const VGA *vga) {
     SDLState *s = d->priv;
@@ -159,6 +174,7 @@ static int sdl_init(Display *d, const Config *cfg) {
         return -1;
     }
     SDL_SetRenderDrawColor(s->renderer, 0, 0, 0, 255);
+    set_icon(s->window);
 
     // The texture is created by the first frame, when the VGA resolution is known
     d->priv     = s;

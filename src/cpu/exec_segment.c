@@ -31,7 +31,7 @@ void op_lxs(CPU *cpu, X86Insn *insn) {
     u32 off = cpu_read(cpu, m->seg, m->ea, insn->opsize);
     u32 sel = cpu_read(cpu, m->seg, m->ea + insn->opsize, SIZE_WORD);
 
-    switch(cpu_current_mode(cpu)){
+    switch(cpu_get_mode(cpu)){
         case CPU_MODE_REAL: 
             segment_load_real_mode(cpu, seg, sel);
             break;
@@ -42,7 +42,7 @@ void op_lxs(CPU *cpu, X86Insn *insn) {
             O386_STUB_TODO(M5);
             break;
         default:
-            LOG(LOG_ERROR, LOGC_CPU, "op_lxs cpu mode unknown, currently set to %d", cpu->mode);
+            LOG(LOG_ERROR, LOGC_CPU, "op_lxs cpu mode unknown, currently set to %d", cpu_get_mode(cpu));
             abort();
     }
 

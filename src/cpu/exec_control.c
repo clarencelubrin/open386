@@ -62,27 +62,23 @@
 #include "cpu/cpu.h"
 #include "cpu/exec.h"
 #include "cpu/memaccess.h"
+#include "cpu/protection.h"
+
 /* Shift double operation */
 typedef enum {
     OPC_CALL_REL,
     OPC_CALL_RM
 } CallOp;
 
-static u32 check_target(CPU *cpu, X86Insn *insn, u32 target, u32 limit) {
-    target &= exec_size_mask(insn->opsize);     // mask then check the bounds
-    if(target > limit)
-        cpu_raise_exception(cpu, EXC_GP, 0);
-    return target;
-}
 static void near_branch(CPU *cpu, X86Insn *insn, u32 target) {
-    target = check_target(cpu, insn, target, cpu->seg[SEG_CS].limit);
+    target = cpu_check_target(cpu, insn->opsize, target, cpu->seg[SEG_CS].limit);
     cpu->eip = target;
 }
 static void call_relative(CPU *cpu, X86Insn *insn, u8 call_op) {
     u32 target = (call_op == OPC_CALL_REL) ?                        // read target address
                     cpu->eip + insn->ops[0].imm :                   // relative address
                     exec_read_operand(cpu, insn, &insn->ops[0]);    // from operand
-    target = check_target(cpu, insn, target, cpu->seg[SEG_CS].limit);
+    target = cpu_check_target(cpu, insn->opsize, target, cpu->seg[SEG_CS].limit);
     cpu_push(cpu, cpu->eip, insn->opsize);      // push return address
     cpu->eip = target;                          // jump to the target address
 }
@@ -103,11 +99,13 @@ void op_jmp_rm(CPU *cpu, X86Insn *insn) {
     near_branch(cpu, insn, addr);
 }
 void op_jmp_far(CPU *cpu, X86Insn *insn) {
-    switch(cpu_current_mode(cpu)){
+    // Read the far pointer and get the selector and offset
+    u32 sel = 0, off = 0;
+    read_far_pointer(cpu, insn, &sel, &off);
+    // Jump according to the cpu mode
+    switch(cpu_get_mode(cpu)){
         case CPU_MODE_REAL: {
-            u32 sel = 0, off = 0;
-            read_far_pointer(cpu, insn, &sel, &off);
-            off = check_target(cpu, insn, off, cpu->seg[SEG_CS].limit);
+            off = cpu_check_target(cpu, insn->opsize, off, cpu->seg[SEG_CS].limit);
             // Load the segment selector and eip as offset
             segment_load_real_mode(cpu, SEG_CS, sel);
             cpu->eip = off;
@@ -115,14 +113,14 @@ void op_jmp_far(CPU *cpu, X86Insn *insn) {
         }
         case CPU_MODE_PROTECTED:
             // Protected rules
-            O386_STUB_TODO(M2);
+            prot_far_jump(cpu, sel, off, insn->opsize);
             break;
         case CPU_MODE_V8086:
             // V86 rules
             O386_STUB_TODO(M5);
             break;
         default:
-            LOG(LOG_ERROR, LOGC_CPU, "op_jmp_far cpu mode unknown, currently set to %d", cpu->mode);
+            LOG(LOG_ERROR, LOGC_CPU, "op_jmp_far cpu mode unknown, currently set to %d", cpu_get_mode(cpu));
             break;
     }
 }
@@ -144,11 +142,11 @@ void op_call_rm(CPU *cpu, X86Insn *insn) {
     call_relative(cpu, insn, OPC_CALL_RM);
 }
 void op_call_far(CPU *cpu, X86Insn *insn) {
-    switch(cpu_current_mode(cpu)){
+    switch(cpu_get_mode(cpu)){
         case CPU_MODE_REAL: {
             u32 sel = 0, off = 0;
             read_far_pointer(cpu, insn, &sel, &off);        // read selector and offset
-            off = check_target(cpu, insn, off, cpu->seg[SEG_CS].limit);
+            off = cpu_check_target(cpu, insn->opsize, off, cpu->seg[SEG_CS].limit);
             // Push CS first, 32-bit opsize pushes a dword
             cpu_push(cpu, cpu->seg[SEG_CS].selector, insn->opsize);
             // Then push the return offset
@@ -167,23 +165,23 @@ void op_call_far(CPU *cpu, X86Insn *insn) {
             O386_STUB_TODO(M5);
             break;
         default:
-            LOG(LOG_ERROR, LOGC_CPU, "op_call_far cpu mode unknown, currently set to %d", cpu->mode);
+            LOG(LOG_ERROR, LOGC_CPU, "op_call_far cpu mode unknown, currently set to %d", cpu_get_mode(cpu));
             break;
     }
 }
 void op_ret_near(CPU *cpu, X86Insn *insn) {
     u32 ip = cpu_stack_peek(cpu, 0, insn->opsize);  // get saved IP in the stack
-    ip = check_target(cpu, insn, ip, cpu->seg[SEG_CS].limit);
+    ip = cpu_check_target(cpu, insn->opsize, ip, cpu->seg[SEG_CS].limit);
     // pop + imm16 release, then restore the eip from the stack
     cpu_stack_adjust(cpu, insn->opsize + (insn->op_count ? insn->ops[0].imm : 0));
     cpu->eip = ip;
 }
 void op_ret_far(CPU *cpu, X86Insn *insn) {
-    switch(cpu_current_mode(cpu)){
+    switch(cpu_get_mode(cpu)){
         case CPU_MODE_REAL: {
             u32 ip = cpu_stack_peek(cpu, 0, insn->opsize);  // get saved IP in the stack
             u32 cs = cpu_stack_peek(cpu, insn->opsize, insn->opsize) & 0xFFFF;
-            ip = check_target(cpu, insn, ip, cpu->seg[SEG_CS].limit);
+            ip = cpu_check_target(cpu, insn->opsize, ip, cpu->seg[SEG_CS].limit);
             // pop + imm16 release, then restore the eip from the stack
             cpu_stack_adjust(cpu, 2*insn->opsize + (insn->op_count ? insn->ops[0].imm : 0));
             // Load CS and set EIP
@@ -200,7 +198,7 @@ void op_ret_far(CPU *cpu, X86Insn *insn) {
             O386_STUB_TODO(M5);
             break;
         default:
-            LOG(LOG_ERROR, LOGC_CPU, "op_ret_far cpu mode unknown, currently set to %d", cpu->mode);
+            LOG(LOG_ERROR, LOGC_CPU, "op_ret_far cpu mode unknown, currently set to %d", cpu_get_mode(cpu));
             break;
     }
 }

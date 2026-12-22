@@ -90,8 +90,8 @@ void cpu_reset(CPU *cpu) {
     cpu->nmi_pending = false;
     cpu->inhibit_interrupts = 0;
     cpu->lazy.op = FLAGOP_NONE;
-    cpu->mode = CPU_MODE_REAL;     
-    cpu->cpl = 0;
+    cpu_set_mode(cpu, CPU_MODE_REAL);
+    cpu_set_cpl(cpu, 0);
 
     // TODO: TLB Flush, for paging
 }
@@ -154,25 +154,50 @@ void cpu_set_intr(CPU *cpu, bool level) {
 void cpu_raise_nmi(CPU *cpu) {
     cpu->nmi_pending = true;
 }
-void cpu_update_mode(CPU *cpu) {
-    O386_STUB_TODO(M2);
-}
-enum cpu_mode cpu_current_mode(const CPU *cpu) {
+
+enum cpu_mode cpu_get_mode(const CPU *cpu) {
     // Processor can enter V86 mode by two means:
     // EFLAGS.VM=1 indicates that the new task is executin 8086 instructions, 
     // or from IRET indicates that the procedure to which control is being returned is an 8086 procedure
     if(cpu->eflags & EFLAGS_VM) return CPU_MODE_V8086;
+    
     // Real-address mode is in effect after a signal on the RESET pin
     // Processor enters protected mode when CR0.PE (protection enable) bit is enabled
     if(cpu->cr[CREG_CR0] & CR0_PE) return CPU_MODE_PROTECTED;
+
     return CPU_MODE_REAL;
 }
+void cpu_set_mode(CPU *cpu, u8 mode) {
+    // Directly manipulate VM and PE flags according to mode.
+    // Only used for initialization.
+    switch(mode) {
+        case CPU_MODE_REAL:
+            cpu->eflags &= ~(EFLAGS_VM);
+            cpu->cr[CREG_CR0] &= ~(CR0_PE);
+            break;
+        case CPU_MODE_PROTECTED:
+            cpu->eflags &= ~(EFLAGS_VM);
+            cpu->cr[CREG_CR0] |= (CR0_PE);
+            break;
+        case CPU_MODE_V8086:
+            cpu->eflags |= (EFLAGS_VM);
+            cpu->cr[CREG_CR0] |= (CR0_PE);
+            break;
+    }
+}
 u8 cpu_get_cpl(const CPU *cpu) {
-    O386_STUB_TODO(M2);
-    return 0;
+    // For real mode, cpl always return 0 
+    // While for V86 mode, cpl returns 3
+    // regardless of the actual value of cpl
+    enum cpu_mode mode = cpu_get_mode(cpu);
+    if(mode == CPU_MODE_REAL)  return 0;
+    if(mode == CPU_MODE_V8086) return 3;
+    // Else return the set value of cpl
+    return cpu->cpl;
 }
 void cpu_set_cpl(CPU *cpu, u8 cpl) {
-    O386_STUB_TODO(M2);
+    // Set the cpu->cpl value
+    cpu->cpl = cpl;
 }
 bool cpu_is_user_mode(const CPU *cpu) {
     O386_STUB_TODO(M3);
@@ -180,7 +205,7 @@ bool cpu_is_user_mode(const CPU *cpu) {
 }
 u8 cpu_default_opsize(const CPU *cpu) {
     // For CPU_MODE_REAL and CPU_MODE_V8086, default is 16 bits
-    if(cpu_current_mode(cpu) != CPU_MODE_PROTECTED) return SIZE_WORD;
+    if(cpu_get_mode(cpu) != CPU_MODE_PROTECTED) return SIZE_WORD;
     // For CPU_MODE_PROTECTED, every CS has a default operand-size attr
     // Attributes are selected with d (default size) flag in segment descriptor
     if(cpu->seg[SEG_CS].db) return SIZE_DWORD;
@@ -188,7 +213,7 @@ u8 cpu_default_opsize(const CPU *cpu) {
 }
 u8 cpu_default_addrsize(const CPU *cpu) {
     // For CPU_MODE_REAL and CPU_MODE_V8086, default is 16 bits
-    if(cpu_current_mode(cpu) != CPU_MODE_PROTECTED) return SIZE_WORD;
+    if(cpu_get_mode(cpu) != CPU_MODE_PROTECTED) return SIZE_WORD;
     // For CPU_MODE_PROTECTED, every CS has a default address-size attr
     // Attributes are selected with d (default size) flag in segment descriptor
     if(cpu->seg[SEG_CS].db) return SIZE_DWORD;
@@ -205,7 +230,7 @@ void cpu_write_cr0(CPU *cpu, u32 value) {
     u32 new = value & CR0_I386_WRITABLE;
     new |= old & CR0_ET;
     cpu->cr[0] = new;
-    if((old ^ new) & CR0_PE) cpu_update_mode(cpu);
+    if((old ^ new) & CR0_PE) cpu_set_cpl(cpu, 0);
     if((old ^ new) & CR0_PG) tlb_flush_all(cpu);
 }
 void cpu_write_cr3(CPU *cpu, u32 value) {
@@ -250,4 +275,10 @@ void cpu_dump_state(const CPU *cpu, FILE *out) {
 }
 void cpu_dump_segment(const SegCache *sc, const char *name, FILE *out) {
     O386_STUB_TODO(M1);
+}
+u32 cpu_check_target(CPU *cpu, u32 opsize, u32 target, u32 limit) {
+    target &= exec_size_mask(opsize);     // mask then check the bounds
+    if(target > limit)
+        cpu_raise_exception(cpu, EXC_GP, 0);
+    return target;
 }

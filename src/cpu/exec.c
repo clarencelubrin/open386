@@ -21,7 +21,7 @@ void exec_precheck(CPU *cpu, const X86Insn *insn) {
     u8 f = insn->entry->required_feature;
     if(f != CPUF_NONE && !cpu_has_feature(cpu, f))  
         cpu_raise_exception(cpu, EXC_UD, 0);
-    if(insn->entry->flags & OPF_REAL_UD && cpu_current_mode(cpu) == CPU_MODE_REAL)
+    if(insn->entry->flags & OPF_REAL_UD && cpu_get_mode(cpu) == CPU_MODE_REAL)
         cpu_raise_exception(cpu, EXC_UD, 0);
     // TODO: OPF_PRIVILEGED, OPF_IOPL_SENSITIVE, OPF_V86_SENSITIVE: protected-mode work, later
 }
