@@ -167,5 +167,5 @@ u32 cpu_get_reg(const CPU *cpu, u8 reg, u8 size);
 void cpu_set_reg(CPU *cpu, u8 reg, u8 size, u32 value);
 void cpu_dump_state(const CPU *cpu, FILE *out);
 void cpu_dump_segment(const SegCache *sc, const char *name, FILE *out);
-
+u32 cpu_check_target(CPU *cpu, u32 opsize, u32 target, u32 limit);
 #endif /* open386_CPU_CPU_H */

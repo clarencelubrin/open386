@@ -276,3 +276,9 @@ void cpu_dump_state(const CPU *cpu, FILE *out) {
 void cpu_dump_segment(const SegCache *sc, const char *name, FILE *out) {
     O386_STUB_TODO(M1);
 }
+u32 cpu_check_target(CPU *cpu, u32 opsize, u32 target, u32 limit) {
+    target &= exec_size_mask(opsize);     // mask then check the bounds
+    if(target > limit)
+        cpu_raise_exception(cpu, EXC_GP, 0);
+    return target;
+}

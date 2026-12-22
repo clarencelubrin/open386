@@ -222,7 +222,6 @@ bool descriptor_in_table_limit(const CPU *cpu, u16 selector) {
     }
     return true;
 }
-/* Set accessed bit on the descriptor table entry. Must only be called for code and data descriptors (S=1) */
 void descriptor_set_accessed(CPU *cpu, u32 desc_linear_addr) {
     // Access bit on lowest bit of the type bits of the descriptor
     // Type bits located on the 6th byte of desc_linear_addr
@@ -233,7 +232,6 @@ void descriptor_set_accessed(CPU *cpu, u32 desc_linear_addr) {
 void descriptor_set_tss_busy(CPU *cpu, u32 desc_linear_addr, bool busy) {
     O386_STUB_TODO(M3);
 }
-/* Loads segment cache (of cpu) from descriptor and selector */
 void segment_cache_from_descriptor(SegCache *cache, u16 selector, const SegmentDescriptor *desc) {
     // Selector is not part of the descriptor, the caller gives it
     cache->selector = selector;
@@ -312,7 +310,12 @@ void segment_load(CPU *cpu, enum x86_sreg reg, u16 selector) {
     }
 }
 void segment_load_cs(CPU *cpu, u16 selector, const SegmentDescriptor *desc, u8 new_cpl) {
-    O386_STUB_TODO(M2);
+    // Replace the RPL bits of the selector with the new CPL
+    u16 cs_selector = (selector & ~SEL_RPL_MASK) | (new_cpl & SEL_RPL_MASK);
+    // Fill the CS cache
+    segment_cache_from_descriptor(&cpu->seg[SEG_CS], cs_selector, desc);
+    // Then set the new cpl to the CPU's cpl
+    cpu_set_cpl(cpu, new_cpl);
 }
 void segment_load_real_mode(CPU *cpu, enum x86_sreg reg, u16 selector) {
     cpu->seg[reg].selector = selector;          // Set the selector
