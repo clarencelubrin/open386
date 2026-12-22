@@ -94,7 +94,7 @@
 #include "cpu/segment.h"
 #include "cpu/memaccess.h"
 #include "cpu/protection.h"
-
+#include "cpu/interrupt.h"
 static const char *const system_names[16] = {
     [DESC_SYS_RESERVED0]   = "Reserved",
     [DESC_SYS_TSS16_AVAIL] = "16-bit TSS (Available)",
@@ -329,8 +329,30 @@ void segment_cache_init_real_mode(SegCache *cache, u16 selector) {
 void segment_invalidate_for_cpl(CPU *cpu, u8 new_cpl) {
     O386_STUB_TODO(M2);
 }
+/* Load LDT register */
 void ldtr_load(CPU *cpu, u16 selector) {
-    O386_STUB_TODO(M2);
+    // A null selector is legal, it marks the LDTR invalid without reading the table
+    if(SEL_IS_NULL(selector)) {
+        cpu->ldtr.valid = false;
+        cpu->ldtr.selector = selector;
+        return;
+    }
+    // The selector must point into the GDT
+    if(SEL_IS_LDT(selector))
+        cpu_raise_exception(cpu, EXC_GP, ERRCODE_SELECTOR(selector, false));
+    DescriptorRaw raw;
+    SegmentDescriptor desc;
+    // Fetch does the table-limit check and raises the fault passed in
+    descriptor_fetch(cpu, selector, &raw, EXC_GP, ERRCODE_SELECTOR(selector, false));
+    descriptor_parse(&raw, &desc);
+    // The entry must be a system descriptor of type LDT
+    if(desc.s || desc.type != DESC_SYS_LDT)
+        cpu_raise_exception(cpu, EXC_GP, ERRCODE_SELECTOR(selector, false));
+    // Check if present
+    if(!desc.present)
+        cpu_raise_exception(cpu, EXC_NP, ERRCODE_SELECTOR(selector, false));
+    // Every check passed, copy the parsed descriptor to the LDTR cache
+    segment_cache_from_descriptor(&cpu->ldtr, selector, &desc);
 }
 void tr_load(CPU *cpu, u16 selector) {
     O386_STUB_TODO(M3);
