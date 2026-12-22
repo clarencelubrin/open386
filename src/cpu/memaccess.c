@@ -88,14 +88,26 @@ u32 cpu_logical_to_linear(CPU *cpu, u8 seg, u32 offset, u8 size, enum mem_access
     return sc->base + offset;
 }
 void cpu_check_segment_limit(CPU *cpu, const SegCache *sc, u8 seg, u32 offset, u32 len, enum mem_access access) { 
-    // Expand-up
+    // Check if the segment is valid
+    if(!sc->valid) cpu_raise_exception(cpu, EXC_GP, 0); 
     u32 last = len - 1;
-    if (offset > sc->limit || last > sc->limit - offset) {
-        if(seg == SEG_SS)   cpu_raise_exception(cpu, EXC_SS, 0);
-        else                cpu_raise_exception(cpu, EXC_GP, 0);
+    // Expand-down, a data segment only (the same bit means conforming in a code segment)
+    if(sc->s && !(sc->type & DESC_TYPE_CODE) && (sc->type & DESC_TYPE_DATA_EXPAND_DOWN)) {
+        // Valid offsets run from limit + 1 up to 64K - 1 (B=0) or 4G - 1 (B=1)
+        // The cached limit is already scaled by granularity
+        u32 high_bound = (sc->db) ? 0xFFFFFFFF : 0xFFFF;
+        if (offset <= sc->limit || offset > high_bound || last > high_bound - offset) {
+            if(seg == SEG_SS)   cpu_raise_exception(cpu, EXC_SS, 0);
+            else                cpu_raise_exception(cpu, EXC_GP, 0);
+        }
+    } 
+    // Expand-up
+    else {
+        if (offset > sc->limit || last > sc->limit - offset) {
+            if(seg == SEG_SS)   cpu_raise_exception(cpu, EXC_SS, 0);
+            else                cpu_raise_exception(cpu, EXC_GP, 0);
+        }
     }
-    // Expand-down for M2
-    // O386_STUB_TODO(M2);
 }
 void cpu_check_segment_type(CPU *cpu, const SegCache *sc, u8 seg, enum mem_access access) {
     // Exempt real mode and V86 mode from protection
