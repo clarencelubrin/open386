@@ -25,11 +25,13 @@ bool prot_data_access_allowed(const CPU *cpu, const SegmentDescriptor *d, u8 rpl
     return (rpl <= d->dpl) && (cpu_get_cpl(cpu) <= d->dpl);
 }
 void prot_require_cpl0(CPU *cpu) {
-    O386_STUB_TODO(M2);
+    // Real mode succeeds everytime (since cpl=0 by default)
+    // V86 mode fails everytime (cpl=3 by default)
+    if(cpu_get_cpl(cpu) != 0) cpu_raise_exception(cpu, EXC_GP, 0);
 }
-bool prot_iopl_permits(const CPU *cpu) {
-    O386_STUB_TODO(M2);
-    return true;
+bool prot_iopl_permits(CPU *cpu) {
+    u32 iopl = IOPL(cpu_get_eflags(cpu));
+    return cpu_get_cpl(cpu) <= iopl;
 }
 void prot_check_io(CPU *cpu, u16 port, u8 size) {
     O386_STUB_TODO(M2);

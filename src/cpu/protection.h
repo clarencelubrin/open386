@@ -17,7 +17,7 @@ bool prot_data_access_allowed(const CPU *cpu, const SegmentDescriptor *d, u8 rpl
 /* Privileged instruction at CPL != 0 -> #GP(0). */
 void prot_require_cpl0(CPU *cpu);
 /* IOPL check for CLI/STI/IN/OUT…: protected mode requires CPL <= IOPL; V86 uses the IOPB for I/O. */
-bool prot_iopl_permits(const CPU *cpu);
+bool prot_iopl_permits(CPU *cpu);
 void prot_check_io(CPU *cpu, u16 port, u8 size);            /* #GP(0) on violation */
 void prot_check_iopl_sensitive(CPU *cpu);                    /* CLI/STI/PUSHF/POPF/INT n/IRET in V86 */
 

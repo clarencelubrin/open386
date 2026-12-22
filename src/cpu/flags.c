@@ -6,6 +6,8 @@
  */
 #include "cpu/cpu.h"
 #include "cpu/exec.h"
+#include "cpu/protection.h"
+
 const char *const x86_cond_names[16] = {"O", "NO", "B", "NB", "E", "NE", "BE", "NBE",
                                         "S", "NS", "P", "NP", "L", "NL", "LE", "NLE"};
 /* Check if flagop op have old records that needs to be unchanged */
@@ -165,11 +167,12 @@ bool flags_parity_even(u8 v) {
     v ^= v >> 1;
     return (v & 1) == 0;
 }
-u32 flags_popf_writable_mask(const CPU *cpu, u8 opsize) {
+u32 flags_popf_writable_mask(CPU *cpu, u8 opsize) {
+    u32 mask;
     switch(cpu_get_mode(cpu)) {
         case CPU_MODE_REAL: {
             // Real mode runs at CPL 0, so IOPL and IF are writable
-            u32 mask = (EFLAGS_STATUS_MASK | EFLAGS_TF | EFLAGS_IF | EFLAGS_DF | EFLAGS_IOPL_MASK | EFLAGS_NT);
+            mask = (EFLAGS_STATUS_MASK | EFLAGS_TF | EFLAGS_IF | EFLAGS_DF | EFLAGS_IOPL_MASK | EFLAGS_NT);
             if(opsize == 4) mask |= EFLAGS_RF;
             // post-386 bits (AC, ID)
             // Add only if the model has the feature
@@ -177,8 +180,13 @@ u32 flags_popf_writable_mask(const CPU *cpu, u8 opsize) {
         }
         case CPU_MODE_PROTECTED:
             // Protected rules
-            O386_STUB_TODO(M2);
-            break;
+            // IOPL is altered only when executing at cpl=0
+            // IF is altered only if iopl <= cpl
+            mask = (EFLAGS_STATUS_MASK | EFLAGS_TF | EFLAGS_DF | EFLAGS_NT);
+            if(opsize == 4)            mask |= EFLAGS_RF;
+            if(cpu_get_cpl(cpu) == 0)  mask |= EFLAGS_IOPL_MASK;
+            if(prot_iopl_permits(cpu)) mask |= EFLAGS_IF;
+            return mask;
         case CPU_MODE_V8086:
             // V86 rules
             O386_STUB_TODO(M5);
