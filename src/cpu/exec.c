@@ -8,6 +8,7 @@
 #include "cpu/memaccess.h"
 #include "cpu/exec.h"
 #include "util/log.h"
+#include "cpu/protection.h"
 
 void exec_instruction(CPU *cpu, X86Insn *insn) {
     exec_precheck(cpu, insn);
@@ -19,11 +20,24 @@ void exec_instruction(CPU *cpu, X86Insn *insn) {
 }
 void exec_precheck(CPU *cpu, const X86Insn *insn) {
     u8 f = insn->entry->required_feature;
+    u32 iopl = IOPL(cpu_get_eflags(cpu));
     if(f != CPUF_NONE && !cpu_has_feature(cpu, f))  
         cpu_raise_exception(cpu, EXC_UD, 0);
     if(insn->entry->flags & OPF_REAL_UD && cpu_get_mode(cpu) == CPU_MODE_REAL)
         cpu_raise_exception(cpu, EXC_UD, 0);
-    // TODO: OPF_PRIVILEGED, OPF_IOPL_SENSITIVE, OPF_V86_SENSITIVE: protected-mode work, later
+    // Privileged instruction in protected mode requires cpl=0
+    if(insn->entry->flags & OPF_PRIVILEGED)
+        prot_require_cpl0(cpu);
+    // IOPL sensitive insn in protected mode checks cpl <= iopl
+    if(insn->entry->flags & OPF_IOPL_SENSITIVE  && 
+        cpu_get_mode(cpu) == CPU_MODE_PROTECTED && 
+        !prot_iopl_permits(cpu))
+        cpu_raise_exception(cpu, EXC_GP, 0);
+    // V8086 iopl sensitive requires iopl=3
+    if(insn->entry->flags & OPF_V86_SENSITIVE  && 
+        cpu_get_mode(cpu) == CPU_MODE_V8086    && 
+        iopl < 3)
+        cpu_raise_exception(cpu, EXC_GP, 0);
 }
 u32 exec_read_operand(CPU *cpu, const X86Insn *insn, const Operand *op) {
     if(op->size != 1 && op->size != 2 && op->size != 4) {

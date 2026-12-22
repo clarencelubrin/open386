@@ -219,8 +219,31 @@ TEST_CASE(condition_codes_match_appendix_d) {
 
     fixture_destroy();
 }
-TEST_CASE(popf_mask_iopl_only_at_cpl0_if_only_when_cpl_le_iopl) {
-    TEST_SKIP(M2);
+TEST_CASE(popf_mask_follows_cpl_and_iopl) {
+    fixture_init(MEM_EXTENDED_BASE);
+    u8 count_wrong = 0;
+    for(u8 cpl=0; cpl<4; cpl++) {
+        for(u8 iopl=0; iopl<4; iopl++) {
+            // Initial values
+            cpu_set_mode(&cpu, CPU_MODE_PROTECTED);
+            cpu_set_cpl(&cpu, cpl);
+            cpu.eflags = (u32) iopl << EFLAGS_IOPL_SHIFT;
+            u32 mask = flags_popf_writable_mask(&cpu, SIZE_WORD);
+            // Expected
+            bool iopl_writable = (cpl == 0);
+            bool if_writable = (cpl <= iopl);
+            // Assert
+            if(((mask & EFLAGS_IOPL_MASK) == EFLAGS_IOPL_MASK) != iopl_writable) count_wrong++;
+            if(!iopl_writable && (mask & EFLAGS_IOPL_MASK) != 0) count_wrong++;
+            if(((mask & EFLAGS_IF) != 0) != if_writable) count_wrong++;
+            // The status flags, TF, DF and NT do not depend on privilege, VM is never writable
+            if((mask & EFLAGS_STATUS_MASK) != EFLAGS_STATUS_MASK) count_wrong++;
+            if((mask & (EFLAGS_TF | EFLAGS_DF | EFLAGS_NT)) != (EFLAGS_TF | EFLAGS_DF | EFLAGS_NT)) count_wrong++;
+            if(mask & EFLAGS_VM) count_wrong++;
+        }
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    fixture_destroy();
 }
 TEST_CASE(reserved_bit1_always_set_and_ac_id_not_writable_on_i386dx) {
     TEST_SKIP(M2);
@@ -261,7 +284,7 @@ TEST_RUN(logic_ops_clear_cf_of);
 TEST_RUN(shift_count_masked_to_five_bits);
 TEST_RUN(shift_count_zero_leaves_flags);
 TEST_RUN(condition_codes_match_appendix_d);
-TEST_RUN(popf_mask_iopl_only_at_cpl0_if_only_when_cpl_le_iopl);
+TEST_RUN(popf_mask_follows_cpl_and_iopl);
 TEST_RUN(reserved_bit1_always_set_and_ac_id_not_writable_on_i386dx);
 TEST_RUN(flag_set_and_clear_touch_only_that_bit);
 TEST_RUN(cpu_get_eflags_forces_reserved_bit1);

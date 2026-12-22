@@ -74,8 +74,10 @@ void op_lmsw(CPU *cpu, X86Insn *insn) {
 void op_smsw(CPU *cpu, X86Insn *insn) {
     exec_write_operand(cpu, insn, &insn->ops[0], cpu->cr[0] & 0xFFFF);
 }
+/* Clear task-switched flag in CR0 */
 void op_clts(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
+    u32 new_cr0 = cpu->cr[CREG_CR0] & ~CR0_TS;
+    cpu_write_cr0(cpu, new_cr0);
 }
 /* Move control register*/
 void op_mov_cr(CPU *cpu, X86Insn *insn) {

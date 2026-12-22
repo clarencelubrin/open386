@@ -105,7 +105,7 @@ void flags_set(CPU *cpu, u32 flag_bit, bool value);
 bool cpu_test_condition(CPU *cpu, enum x86_cond cond);
 bool flags_parity_even(u8 value);
 /* Mask of EFLAGS bits that POPF/IRET may change for the current CPL/IOPL/mode. */
-u32 flags_popf_writable_mask(const CPU *cpu, u8 opsize);
+u32 flags_popf_writable_mask(CPU *cpu, u8 opsize);
 extern const char *const x86_cond_names[16];
 
 #endif /* open386_CPU_FLAGS_H */

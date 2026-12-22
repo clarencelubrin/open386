@@ -3,11 +3,14 @@
  * @author Lubrin, Clarence, U.
  * @details Protected-mode control transfer tests: far jump, far call and far return to a code segment, privilege rules
  *          for conforming and nonconforming segments, the pushed return address, faults and their error codes.
+ *          Privileged and IOPL-sensitive instructions at each CPL, CLTS.
  */
 #include "test.h"
 #include "cpu/cpu.h"
 #include "cpu/segment.h"
 #include "cpu/protection.h"
+#include "cpu/decode.h"
+#include "cpu/exec.h"
 #include "cpu_fixture.h"
 
 /* write a raw descriptor into the entry of a descriptor table that selector points to */
@@ -82,6 +85,31 @@ static void push_return_address32(CPU *cpu, u16 selector, u32 offset) {
     set_stack(cpu, true, 0x2000);
     mem_write32(cpu->mem, 0x2000, offset);                  // return EIP
     mem_write32(cpu->mem, 0x2004, 0xFFFF0000 | selector);   // return CS, the padding half is not zero
+}
+/* wrapper function that decodes and executes the instruction at CS:EIP, used for exception_wrapper func arg */
+static void run_instruction_wrapper(CPU *cpu, void *_args) {
+    decode_instruction(cpu, &cpu->cur);
+    exec_instruction(cpu, &cpu->cur);
+}
+/* enter protected mode at a CPL and IOPL with flat 16-bit code, data and stack segments */
+static void set_protected_cpl_iopl(CPU *cpu, u8 cpl, u8 iopl) {
+    cpu_set_mode(cpu, CPU_MODE_PROTECTED);
+    cpu_set_cpl(cpu, cpl);
+    cpu->seg[SEG_CS].selector = 0x08 | cpl;
+    cpu->seg[SEG_CS].base = 0;
+    cpu->seg[SEG_CS].limit = 0xFFFF;
+    cpu->seg[SEG_CS].type = 0xB;
+    cpu->eflags = (cpu->eflags & ~EFLAGS_IOPL_MASK) | ((u32) iopl << EFLAGS_IOPL_SHIFT);
+    cpu->gpr[REG_ESP] = 0x2000;
+}
+/* load one instruction at 0x0000:0x8000 and execute it, returns the raised exception */
+static RaisedException run_instruction(CPU *cpu, u8 *bytes, u8 n) {
+    load_code(cpu, 0x8000, bytes, n);
+    return exception_wrapper(run_instruction_wrapper, NULL);
+}
+/* true when the exception is #GP(0) */
+static bool is_gp0(RaisedException exc) {
+    return exc.raised && exc.vector == EXC_GP && exc.error_code == 0;
 }
 TEST_CASE(far_jump_loads_cs_and_eip) {
     fixture_init(MEM_EXTENDED_BASE);
@@ -1178,6 +1206,238 @@ TEST_CASE(far_ret_instruction_returns_and_releases_imm16) {
     TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESP], 0x2010);           // ESP=0x2000+8+8
     fixture_destroy();
 }
+TEST_CASE(privileged_instructions_at_cpl3_raise_gp_0) {
+    fixture_init(MEM_EXTENDED_BASE);
+    u8 count_wrong = 0;
+    // HLT, CLTS, MOV CR0/EAX, MOV EAX/CR0, MOV DR0/EAX, LGDT [BX], LIDT [BX], LMSW AX, LLDT AX, LTR AX
+    u8 code[10][3] = {
+        {0xF4, 0x90, 0x90}, {0x0F, 0x06, 0x90}, {0x0F, 0x22, 0xC0}, {0x0F, 0x20, 0xC0}, {0x0F, 0x23, 0xC0},
+        {0x0F, 0x01, 0x17}, {0x0F, 0x01, 0x1F}, {0x0F, 0x01, 0xF0}, {0x0F, 0x00, 0xD0}, {0x0F, 0x00, 0xD8}
+    };
+    for(u8 i=0; i<10; i++) {
+        // Initial values
+        set_protected_cpl_iopl(&cpu, 3, 3);     // IOPL does not help a privileged instruction
+        cpu.cr[CREG_CR0] |= CR0_TS;
+        cpu.gpr[REG_EAX] = 0;
+        cpu.gpr[REG_EBX] = 0x3000;
+        u32 prev_cr0 = cpu.cr[CREG_CR0];
+        u32 prev_gdtr_base = cpu.gdtr.base;
+        u32 prev_idtr_base = cpu.idtr.base;
+        RaisedException exc = run_instruction(&cpu, code[i], 3);
+        // Expected: #GP(0) and nothing changed
+        if(!is_gp0(exc)) count_wrong++;
+        if(cpu.halted) count_wrong++;
+        if(cpu.cr[CREG_CR0] != prev_cr0) count_wrong++;
+        if(cpu.gdtr.base != prev_gdtr_base) count_wrong++;
+        if(cpu.idtr.base != prev_idtr_base) count_wrong++;
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    fixture_destroy();
+}
+TEST_CASE(privileged_at_cpl1_and_cpl2_raise_gp_0) {
+    fixture_init(MEM_EXTENDED_BASE);
+    u8 count_wrong = 0;
+    for(u8 cpl=1; cpl<3; cpl++) {
+        // Initial values
+        set_protected_cpl_iopl(&cpu, cpl, 3);
+        RaisedException exc = run_instruction(&cpu, (u8[]){0x0F, 0x06}, 2);    // 0F 06 = CLTS
+        if(!is_gp0(exc)) count_wrong++;
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    fixture_destroy();
+}
+TEST_CASE(hlt_at_cpl0_halts) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values
+    set_protected_cpl_iopl(&cpu, 0, 0);
+    RaisedException exc = run_instruction(&cpu, (u8[]){0xF4}, 1);       // F4 = HLT
+    // Expected
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT(cpu.halted);
+    fixture_destroy();
+}
+TEST_CASE(lgdt_at_cpl0_loads_gdtr) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values: limit=0x0027, base=0x00008E84 at DS:0x3000
+    set_protected_cpl_iopl(&cpu, 0, 0);
+    cpu.gpr[REG_EBX] = 0x3000;
+    mem_write16(cpu.mem, 0x3000, 0x0027);
+    mem_write32(cpu.mem, 0x3002, 0x00008E84);
+    RaisedException exc = run_instruction(&cpu, (u8[]){0x66, 0x0F, 0x01, 0x17}, 4);     // 66 0F 01 17 = LGDT [BX]
+    // Expected
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu.gdtr.limit, 0x0027);
+    TEST_ASSERT_EQ_U32(cpu.gdtr.base, 0x00008E84);
+    fixture_destroy();
+}
+TEST_CASE(mov_from_cr0_at_cpl0_reads_cr0) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values
+    set_protected_cpl_iopl(&cpu, 0, 0);
+    cpu.gpr[REG_EAX] = 0;
+    RaisedException exc = run_instruction(&cpu, (u8[]){0x0F, 0x20, 0xC0}, 3);   // 0F 20 C0 = MOV EAX, CR0
+    // Expected
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_EAX], cpu.cr[CREG_CR0]);
+    TEST_ASSERT(cpu.gpr[REG_EAX] & CR0_PE);
+    fixture_destroy();
+}
+TEST_CASE(privileged_instructions_pass_in_real_mode) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values
+    cpu.cr[CREG_CR0] |= CR0_TS;
+    RaisedException exc = run_instruction(&cpu, (u8[]){0x0F, 0x06}, 2);     // 0F 06 = CLTS
+    // Expected
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT(!(cpu.cr[CREG_CR0] & CR0_TS));
+
+    exc = run_instruction(&cpu, (u8[]){0xF4}, 1);                           // F4 = HLT
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT(cpu.halted);
+    fixture_destroy();
+}
+TEST_CASE(store_instructions_are_not_privileged) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values
+    set_protected_cpl_iopl(&cpu, 3, 0);
+    cpu.gdtr.base = 0x00008E84;
+    cpu.gdtr.limit = 0x0027;
+    cpu.idtr.base = 0x00012340;
+    cpu.idtr.limit = 0x07FF;
+    cpu.gpr[REG_EAX] = 0;
+    cpu.gpr[REG_EBX] = 0x3000;
+
+    // 0F 01 E0 = SMSW AX
+    RaisedException exc = run_instruction(&cpu, (u8[]){0x0F, 0x01, 0xE0}, 3);
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_EAX] & 0xFFFF, cpu.cr[CREG_CR0] & 0xFFFF);
+
+    // 0F 01 07 = SGDT [BX]
+    exc = run_instruction(&cpu, (u8[]){0x0F, 0x01, 0x07}, 3);
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(mem_read16(cpu.mem, 0x3000), 0x0027);
+
+    // 0F 01 0F = SIDT [BX]
+    exc = run_instruction(&cpu, (u8[]){0x0F, 0x01, 0x0F}, 3);
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(mem_read16(cpu.mem, 0x3000), 0x07FF);
+    fixture_destroy();
+}
+TEST_CASE(clts_clears_only_ts) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values
+    set_protected_cpl_iopl(&cpu, 0, 0);
+    cpu.cr[CREG_CR0] |= CR0_TS | CR0_MP | CR0_EM;
+    u32 prev_cr0 = cpu.cr[CREG_CR0];
+    RaisedException exc = run_instruction(&cpu, (u8[]){0x0F, 0x06}, 2);     // 0F 06 = CLTS
+    // Expected: TS=0, every other bit is the same as before
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu.cr[CREG_CR0], prev_cr0 & ~CR0_TS);
+    TEST_ASSERT_EQ_U32(cpu_get_mode(&cpu), CPU_MODE_PROTECTED);
+    TEST_ASSERT_EQ_U32(cpu_get_cpl(&cpu), 0);
+    fixture_destroy();
+}
+TEST_CASE(cli_at_cpl_above_iopl_raises_gp_0) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values
+    set_protected_cpl_iopl(&cpu, 3, 0);     // CPL=3, IOPL=0
+    cpu.eflags |= EFLAGS_IF;
+    RaisedException exc = run_instruction(&cpu, (u8[]){0xFA}, 1);       // FA = CLI
+    // Expected
+    TEST_ASSERT(is_gp0(exc));
+    TEST_ASSERT(cpu.eflags & EFLAGS_IF);    // IF=1
+    fixture_destroy();
+}
+TEST_CASE(cli_at_cpl_within_iopl_clears_if) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values
+    set_protected_cpl_iopl(&cpu, 3, 3);     // CPL=3, IOPL=3
+    cpu.eflags |= EFLAGS_IF;
+    RaisedException exc = run_instruction(&cpu, (u8[]){0xFA}, 1);       // FA = CLI
+    // Expected
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT(!(cpu.eflags & EFLAGS_IF)); // IF=0
+    fixture_destroy();
+}
+TEST_CASE(sti_at_cpl_above_iopl_raises_gp_0) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values
+    set_protected_cpl_iopl(&cpu, 2, 1);     // CPL=2, IOPL=1
+    RaisedException exc = run_instruction(&cpu, (u8[]){0xFB}, 1);       // FB = STI
+    // Expected
+    TEST_ASSERT(is_gp0(exc));
+    TEST_ASSERT(!(cpu.eflags & EFLAGS_IF)); // IF=0
+    fixture_destroy();
+}
+TEST_CASE(sti_at_cpl_within_iopl_sets_if) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values
+    set_protected_cpl_iopl(&cpu, 0, 0);     // CPL=0, IOPL=0
+    RaisedException exc = run_instruction(&cpu, (u8[]){0xFB}, 1);       // FB = STI
+    // Expected
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT(cpu.eflags & EFLAGS_IF);    // IF=1
+    fixture_destroy();
+}
+TEST_CASE(cli_sti_allowed_only_when_cpl_at_most_iopl) {
+    fixture_init(MEM_EXTENDED_BASE);
+    u8 count_wrong = 0;
+    for(u8 cpl=0; cpl<4; cpl++) {
+        for(u8 iopl=0; iopl<4; iopl++) {
+            // Initial values
+            set_protected_cpl_iopl(&cpu, cpl, iopl);
+            bool allowed = cpl <= iopl;
+            // FA = CLI
+            RaisedException exc = run_instruction(&cpu, (u8[]){0xFA}, 1);
+            if(exc.raised == allowed) count_wrong++;
+            if(!allowed && !is_gp0(exc)) count_wrong++;
+            // FB = STI
+            exc = run_instruction(&cpu, (u8[]){0xFB}, 1);
+            if(exc.raised == allowed) count_wrong++;
+            if(!allowed && !is_gp0(exc)) count_wrong++;
+        }
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    fixture_destroy();
+}
+TEST_CASE(port_io_at_cpl_within_iopl_passes) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values
+    set_protected_cpl_iopl(&cpu, 0, 0);     // CPL=0, IOPL=0
+    RaisedException exc = run_instruction(&cpu, (u8[]){0xE4, 0x80}, 2);     // E4 80 = IN AL, 0x80
+    TEST_ASSERT(!exc.raised);
+
+    set_protected_cpl_iopl(&cpu, 3, 3);     // CPL=3, IOPL=3
+    exc = run_instruction(&cpu, (u8[]){0xE6, 0x80}, 2);                     // E6 80 = OUT 0x80, AL
+    TEST_ASSERT(!exc.raised);
+    fixture_destroy();
+}
+TEST_CASE(popf_at_cpl3_keeps_iopl_and_if_without_fault) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values: CPL=3, IOPL=0, IF=0, the popped word asks for IOPL=3, IF=1, CF=1
+    set_protected_cpl_iopl(&cpu, 3, 0);
+    mem_write16(cpu.mem, 0x2000, 0x3203);
+    RaisedException exc = run_instruction(&cpu, (u8[]){0x9D}, 1);       // 9D = POPF
+    // Expected: no fault, the privileged bits are the same as before
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESP], 0x2002);
+    TEST_ASSERT(cpu_get_eflags(&cpu) & EFLAGS_CF);                      // CF=1
+    TEST_ASSERT(!(cpu_get_eflags(&cpu) & EFLAGS_IF));                   // IF=0
+    TEST_ASSERT_EQ_U32(IOPL(cpu_get_eflags(&cpu)), 0);                  // IOPL=0
+    fixture_destroy();
+}
+TEST_CASE(popf_at_cpl0_loads_iopl_and_if) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values: CPL=0, IOPL=0, IF=0, the popped word asks for IOPL=3, IF=1
+    set_protected_cpl_iopl(&cpu, 0, 0);
+    mem_write16(cpu.mem, 0x2000, 0x3202);
+    RaisedException exc = run_instruction(&cpu, (u8[]){0x9D}, 1);       // 9D = POPF
+    // Expected
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT(cpu_get_eflags(&cpu) & EFLAGS_IF);                      // IF=1
+    TEST_ASSERT_EQ_U32(IOPL(cpu_get_eflags(&cpu)), 3);                  // IOPL=3
+    fixture_destroy();
+}
 
 TEST_MAIN_BEGIN("protection")
 TEST_RUN(far_jump_loads_cs_and_eip);
@@ -1231,4 +1491,20 @@ TEST_RUN(far_return_offset_past_new_limit_raises_gp_0);
 TEST_RUN(far_return_cs_slot_outside_stack_raises_ss_0);
 TEST_RUN(far_return_fault_changes_nothing);
 TEST_RUN(far_ret_instruction_returns_and_releases_imm16);
+TEST_RUN(privileged_instructions_at_cpl3_raise_gp_0);
+TEST_RUN(privileged_at_cpl1_and_cpl2_raise_gp_0);
+TEST_RUN(hlt_at_cpl0_halts);
+TEST_RUN(lgdt_at_cpl0_loads_gdtr);
+TEST_RUN(mov_from_cr0_at_cpl0_reads_cr0);
+TEST_RUN(privileged_instructions_pass_in_real_mode);
+TEST_RUN(store_instructions_are_not_privileged);
+TEST_RUN(clts_clears_only_ts);
+TEST_RUN(cli_at_cpl_above_iopl_raises_gp_0);
+TEST_RUN(cli_at_cpl_within_iopl_clears_if);
+TEST_RUN(sti_at_cpl_above_iopl_raises_gp_0);
+TEST_RUN(sti_at_cpl_within_iopl_sets_if);
+TEST_RUN(cli_sti_allowed_only_when_cpl_at_most_iopl);
+TEST_RUN(port_io_at_cpl_within_iopl_passes);
+TEST_RUN(popf_at_cpl3_keeps_iopl_and_if_without_fault);
+TEST_RUN(popf_at_cpl0_loads_iopl_and_if);
 TEST_MAIN_END()

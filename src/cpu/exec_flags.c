@@ -29,24 +29,15 @@ void op_std(CPU *cpu, X86Insn *insn) {
 }
 /* Clear interrupt flag  */
 void op_cli(CPU *cpu, X86Insn *insn) {
-    // Clear interrupt flag if the CPL <= IOPL
-    if(cpu_get_cpl(cpu) <= IOPL(cpu->eflags))
-        flags_set(cpu, EFLAGS_IF, false);
-    else
-        cpu_raise_exception(cpu, EXC_GP, 0);
+    // Clear interrupt flag
+    flags_set(cpu, EFLAGS_IF, false);
 }
 /* Set interrupt flag */
 void op_sti(CPU *cpu, X86Insn *insn) {
-    // Set interrupt flag if the CPL <= IOPL
-    if(cpu_get_cpl(cpu) <= IOPL(cpu->eflags)) {
-        if(!flags_get(cpu, EFLAGS_IF)) {
-            flags_set(cpu, EFLAGS_IF, true);
-            cpu->inhibit_interrupts = 1;
-        }
+    if(!flags_get(cpu, EFLAGS_IF)) {
         flags_set(cpu, EFLAGS_IF, true);
+        cpu->inhibit_interrupts = 1;
     }
-    else
-        cpu_raise_exception(cpu, EXC_GP, 0);
 }
 /* Load flags to AH register */
 void op_lahf(CPU *cpu, X86Insn *insn) {
