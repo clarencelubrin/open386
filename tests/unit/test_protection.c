@@ -1,8 +1,8 @@
 /********************************************* Protection Tests *********************************************
  * @file test_protection.c
  * @author Lubrin, Clarence, U.
- * @details Protected-mode control transfer tests: far jump to a code segment, privilege rules for
- *          conforming and nonconforming segments, faults and their error codes.
+ * @details Protected-mode control transfer tests: far jump and far call to a code segment, privilege rules
+ *          for conforming and nonconforming segments, the pushed return address, faults and their error codes.
  */
 #include "test.h"
 #include "cpu/cpu.h"
@@ -47,6 +47,25 @@ typedef struct {
 static void prot_far_jump_wrapper(CPU *cpu, void *_args) {
     FarJumpArgs *args = (FarJumpArgs*) _args;
     prot_far_jump(cpu, args->selector, args->offset, args->opsize);
+}
+/* arguments of prot_far_call */
+typedef struct {
+    u16 selector;
+    u32 offset;
+    u8 opsize;
+} FarCallArgs;
+/* wrapper function for prot_far_call used for exception_wrapper func arg */
+static void prot_far_call_wrapper(CPU *cpu, void *_args) {
+    FarCallArgs *args = (FarCallArgs*) _args;
+    prot_far_call(cpu, args->selector, args->offset, args->opsize);
+}
+/* give SS a flat expand-up stack of 16-bit or 32-bit width and set the stack pointer */
+static void set_stack(CPU *cpu, bool b, u32 esp) {
+    cpu->seg[SEG_SS].base = 0;
+    cpu->seg[SEG_SS].type = 0x3;
+    cpu->seg[SEG_SS].db = b;
+    cpu->seg[SEG_SS].limit = b ? 0xFFFFFFFF : 0xFFFF;
+    cpu->gpr[REG_ESP] = esp;
 }
 TEST_CASE(far_jump_loads_cs_and_eip) {
     fixture_init(MEM_EXTENDED_BASE);
@@ -443,6 +462,327 @@ TEST_CASE(far_jmp_instruction_enters_32bit_code) {
     TEST_ASSERT_EQ_U32(cpu_default_opsize(&cpu), SIZE_DWORD);
     fixture_destroy();
 }
+TEST_CASE(far_call_32bit_pushes_cs_then_eip) {
+    fixture_init(MEM_EXTENDED_BASE);
+    FarCallArgs args;
+    load_protected_gdt(&cpu);
+    set_stack(&cpu, true, 0x2000);
+    mem_write32(cpu.mem, 0x1FFC, 0xFFFFFFFF);
+
+    // Call 0x08:0x8789 with a 32-bit operand, from 0x1000:0x1234
+    args.selector = 0x08;
+    args.offset = 0x8789;
+    args.opsize = SIZE_DWORD;
+    RaisedException exc = exception_wrapper(prot_far_call_wrapper, (void *) &args);
+
+    // Expected: two dwords, CS above EIP, the upper half of the CS slot is zero
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESP], 0x1FF8);               // ESP=0x1FF8
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x1FFC), 0x00001000);    // old CS
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x1FF8), 0x00001234);    // old EIP
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_CS].selector, 0x08);         // CS=0x08
+    TEST_ASSERT_EQ_U32(cpu.eip, 0x8789);                        // EIP=0x8789
+    fixture_destroy();
+}
+TEST_CASE(far_call_16bit_pushes_two_words) {
+    fixture_init(MEM_EXTENDED_BASE);
+    FarCallArgs args;
+    load_protected_gdt(&cpu);
+    set_stack(&cpu, false, 0xABCD2000);
+    mem_write32(cpu.mem, 0x1FF8, 0xFFFFFFFF);
+
+    // Call 0x08 with a 16-bit operand, the upper half of the offset is not used
+    args.selector = 0x08;
+    args.offset = 0x12345678;
+    args.opsize = SIZE_WORD;
+    RaisedException exc = exception_wrapper(prot_far_call_wrapper, (void *) &args);
+
+    // Expected: two words, the upper half of ESP is kept on a 16-bit stack
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESP], 0xABCD1FFC);           // SP=0x1FFC
+    TEST_ASSERT_EQ_U32(mem_read16(cpu.mem, 0x1FFE), 0x1000);    // old CS
+    TEST_ASSERT_EQ_U32(mem_read16(cpu.mem, 0x1FFC), 0x1234);    // old IP
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x1FF8), 0xFFFFFFFF);    // nothing below the two words
+    TEST_ASSERT_EQ_U32(cpu.eip, 0x5678);                        // EIP=0x5678
+    fixture_destroy();
+}
+TEST_CASE(far_call_loads_cs_like_a_far_jump) {
+    fixture_init(MEM_EXTENDED_BASE);
+    FarCallArgs args;
+    load_protected_gdt(&cpu);
+    set_stack(&cpu, true, 0x2000);
+
+    // Call selector 0x08, access=0x9A
+    args.selector = 0x08;
+    args.offset = 0x8789;
+    args.opsize = SIZE_DWORD;
+    RaisedException exc = exception_wrapper(prot_far_call_wrapper, (void *) &args);
+
+    // Expected
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_CS].selector, 0x08);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_CS].base, 0);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_CS].limit, 0xFFFFFFFF);
+    TEST_ASSERT(cpu.seg[SEG_CS].db);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_CS].type, 0xB);                              // type=0xB
+    TEST_ASSERT_EQ_U32(cpu_get_cpl(&cpu), 0);                                   // CPL=0
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x8E84 + 0x08 + 4), 0x00CF9B00);     // access=0x9B
+    fixture_destroy();
+}
+TEST_CASE(far_call_conforming_keeps_cpl) {
+    fixture_init(MEM_EXTENDED_BASE);
+    FarCallArgs args;
+    load_protected_gdt(&cpu);
+    set_stack(&cpu, true, 0x2000);
+
+    // Initial values: CPL=3, target is conforming code with DPL=0
+    cpu_set_cpl(&cpu, 3);
+    args.selector = 0x18;
+    args.offset = 0x0100;
+    args.opsize = SIZE_WORD;
+    RaisedException exc = exception_wrapper(prot_far_call_wrapper, (void *) &args);
+
+    // Expected: the RPL bits of CS are the CPL
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu_get_cpl(&cpu), 3);                   // CPL=3
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_CS].selector, 0x1B);         // CS=0x1B
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESP], 0x1FFC);
+    fixture_destroy();
+}
+TEST_CASE(far_call_null_selector_raises_gp_0) {
+    fixture_init(MEM_EXTENDED_BASE);
+    FarCallArgs args;
+    load_protected_gdt(&cpu);
+    set_stack(&cpu, true, 0x2000);
+
+    // Call selector 0x0000
+    args.selector = 0x0000;
+    args.offset = 0x8789;
+    args.opsize = SIZE_DWORD;
+    RaisedException exc = exception_wrapper(prot_far_call_wrapper, (void *) &args);
+
+    // Expected
+    TEST_ASSERT(exc.raised);
+    TEST_ASSERT_EQ_U32(exc.vector, EXC_GP);
+    TEST_ASSERT_EQ_U32(exc.error_code, 0);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESP], 0x2000);
+    fixture_destroy();
+}
+TEST_CASE(far_call_to_data_descriptor_raises_gp_selector) {
+    fixture_init(MEM_EXTENDED_BASE);
+    FarCallArgs args;
+    load_protected_gdt(&cpu);
+    set_stack(&cpu, true, 0x2000);
+
+    // Call selector 0x10, a data segment
+    args.selector = 0x10;
+    args.offset = 0x8789;
+    args.opsize = SIZE_DWORD;
+    RaisedException exc = exception_wrapper(prot_far_call_wrapper, (void *) &args);
+
+    // Expected
+    TEST_ASSERT(exc.raised);
+    TEST_ASSERT_EQ_U32(exc.vector, EXC_GP);
+    TEST_ASSERT_EQ_U32(exc.error_code, 0x10);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESP], 0x2000);
+    fixture_destroy();
+}
+TEST_CASE(far_call_nonconforming_needs_dpl_equal_cpl) {
+    fixture_init(MEM_EXTENDED_BASE);
+    FarCallArgs args;
+    load_protected_gdt(&cpu);
+    set_stack(&cpu, true, 0x2000);
+
+    // Call selector 0x28 at CPL=0: nonconforming code with DPL=3
+    args.selector = 0x28;
+    args.offset = 0x8789;
+    args.opsize = SIZE_DWORD;
+    RaisedException exc = exception_wrapper(prot_far_call_wrapper, (void *) &args);
+
+    // Expected
+    TEST_ASSERT(exc.raised);
+    TEST_ASSERT_EQ_U32(exc.vector, EXC_GP);
+    TEST_ASSERT_EQ_U32(exc.error_code, 0x28);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESP], 0x2000);
+    fixture_destroy();
+}
+TEST_CASE(far_call_not_present_raises_np_selector) {
+    fixture_init(MEM_EXTENDED_BASE);
+    FarCallArgs args;
+    load_protected_gdt(&cpu);
+    set_stack(&cpu, true, 0x2000);
+
+    // Call selector 0x38, P=0
+    args.selector = 0x38;
+    args.offset = 0x8789;
+    args.opsize = SIZE_DWORD;
+    RaisedException exc = exception_wrapper(prot_far_call_wrapper, (void *) &args);
+
+    // Expected
+    TEST_ASSERT(exc.raised);
+    TEST_ASSERT_EQ_U32(exc.vector, EXC_NP);
+    TEST_ASSERT_EQ_U32(exc.error_code, 0x38);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESP], 0x2000);
+    fixture_destroy();
+}
+TEST_CASE(far_call_room_for_one_slot_raises_ss_0) {
+    fixture_init(MEM_EXTENDED_BASE);
+    FarCallArgs args;
+    load_protected_gdt(&cpu);
+    set_stack(&cpu, true, 0x2000);
+
+    // Initial values: expand-down stack, valid offsets start at 0x1FFC, room for the CS slot only
+    cpu.seg[SEG_SS].type = 0x7;
+    cpu.seg[SEG_SS].limit = 0x1FFB;
+    mem_write32(cpu.mem, 0x1FFC, 0xFFFFFFFF);
+
+    // Call 0x08:0x8789
+    args.selector = 0x08;
+    args.offset = 0x8789;
+    args.opsize = SIZE_DWORD;
+    RaisedException exc = exception_wrapper(prot_far_call_wrapper, (void *) &args);
+
+    // Expected: #SS(0), nothing pushed, CS and EIP are the same as before
+    TEST_ASSERT(exc.raised);
+    TEST_ASSERT_EQ_U32(exc.vector, EXC_SS);
+    TEST_ASSERT_EQ_U32(exc.error_code, 0);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESP], 0x2000);
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x1FFC), 0xFFFFFFFF);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_CS].selector, 0x1000);
+    TEST_ASSERT_EQ_U32(cpu.eip, 0x1234);
+    TEST_ASSERT_EQ_U32(mem_read8(cpu.mem, 0x8E84 + 0x08 + 5), 0x9A);    // access=0x9A, not accessed
+    fixture_destroy();
+}
+TEST_CASE(far_call_stack_fault_comes_before_offset_fault) {
+    fixture_init(MEM_EXTENDED_BASE);
+    FarCallArgs args;
+    load_protected_gdt(&cpu);
+    set_stack(&cpu, true, 0x2000);
+
+    // Initial values: no stack room at all, and the offset is past the 64 KiB limit of selector 0x18
+    cpu.seg[SEG_SS].limit = 0x0FFF;
+    args.selector = 0x18;
+    args.offset = 0x10000;
+    args.opsize = SIZE_DWORD;
+    RaisedException exc = exception_wrapper(prot_far_call_wrapper, (void *) &args);
+
+    // Expected
+    TEST_ASSERT(exc.raised);
+    TEST_ASSERT_EQ_U32(exc.vector, EXC_SS);
+    TEST_ASSERT_EQ_U32(exc.error_code, 0);
+    fixture_destroy();
+}
+TEST_CASE(far_call_offset_past_new_limit_pushes_nothing) {
+    fixture_init(MEM_EXTENDED_BASE);
+    FarCallArgs args;
+    load_protected_gdt(&cpu);
+    set_stack(&cpu, true, 0x2000);
+    mem_write32(cpu.mem, 0x1FFC, 0xFFFFFFFF);
+    mem_write32(cpu.mem, 0x1FF8, 0xFFFFFFFF);
+
+    // Call 0x18:0x10000, the limit of selector 0x18 is 0xFFFF
+    args.selector = 0x18;
+    args.offset = 0x10000;
+    args.opsize = SIZE_DWORD;
+    RaisedException exc = exception_wrapper(prot_far_call_wrapper, (void *) &args);
+
+    // Expected: #GP(0), the stack is the same as before
+    TEST_ASSERT(exc.raised);
+    TEST_ASSERT_EQ_U32(exc.vector, EXC_GP);
+    TEST_ASSERT_EQ_U32(exc.error_code, 0);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESP], 0x2000);
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x1FFC), 0xFFFFFFFF);
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x1FF8), 0xFFFFFFFF);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_CS].selector, 0x1000);
+    fixture_destroy();
+}
+TEST_CASE(far_call_pushes_wrap_on_16bit_stack) {
+    fixture_init(MEM_EXTENDED_BASE);
+    FarCallArgs args;
+    load_protected_gdt(&cpu);
+    set_stack(&cpu, false, 0x0004);
+
+    // Call with a 32-bit operand at SP=4: the CS slot is at 0x0000, the EIP slot wraps to 0xFFFC
+    args.selector = 0x08;
+    args.offset = 0x8789;
+    args.opsize = SIZE_DWORD;
+    RaisedException exc = exception_wrapper(prot_far_call_wrapper, (void *) &args);
+
+    // Expected: both slots are inside the 64 KiB stack, no fault
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESP], 0xFFFC);               // SP=0xFFFC
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x0000), 0x00001000);    // old CS
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0xFFFC), 0x00001234);    // old EIP
+    fixture_destroy();
+}
+TEST_CASE(far_call_slot_past_top_of_stack_raises_ss) {
+    fixture_init(MEM_EXTENDED_BASE);
+    FarCallArgs args;
+    load_protected_gdt(&cpu);
+    set_stack(&cpu, false, 0x0006);
+
+    // Call with a 32-bit operand at SP=6: the EIP slot starts at 0xFFFE and runs past 0xFFFF
+    args.selector = 0x08;
+    args.offset = 0x8789;
+    args.opsize = SIZE_DWORD;
+    RaisedException exc = exception_wrapper(prot_far_call_wrapper, (void *) &args);
+
+    // Expected
+    TEST_ASSERT(exc.raised);
+    TEST_ASSERT_EQ_U32(exc.vector, EXC_SS);
+    TEST_ASSERT_EQ_U32(exc.error_code, 0);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESP], 0x0006);
+    fixture_destroy();
+}
+TEST_CASE(far_call_fault_changes_nothing) {
+    fixture_init(MEM_EXTENDED_BASE);
+    FarCallArgs args;
+    u8 count_wrong = 0;
+    load_protected_gdt(&cpu);
+    set_stack(&cpu, true, 0x2000);
+    mem_write32(cpu.mem, 0x1FFC, 0xFFFFFFFF);
+    mem_write32(cpu.mem, 0x1FF8, 0xFFFFFFFF);
+
+    // Every call here faults: null, outside the table, data, DPL=3, not present, LDT, offset past the limit
+    u16 selectors[7] = {0x00, 0x48, 0x10, 0x28, 0x38, 0x40, 0x18};
+    for(u8 i=0; i<7; i++) {
+        args.selector = selectors[i];
+        args.offset = 0x12345;
+        args.opsize = SIZE_DWORD;
+        RaisedException exc = exception_wrapper(prot_far_call_wrapper, (void *) &args);
+        if(!exc.raised) count_wrong++;
+        // CS, EIP, CPL and the stack are the same as before the call
+        if(cpu.seg[SEG_CS].selector != 0x1000) count_wrong++;
+        if(cpu.eip != 0x1234) count_wrong++;
+        if(cpu_get_cpl(&cpu) != 0) count_wrong++;
+        if(cpu.gpr[REG_ESP] != 0x2000) count_wrong++;
+        if(mem_read32(cpu.mem, 0x1FFC) != 0xFFFFFFFF) count_wrong++;
+        if(mem_read32(cpu.mem, 0x1FF8) != 0xFFFFFFFF) count_wrong++;
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    fixture_destroy();
+}
+TEST_CASE(far_call_instruction_pushes_next_instruction) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_protected_gdt(&cpu);
+    set_stack(&cpu, false, 0x2000);
+
+    // Initial values: 16-bit code at selector 0x18 with base 0
+    cpu.seg[SEG_CS].selector = 0x18;
+    cpu.seg[SEG_CS].base = 0;
+    // 66 9A 89 87 00 00 08 00 = CALL 0x0008:0x00008789 from 16-bit code
+    load_code(&cpu, 0x8770, (u8[]){0x66, 0x9A, 0x89, 0x87, 0x00, 0x00, 0x08, 0x00}, 8);
+
+    cpu_step(&cpu);
+
+    // Expected: the return address is the byte after the instruction
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_CS].selector, 0x08);         // CS=0x08
+    TEST_ASSERT_EQ_U32(cpu.eip, 0x8789);                        // EIP=0x8789
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESP], 0x1FF8);               // SP=0x1FF8
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x1FFC), 0x00000018);    // old CS
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x1FF8), 0x00008778);    // old EIP
+    fixture_destroy();
+}
 
 TEST_MAIN_BEGIN("protection")
 TEST_RUN(far_jump_loads_cs_and_eip);
@@ -462,4 +802,19 @@ TEST_RUN(far_jump_conforming_ignores_rpl);
 TEST_RUN(far_jump_sets_accessed_bit);
 TEST_RUN(far_jump_fault_changes_nothing);
 TEST_RUN(far_jmp_instruction_enters_32bit_code);
+TEST_RUN(far_call_32bit_pushes_cs_then_eip);
+TEST_RUN(far_call_16bit_pushes_two_words);
+TEST_RUN(far_call_loads_cs_like_a_far_jump);
+TEST_RUN(far_call_conforming_keeps_cpl);
+TEST_RUN(far_call_null_selector_raises_gp_0);
+TEST_RUN(far_call_to_data_descriptor_raises_gp_selector);
+TEST_RUN(far_call_nonconforming_needs_dpl_equal_cpl);
+TEST_RUN(far_call_not_present_raises_np_selector);
+TEST_RUN(far_call_room_for_one_slot_raises_ss_0);
+TEST_RUN(far_call_stack_fault_comes_before_offset_fault);
+TEST_RUN(far_call_offset_past_new_limit_pushes_nothing);
+TEST_RUN(far_call_pushes_wrap_on_16bit_stack);
+TEST_RUN(far_call_slot_past_top_of_stack_raises_ss);
+TEST_RUN(far_call_fault_changes_nothing);
+TEST_RUN(far_call_instruction_pushes_next_instruction);
 TEST_MAIN_END()
