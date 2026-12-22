@@ -50,11 +50,15 @@ void op_sgdt(CPU *cpu, X86Insn *insn) {
 void op_sidt(CPU *cpu, X86Insn *insn) {
     store_desc_table(cpu, insn, false);
 }
+/* Load local descriptor table register */
 void op_lldt(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
+    u32 sel = exec_read_operand(cpu, insn, &insn->ops[0]);
+    ldtr_load(cpu, sel & 0xFFFF);
 }
+/* Store local descriptor table register */
 void op_sldt(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
+    // Store the LDTR selector, a null load leaves the null selector here
+    exec_write_operand(cpu, insn, &insn->ops[0], cpu->ldtr.selector);
 }
 void op_ltr(CPU *cpu, X86Insn *insn) {
     O386_STUB_TODO(M1);
