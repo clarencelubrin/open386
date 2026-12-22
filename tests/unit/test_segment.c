@@ -99,6 +99,35 @@ static void segment_load_wrapper(CPU *cpu, void *_args) {
     LoadArgs *args = (LoadArgs*) _args;
     segment_load(cpu, args->reg, args->selector);
 }
+/* enter protected mode at CPL=0 with a GDT that holds LDT descriptors and entries that are not an LDT */
+static void load_ldt_gdt(CPU *cpu) {
+    cpu->gdtr.base = 0x8E84;
+    cpu->gdtr.limit = 0x4F;
+    write_table_entry(cpu, cpu->gdtr.base, 0x00, 0x00000000, 0x00000000);   // null descriptor
+    write_table_entry(cpu, cpu->gdtr.base, 0x08, 0x00CF9A00, 0x0000FFFF);   // 32-bit code
+    write_table_entry(cpu, cpu->gdtr.base, 0x10, 0x00CF9200, 0x0000FFFF);   // 32-bit data, type=2 with S=1
+    write_table_entry(cpu, cpu->gdtr.base, 0x18, 0x00009E00, 0x0000FFFF);   // 16-bit code
+    write_table_entry(cpu, cpu->gdtr.base, 0x20, 0x00009200, 0x0000FFFF);   // 16-bit data
+    write_table_entry(cpu, cpu->gdtr.base, 0x28, 0x00008200, 0x50000067);   // LDT, base=0x5000, limit=0x67
+    write_table_entry(cpu, cpu->gdtr.base, 0x30, 0x00000200, 0x60000067);   // LDT, not present
+    write_table_entry(cpu, cpu->gdtr.base, 0x38, 0x00008900, 0x70000067);   // 32-bit TSS
+    write_table_entry(cpu, cpu->gdtr.base, 0x40, 0x00008C00, 0x00080000);   // 32-bit call gate
+    write_table_entry(cpu, cpu->gdtr.base, 0x48, 0x00808212, 0x30000001);   // LDT, base=0x123000, G=1
+    cpu_set_mode(cpu, CPU_MODE_PROTECTED);
+    cpu_set_cpl(cpu, 0);
+}
+/* give LDTR a known table so a failed load can be told from a load that wrote something */
+static void set_ldtr(CPU *cpu, u16 selector, u32 base, u32 limit) {
+    cpu->ldtr.selector = selector;
+    cpu->ldtr.base = base;
+    cpu->ldtr.limit = limit;
+    cpu->ldtr.valid = true;
+}
+/* wrapper function for ldtr_load used for exception_wrapper func arg */
+static void ldtr_load_wrapper(CPU *cpu, void *_args) {
+    u16 *selector = (u16*) _args;
+    ldtr_load(cpu, *selector);
+}
 TEST_CASE(descriptor_parse_base_fragments_and_limit_granularity) {
     // hi: base 31..24 = 0x9A, flags = 0101, limit 19..16 = 0x3, access = 0xB2, base 23..16 = 0xBC
     // lo: base 15..0 = 0x5678, limit 15..0 = 0x1234
@@ -1070,6 +1099,234 @@ TEST_CASE(accessed_bit_written_on_every_load) {
     TEST_ASSERT_EQ_U32(mem_read8(cpu.mem, 0x8E84 + 0x08 + 5), 0x9A);    // access=0x9A
     fixture_destroy();
 }
+TEST_CASE(ldtr_load_caches_selector_base_and_limit) {
+    fixture_init(MEM_EXTENDED_BASE);
+    u16 selector = 0x28;
+    load_ldt_gdt(&cpu);
+    cpu.ldtr.valid = false;
+
+    // Load LDTR with selector 0x28
+    RaisedException exc = exception_wrapper(ldtr_load_wrapper, (void *) &selector);
+
+    // Expected
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu.ldtr.selector, 0x28);
+    TEST_ASSERT_EQ_U32(cpu.ldtr.base, 0x5000);      // base=0x5000
+    TEST_ASSERT_EQ_U32(cpu.ldtr.limit, 0x67);       // limit=0x67
+    TEST_ASSERT(cpu.ldtr.valid);
+    fixture_destroy();
+}
+TEST_CASE(ldtr_load_scales_limit_by_granularity) {
+    fixture_init(MEM_EXTENDED_BASE);
+    u16 selector = 0x48;
+    load_ldt_gdt(&cpu);
+    cpu.ldtr.valid = false;
+
+    // Load LDTR with selector 0x48: G=1, raw limit=1
+    RaisedException exc = exception_wrapper(ldtr_load_wrapper, (void *) &selector);
+
+    // Expected
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu.ldtr.base, 0x123000);    // base=0x123000
+    TEST_ASSERT_EQ_U32(cpu.ldtr.limit, 0x1FFF);     // limit=0x1FFF
+    TEST_ASSERT(cpu.ldtr.valid);
+    fixture_destroy();
+}
+TEST_CASE(ldtr_load_null_selector_marks_ldtr_invalid) {
+    fixture_init(MEM_EXTENDED_BASE);
+    u16 selector = 0x0000;
+    load_ldt_gdt(&cpu);
+    set_ldtr(&cpu, 0x28, 0x5000, 0x67);
+
+    // Load LDTR with selector 0x0000
+    RaisedException exc = exception_wrapper(ldtr_load_wrapper, (void *) &selector);
+
+    // Expected: no fault, a selector with TI=1 is out of range from now on
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT(!cpu.ldtr.valid);
+    TEST_ASSERT_EQ_U32(cpu.ldtr.selector, 0x0000);
+    TEST_ASSERT(!descriptor_in_table_limit(&cpu, 0x04));
+
+    // Load LDTR with selector 0x0003: still null, the RPL bits do not count
+    set_ldtr(&cpu, 0x28, 0x5000, 0x67);
+    selector = 0x0003;
+    exc = exception_wrapper(ldtr_load_wrapper, (void *) &selector);
+
+    // Expected
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT(!cpu.ldtr.valid);
+    fixture_destroy();
+}
+TEST_CASE(ldtr_load_ldt_selector_raises_gp_selector) {
+    fixture_init(MEM_EXTENDED_BASE);
+    u16 selector = 0x0C;
+    load_ldt_gdt(&cpu);
+
+    // Initial values: an LDT is loaded and its entry 1 is itself a valid LDT descriptor
+    set_ldtr(&cpu, 0x28, 0x5000, 0x67);
+    write_table_entry(&cpu, 0x5000, 0x08, 0x00008200, 0x90000067);
+
+    // Load LDTR with selector 0x0C: TI=1, index 1
+    RaisedException exc = exception_wrapper(ldtr_load_wrapper, (void *) &selector);
+
+    // Expected: the selector must point into the GDT
+    TEST_ASSERT(exc.raised);
+    TEST_ASSERT_EQ_U32(exc.vector, EXC_GP);
+    TEST_ASSERT_EQ_U32(exc.error_code, 0x0C);
+    TEST_ASSERT_EQ_U32(cpu.ldtr.base, 0x5000);
+
+    // Load LDTR with selector 0x04: TI=1, index 0 is not the null selector
+    selector = 0x04;
+    exc = exception_wrapper(ldtr_load_wrapper, (void *) &selector);
+
+    // Expected
+    TEST_ASSERT(exc.raised);
+    TEST_ASSERT_EQ_U32(exc.vector, EXC_GP);
+    TEST_ASSERT_EQ_U32(exc.error_code, 0x04);
+    fixture_destroy();
+}
+TEST_CASE(ldtr_load_outside_gdt_limit_raises_gp_selector) {
+    fixture_init(MEM_EXTENDED_BASE);
+    u16 selector = 0x50;
+    load_ldt_gdt(&cpu);
+
+    // Load LDTR with selector 0x50, the GDT limit is 0x4F
+    RaisedException exc = exception_wrapper(ldtr_load_wrapper, (void *) &selector);
+
+    // Expected
+    TEST_ASSERT(exc.raised);
+    TEST_ASSERT_EQ_U32(exc.vector, EXC_GP);
+    TEST_ASSERT_EQ_U32(exc.error_code, 0x50);
+    fixture_destroy();
+}
+TEST_CASE(ldtr_load_other_types_raise_gp_selector) {
+    fixture_init(MEM_EXTENDED_BASE);
+    u8 count_wrong = 0;
+    load_ldt_gdt(&cpu);
+
+    // Code, data with type=2, 16-bit code, 16-bit data, TSS, call gate
+    u16 selectors[6] = {0x08, 0x10, 0x18, 0x20, 0x38, 0x40};
+    for(u8 i=0; i<6; i++) {
+        cpu.ldtr.valid = false;
+        RaisedException exc = exception_wrapper(ldtr_load_wrapper, (void *) &selectors[i]);
+        if(!exc.raised) count_wrong++;
+        if(exc.vector != EXC_GP) count_wrong++;
+        if(exc.error_code != selectors[i]) count_wrong++;
+        if(cpu.ldtr.valid) count_wrong++;
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    fixture_destroy();
+}
+TEST_CASE(ldtr_load_not_present_raises_np_selector) {
+    fixture_init(MEM_EXTENDED_BASE);
+    u16 selector = 0x30;
+    load_ldt_gdt(&cpu);
+    cpu.ldtr.valid = false;
+
+    // Load LDTR with selector 0x30, P=0
+    RaisedException exc = exception_wrapper(ldtr_load_wrapper, (void *) &selector);
+
+    // Expected
+    TEST_ASSERT(exc.raised);
+    TEST_ASSERT_EQ_U32(exc.vector, EXC_NP);
+    TEST_ASSERT_EQ_U32(exc.error_code, 0x30);
+    TEST_ASSERT(!cpu.ldtr.valid);
+    fixture_destroy();
+}
+TEST_CASE(ldtr_load_error_code_drops_rpl_bits) {
+    fixture_init(MEM_EXTENDED_BASE);
+    u16 selector = 0x13;
+    load_ldt_gdt(&cpu);
+
+    // Load LDTR with selector 0x13: the data segment at index 2 with RPL=3
+    RaisedException exc = exception_wrapper(ldtr_load_wrapper, (void *) &selector);
+
+    // Expected
+    TEST_ASSERT(exc.raised);
+    TEST_ASSERT_EQ_U32(exc.vector, EXC_GP);
+    TEST_ASSERT_EQ_U32(exc.error_code, 0x10);
+    fixture_destroy();
+}
+TEST_CASE(ldtr_load_fault_keeps_old_ldtr) {
+    fixture_init(MEM_EXTENDED_BASE);
+    u8 count_wrong = 0;
+    load_ldt_gdt(&cpu);
+    set_ldtr(&cpu, 0x48, 0x123000, 0x1FFF);
+
+    // Every load here faults: TI=1, outside the GDT, data, TSS, call gate, not present
+    u16 selectors[6] = {0x2C, 0x50, 0x10, 0x38, 0x40, 0x30};
+    for(u8 i=0; i<6; i++) {
+        RaisedException exc = exception_wrapper(ldtr_load_wrapper, (void *) &selectors[i]);
+        if(!exc.raised) count_wrong++;
+        // LDTR is the same as before the load
+        if(cpu.ldtr.selector != 0x48) count_wrong++;
+        if(cpu.ldtr.base != 0x123000) count_wrong++;
+        if(cpu.ldtr.limit != 0x1FFF) count_wrong++;
+        if(!cpu.ldtr.valid) count_wrong++;
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    fixture_destroy();
+}
+TEST_CASE(ldtr_load_does_not_write_the_gdt) {
+    fixture_init(MEM_EXTENDED_BASE);
+    u16 selector = 0x28;
+    load_ldt_gdt(&cpu);
+
+    // Load LDTR with selector 0x28, access=0x82
+    RaisedException exc = exception_wrapper(ldtr_load_wrapper, (void *) &selector);
+
+    // Expected: bit 0 of a system type is not an Accessed bit, the entry is the same as before
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x8E84 + 0x28),     0x50000067);
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x8E84 + 0x28 + 4), 0x00008200);     // access=0x82
+    fixture_destroy();
+}
+TEST_CASE(ldtr_load_keeps_segment_registers) {
+    fixture_init(MEM_EXTENDED_BASE);
+    u16 selector = 0x28;
+    load_ldt_gdt(&cpu);
+
+    // Initial values: DS holds a selector from the old LDT
+    cpu.seg[SEG_DS].selector = 0x0C;
+    cpu.seg[SEG_DS].base = 0x00ABC000;
+    cpu.seg[SEG_DS].limit = 0x0FFF;
+    cpu.seg[SEG_DS].valid = true;
+
+    // Load LDTR with selector 0x28
+    RaisedException exc = exception_wrapper(ldtr_load_wrapper, (void *) &selector);
+
+    // Expected
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_DS].selector, 0x0C);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_DS].base, 0x00ABC000);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_DS].limit, 0x0FFF);
+    TEST_ASSERT(cpu.seg[SEG_DS].valid);
+    fixture_destroy();
+}
+TEST_CASE(ldtr_loaded_table_serves_ti_selectors) {
+    fixture_init(MEM_EXTENDED_BASE);
+    u16 selector = 0x28;
+    LoadArgs args;
+    load_ldt_gdt(&cpu);
+    cpu.ldtr.valid = false;
+
+    // Initial values: entry 1 of the LDT at 0x5000 is a data segment, base=0x00440000, limit=0x0FFF
+    write_table_entry(&cpu, 0x5000, 0x08, 0x00409244, 0x00000FFF);
+
+    // Load LDTR with selector 0x28, then DS with selector 0x0C: TI=1, index 1
+    RaisedException exc = exception_wrapper(ldtr_load_wrapper, (void *) &selector);
+    TEST_ASSERT(!exc.raised);
+    args.reg = SEG_DS;
+    args.selector = 0x0C;
+    exc = exception_wrapper(segment_load_wrapper, (void *) &args);
+
+    // Expected: DS comes from the LDT entry, not from entry 1 of the GDT
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_DS].selector, 0x0C);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_DS].base, 0x00440000);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_DS].limit, 0x0FFF);
+    fixture_destroy();
+}
 
 TEST_MAIN_BEGIN("segment")
 TEST_RUN(descriptor_parse_base_fragments_and_limit_granularity);
@@ -1109,4 +1366,16 @@ TEST_RUN(expand_down_limit_range_with_b_bit);
 TEST_RUN(null_selector_into_ss_faults_into_ds_defers);
 TEST_RUN(real_mode_load_keeps_limit_and_rights);
 TEST_RUN(accessed_bit_written_on_every_load);
+TEST_RUN(ldtr_load_caches_selector_base_and_limit);
+TEST_RUN(ldtr_load_scales_limit_by_granularity);
+TEST_RUN(ldtr_load_null_selector_marks_ldtr_invalid);
+TEST_RUN(ldtr_load_ldt_selector_raises_gp_selector);
+TEST_RUN(ldtr_load_outside_gdt_limit_raises_gp_selector);
+TEST_RUN(ldtr_load_other_types_raise_gp_selector);
+TEST_RUN(ldtr_load_not_present_raises_np_selector);
+TEST_RUN(ldtr_load_error_code_drops_rpl_bits);
+TEST_RUN(ldtr_load_fault_keeps_old_ldtr);
+TEST_RUN(ldtr_load_does_not_write_the_gdt);
+TEST_RUN(ldtr_load_keeps_segment_registers);
+TEST_RUN(ldtr_loaded_table_serves_ti_selectors);
 TEST_MAIN_END()
