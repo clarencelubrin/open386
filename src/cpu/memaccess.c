@@ -9,7 +9,7 @@
 #include "cpu/memaccess.h"
 
 u32 cpu_fetch(CPU *cpu, u8 seg, u32 offset, u8 size) {
- u32 linear = cpu_logical_to_linear(cpu, seg, offset, size, ACCESS_EXEC);
+    u32 linear = cpu_logical_to_linear(cpu, seg, offset, size, ACCESS_EXEC);
     return cpu_linear_read(cpu, linear, size, cpu_is_user_mode(cpu), ACCESS_EXEC);
 }
 u32 cpu_read(CPU *cpu, u8 seg, u32 offset, u8 size) {
@@ -84,8 +84,7 @@ void cpu_stack_adjust(CPU *cpu, s32 delta) {
 u32 cpu_logical_to_linear(CPU *cpu, u8 seg, u32 offset, u8 size, enum mem_access access) {
     SegCache *sc = &cpu->seg[seg];
     cpu_check_segment_limit(cpu, sc, seg, offset, size, access);
-    // M2: cpu_check_segment_type - write to read-only, read from execute only, sc->valid
-    // O386_STUB_TODO(M2);
+    cpu_check_segment_type(cpu, sc, seg, access);
     return sc->base + offset;
 }
 void cpu_check_segment_limit(CPU *cpu, const SegCache *sc, u8 seg, u32 offset, u32 len, enum mem_access access) { 
@@ -99,7 +98,40 @@ void cpu_check_segment_limit(CPU *cpu, const SegCache *sc, u8 seg, u32 offset, u
     // O386_STUB_TODO(M2);
 }
 void cpu_check_segment_type(CPU *cpu, const SegCache *sc, u8 seg, enum mem_access access) {
-    O386_STUB_TODO(M2);
+    // Exempt real mode and V86 mode from protection
+    if(cpu_get_mode(cpu) != CPU_MODE_PROTECTED) return;
+    // Check if the segment is valid
+    if(!sc->valid) cpu_raise_exception(cpu, EXC_GP, 0); 
+    // System segment
+    if(!sc->s) return;
+    // Executable segment
+    if(sc->type & DESC_TYPE_CODE) {
+        switch(access) {
+            case ACCESS_READ:
+                if((sc->type & DESC_TYPE_CODE_READABLE) == 0)
+                    cpu_raise_exception(cpu, EXC_GP, 0); 
+                break;
+            case ACCESS_WRITE:
+                cpu_raise_exception(cpu, EXC_GP, 0); 
+                break;
+            case ACCESS_EXEC:   
+                break;
+        }
+    }
+    // Data segment
+    else {
+        switch(access) {
+            case ACCESS_READ:   
+                break;
+            case ACCESS_WRITE:
+                if((sc->type & DESC_TYPE_DATA_WRITABLE) == 0)
+                    cpu_raise_exception(cpu, EXC_GP, 0); 
+                break;
+            case ACCESS_EXEC:   
+                cpu_raise_exception(cpu, EXC_GP, 0); 
+                break;
+        }
+    }
 }
 u32 cpu_linear_read(CPU *cpu, u32 linear, u8 size, bool user_mode, enum mem_access access) {
     u32 physical_addr;
