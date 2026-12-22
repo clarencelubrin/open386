@@ -36,7 +36,6 @@ static void store_desc_table(CPU *cpu, X86Insn *insn, bool is_global) {
 
 /* Load global descriptor table register */
 void op_lgdt(CPU *cpu, X86Insn *insn) {
-    exec_precheck(cpu, insn);
     load_desc_table(cpu, insn, true);
 }
 /* Load local descriptor table register */
@@ -45,7 +44,6 @@ void op_lidt(CPU *cpu, X86Insn *insn) {
 }
 /* Store global descriptor table register */
 void op_sgdt(CPU *cpu, X86Insn *insn) {
-    exec_precheck(cpu, insn);
     store_desc_table(cpu, insn, true);
 }
 /* Store local descriptor table register */
@@ -74,18 +72,15 @@ void op_lmsw(CPU *cpu, X86Insn *insn) {
 }
 /* Store machine status word */
 void op_smsw(CPU *cpu, X86Insn *insn) {
-    exec_precheck(cpu, insn);
     exec_write_operand(cpu, insn, &insn->ops[0], cpu->cr[0] & 0xFFFF);
 }
 /* Clear task-switched flag in CR0 */
 void op_clts(CPU *cpu, X86Insn *insn) {
-    exec_precheck(cpu, insn);
     u32 new_cr0 = cpu->cr[CREG_CR0] & ~CR0_TS;
     cpu_write_cr0(cpu, new_cr0);
 }
 /* Move control register*/
 void op_mov_cr(CPU *cpu, X86Insn *insn) {
-    exec_precheck(cpu, insn);
     u8 n = (insn->ops[0].kind == OPK_CREG) ?
                 insn->ops[0].reg : insn->ops[1].reg;
     u8 reg = (insn->ops[0].kind == OPK_REG) ?
@@ -125,7 +120,6 @@ void op_arpl(CPU *cpu, X86Insn *insn) {
     O386_STUB_TODO(M1);
 }
 void op_hlt(CPU *cpu, X86Insn *insn) {
-    exec_precheck(cpu, insn);
     // Set halted state to true
     // call halt hook function if present
     cpu->halted = true;

@@ -173,7 +173,6 @@ u32 flags_popf_writable_mask(CPU *cpu, u8 opsize) {
         case CPU_MODE_REAL: {
             // Real mode runs at CPL 0, so IOPL and IF are writable
             mask = (EFLAGS_STATUS_MASK | EFLAGS_TF | EFLAGS_IF | EFLAGS_DF | EFLAGS_IOPL_MASK | EFLAGS_NT);
-            if(opsize == 4) mask |= EFLAGS_RF;
             // post-386 bits (AC, ID)
             // Add only if the model has the feature
             return mask;
@@ -183,7 +182,6 @@ u32 flags_popf_writable_mask(CPU *cpu, u8 opsize) {
             // IOPL is altered only when executing at cpl=0
             // IF is altered only if iopl <= cpl
             mask = (EFLAGS_STATUS_MASK | EFLAGS_TF | EFLAGS_DF | EFLAGS_NT);
-            if(opsize == 4)            mask |= EFLAGS_RF;
             if(cpu_get_cpl(cpu) == 0)  mask |= EFLAGS_IOPL_MASK;
             if(prot_iopl_permits(cpu)) mask |= EFLAGS_IF;
             return mask;

@@ -26,8 +26,7 @@ void exec_precheck(CPU *cpu, const X86Insn *insn) {
     if(insn->entry->flags & OPF_REAL_UD && cpu_get_mode(cpu) == CPU_MODE_REAL)
         cpu_raise_exception(cpu, EXC_UD, 0);
     // Privileged instruction in protected mode requires cpl=0
-    if(insn->entry->flags & OPF_PRIVILEGED && 
-        cpu_get_mode(cpu) == CPU_MODE_PROTECTED)
+    if(insn->entry->flags & OPF_PRIVILEGED)
         prot_require_cpl0(cpu);
     // IOPL sensitive insn in protected mode checks cpl <= iopl
     if(insn->entry->flags & OPF_IOPL_SENSITIVE  && 
@@ -35,11 +34,10 @@ void exec_precheck(CPU *cpu, const X86Insn *insn) {
         !prot_iopl_permits(cpu))
         cpu_raise_exception(cpu, EXC_GP, 0);
     // V8086 iopl sensitive requires iopl=3
-    if(insn->entry->flags & OPF_IOPL_SENSITIVE && 
+    if(insn->entry->flags & OPF_V86_SENSITIVE  && 
         cpu_get_mode(cpu) == CPU_MODE_V8086    && 
         iopl < 3)
         cpu_raise_exception(cpu, EXC_GP, 0);
-    // TODO: OPF_V86_SENSITIVE for later
 }
 u32 exec_read_operand(CPU *cpu, const X86Insn *insn, const Operand *op) {
     if(op->size != 1 && op->size != 2 && op->size != 4) {
