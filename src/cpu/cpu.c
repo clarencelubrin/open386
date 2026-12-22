@@ -76,6 +76,7 @@ void cpu_reset(CPU *cpu) {
     // Set initial CS register
     cpu->seg[SEG_CS].selector = CPU_RESET_CS_SEL; 
     cpu->seg[SEG_CS].base     = CPU_RESET_CS_BASE; 
+    cpu->seg[SEG_CS].type     = 0xB;  // R=1, A=1, code segment
     
     // Set the IDTR
     cpu->idtr.base  = 0;
