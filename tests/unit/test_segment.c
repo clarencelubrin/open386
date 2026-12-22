@@ -7,6 +7,7 @@
 #include "test.h"
 #include "cpu/cpu.h"
 #include "cpu/segment.h"
+#include "cpu/memaccess.h"
 #include "cpu_fixture.h"
 
 /* parse a raw descriptor given as its high and low dword */
@@ -71,6 +72,22 @@ typedef struct {
 static void descriptor_fetch_wrapper(CPU *cpu, void *_args) {
     FetchArgs *args = (FetchArgs*) _args;
     args->address = descriptor_fetch(cpu, args->selector, &args->raw, args->fault_vector, args->fault_error_code);
+}
+/* arguments of cpu_check_segment_limit, the check runs on DS */
+typedef struct {
+    u32 offset;
+    u8 size;
+} LimitArgs;
+/* wrapper function for cpu_check_segment_limit used for exception_wrapper func arg */
+static void segment_limit_wrapper(CPU *cpu, void *_args) {
+    LimitArgs *args = (LimitArgs*) _args;
+    cpu_check_segment_limit(cpu, &cpu->seg[SEG_DS], SEG_DS, args->offset, args->size, ACCESS_READ);
+}
+/* true when an access of size bytes at offset is inside the limit of DS */
+static bool offset_in_limit(u32 offset, u8 size) {
+    LimitArgs args = {.offset=offset, .size=size};
+    RaisedException exc = exception_wrapper(segment_limit_wrapper, (void *) &args);
+    return !exc.raised;
 }
 /* arguments of segment_load */
 typedef struct {
@@ -882,7 +899,38 @@ TEST_CASE(set_accessed_keeps_bit_when_already_set) {
     fixture_destroy();
 }
 TEST_CASE(expand_down_limit_range_with_b_bit) {
-    TEST_SKIP(M2);
+    fixture_init(MEM_EXTENDED_BASE);
+    u8 count_wrong_b0 = 0, count_wrong_b1 = 0;
+    // Each row: offset, size, 1 when the access is inside the segment
+    const u32 small_stack[10][3] = {
+        {0x00000000, 1, 0}, {0x00000FFF, 1, 0}, {0x00000FFF, 2, 0}, {0x00001000, 1, 1}, {0x0000FFFF, 1, 1},
+        {0x0000FFFE, 2, 1}, {0x0000FFFF, 2, 0}, {0x0000FFFC, 4, 1}, {0x0000FFFD, 4, 0}, {0x00010000, 1, 0}
+    };
+    const u32 big_stack[10][3] = {
+        {0x00000000, 1, 0}, {0x00000FFF, 1, 0}, {0x00000FFF, 2, 0}, {0x00001000, 1, 1}, {0x0000FFFF, 2, 1},
+        {0x00010000, 1, 1}, {0xFFFFFFFF, 1, 1}, {0xFFFFFFFF, 2, 0}, {0xFFFFFFFC, 4, 1}, {0xFFFFFFFD, 4, 0}
+    };
+
+    // Initial values: DS is a writable expand-down data segment, limit=0x0FFF
+    cpu.seg[SEG_DS].type = 0x7;
+    cpu.seg[SEG_DS].s = true;
+    cpu.seg[SEG_DS].valid = true;
+    cpu.seg[SEG_DS].limit = 0x0FFF;
+
+    // B=0: valid offsets are 0x1000 to 0xFFFF
+    cpu.seg[SEG_DS].db = 0;
+    for(u8 i=0; i<10; i++)
+        if(offset_in_limit(small_stack[i][0], small_stack[i][1]) != (small_stack[i][2] == 1)) count_wrong_b0++;
+
+    // B=1: valid offsets are 0x1000 to 0xFFFFFFFF
+    cpu.seg[SEG_DS].db = 1;
+    for(u8 i=0; i<10; i++)
+        if(offset_in_limit(big_stack[i][0], big_stack[i][1]) != (big_stack[i][2] == 1)) count_wrong_b1++;
+
+    // Assert
+    TEST_ASSERT_EQ_U32(count_wrong_b0, 0);
+    TEST_ASSERT_EQ_U32(count_wrong_b1, 0);
+    fixture_destroy();
 }
 TEST_CASE(null_selector_into_ss_faults_into_ds_defers) {
     fixture_init(MEM_EXTENDED_BASE);

@@ -63,6 +63,31 @@ static bool access_passes(u8 seg, u8 access) {
     RaisedException exc = exception_wrapper(segment_access_wrapper, (void *) &args);
     return !exc.raised;
 }
+/* arguments of one sized access through a segment register */
+typedef struct {
+    u8 seg;
+    u32 offset;
+    u8 size;
+} LimitArgs;
+/* wrapper function for cpu_check_segment_limit used for exception_wrapper func arg */
+static void segment_limit_wrapper(CPU *cpu, void *_args) {
+    LimitArgs *args = (LimitArgs *) _args;
+    cpu_check_segment_limit(cpu, &cpu->seg[args->seg], args->seg, args->offset, args->size, ACCESS_READ);
+}
+/* true when an access of size bytes at offset is inside the limit of the segment register */
+static bool offset_in_limit(u8 seg, u32 offset, u8 size) {
+    LimitArgs args = {.seg=seg, .offset=offset, .size=size};
+    RaisedException exc = exception_wrapper(segment_limit_wrapper, (void *) &args);
+    return !exc.raised;
+}
+/* give a segment register a writable expand-down data type with a limit and a B bit */
+static void set_expand_down_segment(CPU *cpu, u8 seg, u32 limit, bool b) {
+    cpu->seg[seg].type = 0x7;
+    cpu->seg[seg].s = true;
+    cpu->seg[seg].valid = true;
+    cpu->seg[seg].limit = limit;
+    cpu->seg[seg].db = b;
+}
 TEST_CASE(push_pop_round_trip_16bit) {
     fixture_init(MEM_EXTENDED_BASE);
     cpu.seg[SEG_SS].selector = 0x1000;
@@ -226,11 +251,10 @@ TEST_CASE(type_check_every_type_against_table) {
     fixture_init(MEM_EXTENDED_BASE);
     u8 count_wrong = 0;
     for(u8 type=0; type<16; type++) {
-        // Skip expand-down data, its limit rule is checked on its own
         bool is_code = (type & 0x8) != 0;
-        if(!is_code && (type & 0x4)) continue;
         // Initial values
         set_protected_segment(&cpu, SEG_FS, type);
+        if(!is_code && (type & 0x4)) cpu.seg[SEG_FS].limit = 0;    // expand-down data: keep the offset in range
         // Expected
         bool bit1 = (type & 0x2) != 0;
         bool read_allowed = !is_code || bit1;   // data is always readable, code needs R=1
@@ -292,6 +316,96 @@ TEST_CASE(type_check_reset_caches_pass_in_protected_mode) {
     TEST_ASSERT_EQ_U32(count_wrong, 0);
     fixture_destroy();
 }
+TEST_CASE(expand_down_limit_ffff_16bit_is_empty) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values
+    set_expand_down_segment(&cpu, SEG_DS, 0xFFFF, false);   // limit=0xFFFF, B=0
+    // Assert
+    TEST_ASSERT(!offset_in_limit(SEG_DS, 0x0000, SIZE_BYTE));
+    TEST_ASSERT(!offset_in_limit(SEG_DS, 0xFFFF, SIZE_BYTE));
+    TEST_ASSERT(!offset_in_limit(SEG_DS, 0x10000, SIZE_BYTE));
+    fixture_destroy();
+}
+TEST_CASE(expand_down_limit_ffffffff_32bit_is_empty) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values
+    set_expand_down_segment(&cpu, SEG_DS, 0xFFFFFFFF, true);    // limit=0xFFFFFFFF, B=1
+    // Assert
+    TEST_ASSERT(!offset_in_limit(SEG_DS, 0x00000000, SIZE_BYTE));
+    TEST_ASSERT(!offset_in_limit(SEG_DS, 0xFFFFFFFF, SIZE_BYTE));
+    fixture_destroy();
+}
+TEST_CASE(expand_down_limit_zero_excludes_offset_0) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values
+    set_expand_down_segment(&cpu, SEG_DS, 0x0000, true);    // limit=0, B=1
+    // Assert
+    TEST_ASSERT(!offset_in_limit(SEG_DS, 0x00000000, SIZE_BYTE));
+    TEST_ASSERT(offset_in_limit(SEG_DS, 0x00000001, SIZE_BYTE));
+    TEST_ASSERT(offset_in_limit(SEG_DS, 0xFFFFFFFC, SIZE_DWORD));
+    fixture_destroy();
+}
+TEST_CASE(expand_down_access_must_not_wrap_past_the_top) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values
+    set_expand_down_segment(&cpu, SEG_DS, 0x0FFF, true);    // limit=0x0FFF, B=1
+    // Assert
+    TEST_ASSERT(offset_in_limit(SEG_DS, 0xFFFFFFFE, SIZE_WORD));
+    TEST_ASSERT(!offset_in_limit(SEG_DS, 0xFFFFFFFF, SIZE_WORD));
+    TEST_ASSERT(!offset_in_limit(SEG_DS, 0xFFFFFFFD, SIZE_DWORD));
+    fixture_destroy();
+}
+TEST_CASE(expand_down_bit_ignored_in_code_segment) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values
+    set_expand_down_segment(&cpu, SEG_DS, 0x0FFF, false);
+    cpu.seg[SEG_DS].type = 0xE;     // type=code, readable, conforming: limit works expand-up
+    // Assert
+    TEST_ASSERT(offset_in_limit(SEG_DS, 0x0000, SIZE_BYTE));
+    TEST_ASSERT(offset_in_limit(SEG_DS, 0x0FFF, SIZE_BYTE));
+    TEST_ASSERT(!offset_in_limit(SEG_DS, 0x1000, SIZE_BYTE));
+    fixture_destroy();
+}
+TEST_CASE(expand_down_stack_push_below_limit_raises_ss) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values: 16-bit expand-down stack, valid offsets are 0x1000 to 0xFFFF
+    set_expand_down_segment(&cpu, SEG_SS, 0x0FFF, false);
+    cpu.gpr[REG_ESP] = 0x1002;
+
+    // Push a word: lands on 0x1000, the lowest valid offset
+    MemAccessArgs *args = &(MemAccessArgs) {.value=0x1234, .size=SIZE_WORD};
+    RaisedException exc = exception_wrapper(*cpu_push_wrapper, (void *) args);
+
+    // Expected
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESP], 0x1000);
+    TEST_ASSERT_EQ_U32(mem_read16(cpu.mem, 0x1000), 0x1234);
+
+    // Push one more word: would land on 0x0FFE, below the limit
+    exc = exception_wrapper(*cpu_push_wrapper, (void *) args);
+
+    // Expected: #SS(0), ESP is the same as before
+    TEST_ASSERT(exc.raised);
+    TEST_ASSERT_EQ_U32(exc.vector, EXC_SS);
+    TEST_ASSERT_EQ_U32(exc.error_code, 0);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESP], 0x1000);
+    fixture_destroy();
+}
+TEST_CASE(expand_down_data_register_raises_gp) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values
+    set_expand_down_segment(&cpu, SEG_DS, 0x0FFF, false);   // limit=0x0FFF, B=0
+
+    // Read a byte at the limit
+    MemAccessArgs *args = &(MemAccessArgs) {.value=0x0FFF, .size=SIZE_BYTE};
+    RaisedException exc = exception_wrapper(*mem_read_wrapper, (void *) args);
+
+    // Expected: #GP(0)
+    TEST_ASSERT(exc.raised);
+    TEST_ASSERT_EQ_U32(exc.vector, EXC_GP);
+    TEST_ASSERT_EQ_U32(exc.error_code, 0);
+    fixture_destroy();
+}
 TEST_CASE(sys_read_wraps_at_1mib_with_a20_off) {
     fixture_init(MEM_EXTENDED_BASE);
     cpu.mem->a20_enabled= false; // A20 off
@@ -320,5 +434,12 @@ TEST_RUN(type_check_null_loaded_register_raises_gp);
 TEST_RUN(type_check_is_skipped_in_real_mode);
 TEST_RUN(type_check_after_reset_passes_in_real_mode);
 TEST_RUN(type_check_reset_caches_pass_in_protected_mode);
+TEST_RUN(expand_down_limit_ffff_16bit_is_empty);
+TEST_RUN(expand_down_limit_ffffffff_32bit_is_empty);
+TEST_RUN(expand_down_limit_zero_excludes_offset_0);
+TEST_RUN(expand_down_access_must_not_wrap_past_the_top);
+TEST_RUN(expand_down_bit_ignored_in_code_segment);
+TEST_RUN(expand_down_stack_push_below_limit_raises_ss);
+TEST_RUN(expand_down_data_register_raises_gp);
 TEST_RUN(sys_read_wraps_at_1mib_with_a20_off);
 TEST_MAIN_END()
