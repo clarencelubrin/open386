@@ -192,7 +192,7 @@ void op_ret_far(CPU *cpu, X86Insn *insn) {
         }
         case CPU_MODE_PROTECTED:
             // Protected rules
-            O386_STUB_TODO(M2);
+            prot_far_return(cpu, insn->op_count ? insn->ops[0].imm : 0, insn->opsize);
             break;
         case CPU_MODE_V8086:
             // V86 rules

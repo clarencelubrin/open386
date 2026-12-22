@@ -9,6 +9,12 @@
 #include "cpu/protection.h"
 #include "cpu/memaccess.h"
 
+typedef enum {
+    PROT_OP_JMP,
+    PROT_OP_CALL,
+    PROT_OP_RET
+} ProtControlOp;
+
 /* Perform protection check for data segments*/
 bool prot_data_access_allowed(const CPU *cpu, const SegmentDescriptor *d, u8 rpl) {
     // System descriptors are never loaded into a data segment register
@@ -32,8 +38,8 @@ void prot_check_iopl_sensitive(CPU *cpu) {
     O386_STUB_TODO(M2);
 }
 /* Shared code for far jump and far call, let the caller choose the is_call option */
-static void prot_far_control(CPU *cpu, u16 selector, u32 offset, bool is_call, u8 opsize) {
-    // Reject the null selector for the far jump
+static void prot_far_control(CPU *cpu, u16 selector, u32 offset, u8 opsize, u8 operation) {
+    // Reject the null selector
     if(SEL_IS_NULL(selector)) cpu_raise_exception(cpu, EXC_GP, 0);
     // Fetch the descriptor then parse the raw descriptor
     // to the segment descriptor
@@ -44,7 +50,11 @@ static void prot_far_control(CPU *cpu, u16 selector, u32 offset, bool is_call, u
     // Dispatch the type
     // Code segment
     if(desc_is_code(&desc)){
-        prot_code_segment_transfer(cpu, selector, &desc, desc_linear_addr, offset, is_call, opsize);
+        prot_code_segment_transfer(cpu, selector, &desc, desc_linear_addr, offset, opsize, operation);
+    }
+    // A far return only goes to a code segment, gates and task state segments are not return targets
+    else if(operation == PROT_OP_RET) {
+        cpu_raise_exception(cpu, EXC_GP, ERRCODE_SELECTOR(selector, false));
     }
     // Call gate, 16-bit or 32-bit
     else if(!desc.s && (desc.type == DESC_SYS_CALLGATE16 || desc.type == DESC_SYS_CALLGATE32)) {
@@ -64,24 +74,42 @@ static void prot_far_control(CPU *cpu, u16 selector, u32 offset, bool is_call, u
         LOG(LOG_ERROR, LOGC_CPU, "prot_far_control TSS not implemented, selector %04X type %d", selector, desc.type);
         abort();
     }
-    // Anything else is not a jump target: data, LDT, interrupt and trap gates, reserved types
+    // Anything else is not a transfer target: data, LDT, interrupt and trap gates, reserved types
     else cpu_raise_exception(cpu, EXC_GP, ERRCODE_SELECTOR(selector, false));
 }
 /* Validates the selector, fetches descriptor, and decides which path handles it */
 void prot_far_jump(CPU *cpu, u16 selector, u32 offset, u8 opsize) {
-    prot_far_control(cpu, selector, offset, false, opsize);
+    prot_far_control(cpu, selector, offset, opsize, PROT_OP_JMP);
 }
 void prot_far_call(CPU *cpu, u16 selector, u32 offset, u8 opsize) {
-    prot_far_control(cpu, selector, offset, true, opsize);
+    prot_far_control(cpu, selector, offset, opsize, PROT_OP_CALL);
 }
 void prot_far_return(CPU *cpu, u16 pop_bytes, u8 opsize) {
-    O386_STUB_TODO(M2);
+    // CS slot must be within the stack limit
+    // Second word at 16-bit size, and third word at 32-bit size
+    u16 cs = cpu_stack_peek(cpu, opsize, opsize) & 0xFFFF;
+    u8 cpl = cpu_get_cpl(cpu);
+
+    // Return selector RPL must be >= CPL
+    if(SEL_RPL(cs) < cpl)
+        cpu_raise_exception(cpu, EXC_GP, ERRCODE_SELECTOR(cs, false));
+    // RPL > CPL goes to outer privilege level
+    if(SEL_RPL(cs) > cpl) {
+        O386_STUB_TODO(M2);
+        LOG(LOG_ERROR, LOGC_CPU, "prot_far_return outer privilege level not implemented, selector %04X", cs);
+        abort();
+    }
+    // RPL = CPL goes to same level
+    // The return offset is read from the stack by prot_code_segment_transfer after its checks
+    prot_far_control(cpu, cs, 0, opsize, PROT_OP_RET);
+    // Release both slots and the parameter bytes, no check can fault after the transfer
+    cpu_stack_adjust(cpu, 2 * opsize + pop_bytes);
 }
-void prot_call_gate_transfer(CPU *cpu, u16 gate_selector, const GateDescriptor *gate, bool is_call, u8 opsize) {
+void prot_call_gate_transfer(CPU *cpu, u16 gate_selector, const GateDescriptor *gate, u8 opsize) {
     O386_STUB_TODO(M2); 
 }
 /* Holds every check for direct transfer to a code segment, then commits */
-void prot_code_segment_transfer(CPU *cpu, u16 selector, SegmentDescriptor *d, u32 desc_linear_addr, u32 offset, bool is_call, u8 opsize) {
+void prot_code_segment_transfer(CPU *cpu, u16 selector, SegmentDescriptor *d, u32 desc_linear_addr, u32 offset, u8 opsize, u8 operation) {
     u8 cpl = cpu_get_cpl(cpu);
     // Privilege check by conforming bit
     // For conforming descriptor, RPL is not checked, DPL <= CPL
@@ -95,7 +123,7 @@ void prot_code_segment_transfer(CPU *cpu, u16 selector, SegmentDescriptor *d, u3
         cpu_raise_exception(cpu, EXC_NP, ERRCODE_SELECTOR(selector, false));
     // For a call, the stack must have room for the return address
     // Both pushes land just below the stack pointer, wrapped by the stack width
-    if(is_call) {
+    if(operation == PROT_OP_CALL) {
         u32 mask = cpu_stack_mask(cpu);
         u32 esp  = cpu->gpr[REG_ESP];
         u32 cs_slot  = (esp - opsize)     & mask;   // first push: old CS
@@ -103,12 +131,17 @@ void prot_code_segment_transfer(CPU *cpu, u16 selector, SegmentDescriptor *d, u3
         cpu_check_access(cpu, SEG_SS, cs_slot,  opsize, ACCESS_WRITE);
         cpu_check_access(cpu, SEG_SS, eip_slot, opsize, ACCESS_WRITE);
     }
+    // For a ret, the EIP slot must be within the stack limit.
+    // Return offset must be within the new limit
+    if(operation == PROT_OP_RET) {
+        offset = cpu_stack_peek(cpu, 0, opsize);    // top slot: return EIP
+    }
     // Offset check
     // Mask the offset according to the offsize
     // then compare againts the new descriptor limit
     u32 masked_offset = cpu_check_target(cpu, opsize, offset, d->limit);
     // For a call, push the old CS and EIP after every check and before the commit
-    if(is_call) {
+    if(operation == PROT_OP_CALL) {
         cpu_push(cpu, cpu->seg[SEG_CS].selector, opsize);
         cpu_push(cpu, cpu->eip, opsize);
     }
