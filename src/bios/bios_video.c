@@ -19,6 +19,12 @@ static void set_cursor(BIOS *bios, u8 page, u8 row, u8 col) {
         io_write(&m->io, 0x3D5, 1, pos & 0xFF);
     }
 }
+static u32 find_cell(BIOS *bios, u8 page) {
+    u16 pos = bios_bda_read16(bios, BDA_CURSOR_POS + page * 2);
+    u8 row = pos >> 8;
+    u8 col = pos & 0xFF;
+    return (u32)row * 80 + col; // cell
+}
 /* INT 10h: text-mode services (mode, cursor, character output). */
 void bios_int10_video(BIOS *bios, CPU *cpu) {
     Machine *m = bios->m;
@@ -98,14 +104,23 @@ void bios_int10_video(BIOS *bios, CPU *cpu) {
             cpu_set_reg(cpu, REG_ECX, SIZE_WORD, shape);    // CH = start, CL = end
             break;
         }
-
+        // read the character and attribute at the cursor position
+        case 0x08: {
+            u8 page = bh & 0x07;
+            // Find the cell
+            u32 cell = find_cell(bios, page);
+            // Read the cell
+            u32 base = 0xB8000 + (u32)page * bios_bda_read16(bios, BDA_VIDEO_PAGE_SIZE);
+            u16 value = mem_read16(&m->mem, base + cell * 2);
+            // Return to AL=character at the cursor 
+            // and AH=attribute at the cursor
+            cpu_set_reg(cpu, REG_EAX, SIZE_WORD, value);
+            break;
+        }
         // write character and attribute at the cursor, CX times
         case 0x09: {
             u8 page = bh & 0x07;
-            u16 pos = bios_bda_read16(bios, BDA_CURSOR_POS + page * 2);
-            u8 row = pos >> 8;
-            u8 col = pos & 0xFF;
-            u32 cell = (u32)row * 80 + col;
+            u32 cell = find_cell(bios, page);
             u32 base = 0xB8000 + (u32)page * bios_bda_read16(bios, BDA_VIDEO_PAGE_SIZE);
             u16 value = ((u16)bl << 8) | al;               // attribute high, character low
 

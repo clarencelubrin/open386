@@ -104,7 +104,7 @@ void bios_int15_system(BIOS *bios, CPU *cpu) {
             cpu_set_reg(cpu, REG_AH,  SIZE_BYTE, 0x00);
             bios_set_carry(cpu, false);
             return;
-
+        
         default:
             break;
     }
