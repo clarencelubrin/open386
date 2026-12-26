@@ -29,6 +29,7 @@
  * 
  * B-bit - indicates if the task is busy.
  *       - type code of 11 indicates busy task; type code of 9 indicates non-busy task.
+ * 
  * LIMIT field 
  * - must have a value equal or greater than 103.
  * - larger limit is required if I/O permission map is present.
@@ -54,10 +55,20 @@
  * DPL      - controls the right to use the descriptor to cause a task switch.
  *            must assert that MAX(RPL, CPL) <= DPL holds.
  * 
+ * Stack Switching
+ * - If the destination code segment of the call gate is at a different privilege level than the CPL,
+ *   an interlevel transfer is being requested.
+ * - Each privilege level has a separate stack. To assure sufficient stack space to process calls from less privilege levels
  * 
+ * Task State Segment
+ * - Processor locates these stacks via task state segment.
+ * - Each task have a separate TSS, permitting task to have seperate stacks.
+ * - Initial stack pointers in the TSS are strictly read-only, processor never changes them during execution
+ * - Uses DPL of target CS (the new CPL) to index initial stack pointer for PL 0, PL 1, or PL 2.
  */
 #include "cpu/cpu.h"
 #include "cpu/task.h"
+#include "cpu/memaccess.h"
 
 void task_switch(CPU *cpu, u16 new_tss_selector, const SegmentDescriptor *new_tss_desc,
                  u32 new_tss_desc_addr, enum task_switch_reason reason, bool has_error_code, u32 error_code) { 
@@ -66,8 +77,49 @@ void task_switch(CPU *cpu, u16 new_tss_selector, const SegmentDescriptor *new_ts
 void task_validate_segments(CPU *cpu, const TSS32 *tss) {
     O386_STUB_TODO(M3);
 }
+/* Read one stack pointer pair out of the current TSS */
 void task_get_privileged_stack(CPU *cpu, u8 privilege, u16 *ss_out, u32 *esp_out) {
-    O386_STUB_TODO(M2);
+    // Handles what stack does it switch to when the CPU switches to a
+    // more privilege level since each level has its own stack (except ring 3).
+    // The function reads two fields from the TSS and hands them back.
+
+    // Calculate the error code for the #TS interrupt
+    u32 tss_error = ERRCODE_SELECTOR(cpu->tr.selector, false);
+    // Validate the privilege level
+    if(privilege > 2) {
+        LOG(LOG_ERROR, LOGC_TASK, "privilege level %d is not allowed in task_get_privileged_stack", privilege);
+        abort();
+    }
+    // No TSS loaded, nothing to read from
+    if(!cpu->tr.valid) cpu_raise_exception(cpu, EXC_TS, tss_error);
+    // for 32-bit TSS
+    if(cpu->tr.type & DESC_TSS_SIZE_BIT) {
+        // Each level is 8 bytes, ESP DWORD, SS DWORD, 2 reserved bytes
+        u32 esp_offset = TSS32_ESP0 + privilege * 8;
+        u32 ss_offset  = TSS32_SS0 + privilege * 8;
+        u32 last_byte = ss_offset + 1;
+        
+        // Check if the last byte is within the limit of tss
+        if(last_byte > cpu->tr.limit) cpu_raise_exception(cpu, EXC_TS, tss_error);
+
+        // Read the value of esp and ss
+        *esp_out = cpu_sys_read(cpu, cpu->tr.base + esp_offset, SIZE_DWORD);
+        *ss_out  = cpu_sys_read(cpu, cpu->tr.base + ss_offset,  SIZE_WORD);
+    }
+    // for 16-bit TSS
+    else {
+        // Each level is 4 bytes, SP word, SS word
+        u32 esp_offset = TSS16_SP0 + privilege * 4;
+        u32 ss_offset  = TSS16_SS0 + privilege * 4;
+        u32 last_byte = ss_offset + 1;
+        
+        // Check if the last byte is within the limit of tss
+        if(last_byte > cpu->tr.limit) cpu_raise_exception(cpu, EXC_TS, tss_error);
+
+        // Read the value of esp and ss
+        *esp_out = cpu_sys_read(cpu, cpu->tr.base + esp_offset, SIZE_WORD);
+        *ss_out  = cpu_sys_read(cpu, cpu->tr.base + ss_offset,  SIZE_WORD);
+    }
 }
 bool task_io_permitted(CPU *cpu, u16 port, u8 size) {
     O386_STUB_TODO(M2);

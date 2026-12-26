@@ -64,7 +64,7 @@ enum desc_sys_type {
     DESC_SYS_TRAPGATE32  = 15
 };
 #define DESC_TSS_BUSY_BIT 0x2u  // type bit 1 distinguishes available (9) from busy (B) TSS
-
+#define DESC_TSS_SIZE_BIT 0x8u  // indicates if 16-bit (if clear) or 32-bit (if set)
 /* Decoded segment (code/data/LDT/TSS) descriptor. */
 typedef struct segment_descriptor {
     u32  base;
