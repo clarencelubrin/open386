@@ -153,7 +153,7 @@
 #include <stdlib.h>
 #include "cpu/cpu.h"
 #include "cpu/memaccess.h"
-
+#include "cpu/segment.h"
 /* Raise exceptions for faults and aborts */
 O386_NORETURN void cpu_raise_exception(CPU *cpu, enum x86_exception vector, u32 error_code) {
     // If exc_jmp_valid is false, nothing is ready to catch the jump
@@ -220,16 +220,104 @@ void cpu_deliver_real_mode(CPU *cpu, u8 vector) {
     cpu_push(cpu, cpu_get_eflags(cpu) & 0xFFFF, SIZE_WORD);
     cpu_push(cpu, cpu->seg[SEG_CS].selector,    SIZE_WORD);
     cpu_push(cpu, cpu->eip & 0xFFFF,            SIZE_WORD);
+
     // Commit
     // This section cannot fail
     flags_set(cpu, EFLAGS_IF, false);
     flags_set(cpu, EFLAGS_TF, false);
     segment_load_real_mode(cpu, SEG_CS, new_cs);
     cpu->eip = new_ip;
-
 }
+/* Turns a vector number into a transfer to a handler in protected mode */
 void cpu_deliver_protected_mode(CPU *cpu, u8 vector, enum event_source source, bool has_error_code, u32 error_code) { 
-    O386_STUB_TODO(M2); 
+    // Cases not handled yet
+    if(cpu_get_mode(cpu) == CPU_MODE_V8086) {
+        O386_STUB_TODO(M5);
+        LOG(LOG_WARN, LOGC_INT, "cpu_deliver_protected_mode from V86 not implemented");
+        abort();
+    }
+   
+    // EXT=0 when program asked for it, otherwise EXT=1
+    bool software = (source == EVENT_SOFTWARE_INT || 
+                    source == EVENT_INT3 || 
+                    source == EVENT_INTO);
+    bool ext = !software;
+    u8 cpl = cpu_get_cpl(cpu);
+
+    // Find and validate the gate of the IDT
+    // Check if gate is outside the idtr limit
+    u32 idt_err = ERRCODE_IDT_VECTOR(vector, ext);
+    u32 entry = (u32) vector * 8;
+    if(entry + 7 > cpu->idtr.limit) cpu_raise_exception(cpu, EXC_GP, idt_err);
+    
+    // Read the gate
+    DescriptorRaw raw;
+    GateDescriptor gate;
+    raw.lo = cpu_sys_read(cpu, cpu->idtr.base + entry, SIZE_DWORD);
+    raw.hi = cpu_sys_read(cpu, cpu->idtr.base + entry + 4, SIZE_DWORD);
+    gate_parse(&raw, &gate);
+
+    // Type check the gate. Only allowed types are task gate, interrupt gate, and trap gate
+    if (gate.type != DESC_SYS_TASKGATE && 
+        gate.type != DESC_SYS_INTGATE16 && gate.type != DESC_SYS_INTGATE32 &&
+        gate.type != DESC_SYS_TRAPGATE16 && gate.type != DESC_SYS_TRAPGATE32)
+        cpu_raise_exception(cpu, EXC_GP, idt_err);
+
+    if(software && gate.dpl < cpl) cpu_raise_exception(cpu, EXC_GP, idt_err);
+    if(!gate.present)              cpu_raise_exception(cpu, EXC_NP, idt_err);
+    if(gate.type == DESC_SYS_TASKGATE) {
+        O386_STUB_TODO(M3);
+        LOG(LOG_WARN, LOGC_INT, "cpu_deliver_protected_mode from task gate not implemented yet");
+        abort();
+    }
+    // Kept apart from prot_code_segment_transfer,
+    // no RPL check, EXT bit, other frame
+    u32 sel_err = ERRCODE_SELECTOR(gate.selector, ext);  // null selector gives 0 + EXT
+    if(SEL_IS_NULL(gate.selector))
+        cpu_raise_exception(cpu, EXC_GP, sel_err);
+    
+    // Get the descriptor that the gate points to
+    // Then parse the descriptor into the SegmentDescriptor struct
+    u32 desc_addr = descriptor_fetch(cpu, gate.selector, &raw, EXC_GP, sel_err);
+    SegmentDescriptor desc;
+    descriptor_parse(&raw, &desc);
+
+    // Validate descriptor if code segment and present
+    if(!desc_is_code(&desc)) cpu_raise_exception(cpu, EXC_GP, sel_err);
+    if(!desc.present)        cpu_raise_exception(cpu, EXC_NP, sel_err);
+
+    // Handle stack switch when not conforming and dpl < cpl
+    bool conforming = desc_is_conforming_code(&desc);
+    if(!conforming && desc.dpl < cpl) {
+        O386_STUB_TODO(M2);
+        LOG(LOG_WARN, LOGC_INT, "cpu_deliver_protected_mode to a more privileged handler (stack switch) not implemented yet");
+        abort();
+    }
+
+    if(!conforming && desc.dpl > cpl) cpu_raise_exception(cpu, EXC_GP, sel_err);
+
+    // Target check
+    bool is32 = IDT_GATE_IS_32BIT(gate.type);
+    u8 opsize = is32 ? SIZE_DWORD : SIZE_WORD;
+    u32 new_eip = cpu_check_target(cpu, opsize, gate.offset, desc.limit);   // #GP(0)
+
+    // still the old CS, EIP and EFLAGS at this point
+    cpu_push_interrupt_frame(cpu, is32, false, false, 0, 0, has_error_code, error_code);    // #SS(0)
+
+    // Commit
+    descriptor_set_accessed(cpu, desc_addr);
+    u32 new_sel = (gate.selector & 0xFFFC) | cpl;
+    segment_cache_from_descriptor(&cpu->seg[SEG_CS], new_sel, &desc);
+    // CPL is unchanged on a same-level delivery
+    cpu->eip = new_eip;
+
+    // Clear IF flag if interrupt gate
+    if(gate.type == DESC_SYS_INTGATE16 || gate.type == DESC_SYS_INTGATE32)
+        flags_set(cpu, EFLAGS_IF, false);
+    
+    // Clear TF and NT flag
+    flags_set(cpu, EFLAGS_TF, false);
+    flags_set(cpu, EFLAGS_NT, false);
 }
 void cpu_request_event(CPU *cpu, u8 vector, enum event_source source, bool has_error_code, u32 error_code) {
     if(cpu->exc.pending == true) {
