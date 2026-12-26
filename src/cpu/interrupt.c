@@ -339,9 +339,39 @@ bool cpu_dispatch_event(CPU *cpu, u8 vector, enum event_source source, bool has_
     cpu->shutdown = true;
     return false;
 }
-void cpu_push_interrupt_frame(CPU *cpu, bool to_32bit_gate, bool privilege_change, bool from_v86,
-                              u16 old_ss, u32 old_esp, bool has_error_code, u32 error_code) { 
-    O386_STUB_TODO(M2); 
+void cpu_push_interrupt_frame(CPU *cpu, bool to_32bit_gate, bool privilege_change, bool from_v86, u16 old_ss, u32 old_esp, bool has_error_code, u32 error_code) { 
+    // Precondition, called before the handler's CS:EIP is loaded
+    // and before IF/TF are cleared.
+    // Cases not handled yet
+    if(from_v86) {
+        O386_STUB_TODO(M5);
+        LOG(LOG_WARN, LOGC_INT, "frame from V86 not implemented");
+        abort();
+    }
+    if(privilege_change) {
+        // later: push old_ss, then old_esp, at gate size, before everything else
+        LOG(LOG_WARN, LOGC_INT, "inter-level frame not implemented");
+        abort();
+    }
+
+    // One width for every slot
+    u8 size = to_32bit_gate ? SIZE_DWORD : SIZE_WORD;
+
+    // Stack room, 3 slots, or 4 with an error code
+    u8 slots = has_error_code ? 4 : 3;
+    u32 mask  = cpu_stack_mask(cpu);
+    u32 sp    = cpu_get_reg(cpu, REG_ESP, SIZE_DWORD) & mask;
+    for(int i=1; i<=slots; i++) {
+        u32 slot = (sp - i*size) & mask;
+        cpu_check_access(cpu, SEG_SS, slot, size, ACCESS_WRITE);        // #SS(0) on failure
+    }
+
+    // Push the frame, the error code goes last so it sits on top
+    cpu_push(cpu, cpu_get_eflags(cpu), size);
+    cpu_push(cpu, cpu->seg[SEG_CS].selector, size);     // upper half zero in a dword slot
+    cpu_push(cpu, cpu->eip, size);
+    if(has_error_code)
+        cpu_push(cpu, error_code, size);
 }
 void cpu_iret(CPU *cpu, u8 opsize) {
     switch(cpu_get_mode(cpu)) {
