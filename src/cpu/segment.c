@@ -342,17 +342,20 @@ void ldtr_load(CPU *cpu, u16 selector) {
     // The selector must point into the GDT
     if(SEL_IS_LDT(selector))
         cpu_raise_exception(cpu, EXC_GP, ERRCODE_SELECTOR(selector, false));
+
     DescriptorRaw raw;
     SegmentDescriptor desc;
     // Fetch does the table-limit check and raises the fault passed in
     descriptor_fetch(cpu, selector, &raw, EXC_GP, ERRCODE_SELECTOR(selector, false));
     descriptor_parse(&raw, &desc);
+
     // The entry must be a system descriptor of type LDT
     if(desc.s || desc.type != DESC_SYS_LDT)
         cpu_raise_exception(cpu, EXC_GP, ERRCODE_SELECTOR(selector, false));
     // Check if present
     if(!desc.present)
         cpu_raise_exception(cpu, EXC_NP, ERRCODE_SELECTOR(selector, false));
+        
     // Every check passed, copy the parsed descriptor to the LDTR cache
     segment_cache_from_descriptor(&cpu->ldtr, selector, &desc);
 }
@@ -364,17 +367,20 @@ void tr_load(CPU *cpu, u16 selector) {
     // The selector must point into the GDT
     if(SEL_IS_LDT(selector))
         cpu_raise_exception(cpu, EXC_GP, ERRCODE_SELECTOR(selector, false));
+
     DescriptorRaw raw;
     SegmentDescriptor desc;
     // Fetch does the table-limit check and raises the fault passed in
     u32 desc_linear_addr = descriptor_fetch(cpu, selector, &raw, EXC_GP, ERRCODE_SELECTOR(selector, false));
     descriptor_parse(&raw, &desc);
+
     // Acceptable type is a TSS that is not busy
     if(!desc_is_tss(&desc) || (desc.type & DESC_TSS_BUSY_BIT))
         cpu_raise_exception(cpu, EXC_GP, ERRCODE_SELECTOR(selector, false));
     // Check if present
     if(!desc.present)
         cpu_raise_exception(cpu, EXC_NP, ERRCODE_SELECTOR(selector, false));
+
     // Mark the descriptor busy in the GDT
     descriptor_set_tss_busy(cpu, desc_linear_addr, true);
     // Fill cpu->tr from the descriptor

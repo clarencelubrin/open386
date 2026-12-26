@@ -121,9 +121,37 @@ void task_get_privileged_stack(CPU *cpu, u8 privilege, u16 *ss_out, u32 *esp_out
         *ss_out  = cpu_sys_read(cpu, cpu->tr.base + ss_offset,  SIZE_WORD);
     }
 }
+/* Check if the current task I/O permission bit map allow the selected ports */
 bool task_io_permitted(CPU *cpu, u16 port, u8 size) {
-    O386_STUB_TODO(M2);
-    return false;
+    // Is TSS loaded at all
+    if(!cpu->tr.valid) return false;
+    // 16-bit TSS has no map
+    if(!(cpu->tr.type & DESC_TSS_SIZE_BIT)) return false;
+    // Is the map base field inside the TSS
+    if(cpu->tr.limit < TSS32_MIN_LIMIT) return false;
+
+    // Read the map base, no map if it starts at or beyond the limit
+    u32 map_base = cpu_sys_read(cpu, cpu->tr.base + TSS32_IOMAP_BASE, SIZE_WORD);
+    if(map_base >= cpu->tr.limit) return false;
+
+    // Check for one (or more depending on the size) port if io is permitted.
+    // If the bit is set, it is not permitted. Otherwise if it is clear, it is permitted.
+    // Size word checks for p and p+1, dword checks for p to p+3.
+    for(u32 i=0; i<size; i++) {
+        // Derive the byte offset and bit number from the port number
+        u32 byte_index = (port+i) / 8;
+        u8 bit_number  = (port+i) % 8;
+
+        // Ports that the map does not span are treated as if their bits were set
+        if(map_base + byte_index > cpu->tr.limit)
+            return false;
+
+        // Read the map byte and test the bit of this port
+        u8 port_entry = cpu_sys_read(cpu, cpu->tr.base + map_base + byte_index, SIZE_BYTE);
+        if(port_entry & (1u << bit_number))
+            return false;
+    }
+    return true;
 }
 void task_save_state(CPU *cpu, u32 tss_base, bool is_32bit) {
     O386_STUB_TODO(M3);
@@ -132,8 +160,7 @@ void task_load_state(CPU *cpu, u32 tss_base, bool is_32bit) {
     O386_STUB_TODO(M3);
 }
 bool task_tss_is_32bit(const SegmentDescriptor *tss_desc) {
-    O386_STUB_TODO(M3);
-    return true;
+    return tss_desc->type & DESC_TSS_SIZE_BIT;
 }
 void task_read_tss32(CPU *cpu, u32 tss_base, TSS32 *out) {
     O386_STUB_TODO(M3);
@@ -141,3 +168,4 @@ void task_read_tss32(CPU *cpu, u32 tss_base, TSS32 *out) {
 void task_write_tss32(CPU *cpu, u32 tss_base, const TSS32 *in) {
     O386_STUB_TODO(M3);
 }
+

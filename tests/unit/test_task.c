@@ -51,6 +51,38 @@ static void load_tss16(CPU *cpu, u32 limit) {
     mem_write16(cpu->mem, 0x7800 + 12, 0x0022);     // SS2
     mem_write16(cpu->mem, 0x7800 + 14, 0xBBBB);     // IP
 }
+/* arguments and result of task_io_permitted */
+typedef struct {
+    u16 port;
+    u8 size;
+    bool permitted;
+} IoArgs;
+/* wrapper function for task_io_permitted used for exception_wrapper func arg */
+static void io_permitted_wrapper(CPU *cpu, void *_args) {
+    IoArgs *args = (IoArgs*) _args;
+    args->permitted = task_io_permitted(cpu, args->port, args->size);
+}
+/* true when the bit map allows the access and nothing was raised */
+static bool io_permitted(u16 port, u8 size) {
+    IoArgs args = {.port=port, .size=size, .permitted=false};
+    RaisedException exc = exception_wrapper(io_permitted_wrapper, (void *) &args);
+    return !exc.raised && args.permitted;
+}
+/* point TR to a busy 32-bit TSS at 0x7000 whose bit map starts at map_base and is all clear */
+static void load_io_tss(CPU *cpu, u16 map_base, u32 limit) {
+    cpu->tr.selector = 0x28;
+    cpu->tr.base = 0x7000;
+    cpu->tr.limit = limit;
+    cpu->tr.type = DESC_SYS_TSS32_BUSY;
+    cpu->tr.valid = true;
+    for(u32 i=0; i<0x2100; i++) mem_write8(cpu->mem, 0x7000 + i, 0x00);
+    mem_write16(cpu->mem, 0x7000 + 102, map_base);
+}
+/* set the bit of one port in the bit map that starts at map_base */
+static void deny_port(CPU *cpu, u16 map_base, u16 port) {
+    u32 addr = 0x7000 + map_base + port / 8;
+    mem_write8(cpu->mem, addr, mem_read8(cpu->mem, addr) | (1 << (port % 8)));
+}
 TEST_CASE(tss32_struct_offsets_match_figure_7_1) {
     /* Pure layout check: available already in M0 since the struct is declared. */
     TEST_ASSERT_EQ_U32(offsetof(TSS32, cr3), TSS32_CR3);
@@ -229,6 +261,167 @@ TEST_CASE(privileged_stack_changes_no_cpu_state) {
     TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x7000 + 8), 0xFFFF0010);
     fixture_destroy();
 }
+TEST_CASE(io_map_clear_bits_permit_ports) {
+    fixture_init(MEM_EXTENDED_BASE);
+    u8 count_wrong = 0;
+    load_io_tss(&cpu, 0x68, 0x87);      // 32 map bytes, ports 0 to 255
+
+    for(u16 port=0; port<256; port++)
+        if(!io_permitted(port, 1)) count_wrong++;
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    fixture_destroy();
+}
+TEST_CASE(io_map_set_bit_denies_only_that_port) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_io_tss(&cpu, 0x68, 0x87);
+
+    // Initial values: port 41 is bit 1 of the sixth map byte
+    mem_write8(cpu.mem, 0x7000 + 0x68 + 5, 0x02);
+
+    // Expected
+    TEST_ASSERT(!io_permitted(41, 1));
+    TEST_ASSERT(io_permitted(40, 1));
+    TEST_ASSERT(io_permitted(42, 1));
+    fixture_destroy();
+}
+TEST_CASE(io_map_every_port_of_the_access_is_checked) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_io_tss(&cpu, 0x68, 0x87);
+    deny_port(&cpu, 0x68, 43);
+
+    // Expected: a word covers two ports, a dword covers four
+    TEST_ASSERT(io_permitted(41, 2));       // ports 41-42
+    TEST_ASSERT(!io_permitted(42, 2));      // ports 42-43
+    TEST_ASSERT(!io_permitted(43, 2));      // ports 43-44
+    TEST_ASSERT(io_permitted(44, 2));       // ports 44-45
+    TEST_ASSERT(!io_permitted(40, 4));      // ports 40-43
+    TEST_ASSERT(!io_permitted(43, 4));      // ports 43-46
+    TEST_ASSERT(io_permitted(44, 4));       // ports 44-47
+    fixture_destroy();
+}
+TEST_CASE(io_map_access_straddles_two_map_bytes) {
+    fixture_init(MEM_EXTENDED_BASE);
+
+    // Port 8 denied: bit 0 of the second map byte
+    load_io_tss(&cpu, 0x68, 0x87);
+    deny_port(&cpu, 0x68, 8);
+    TEST_ASSERT(io_permitted(7, 1));
+    TEST_ASSERT(!io_permitted(7, 2));       // ports 7-8
+    TEST_ASSERT(!io_permitted(6, 4));       // ports 6-9
+
+    // Port 6 denied: ports 7-8 do not touch it
+    load_io_tss(&cpu, 0x68, 0x87);
+    deny_port(&cpu, 0x68, 6);
+    TEST_ASSERT(io_permitted(7, 2));
+    fixture_destroy();
+}
+TEST_CASE(io_map_base_is_read_from_the_tss) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_io_tss(&cpu, 0x80, 0x9F);          // the map starts at offset 0x80
+
+    // Initial values: port 0 denied in the real map, other bytes before it are set too
+    mem_write8(cpu.mem, 0x7000 + 0x80, 0x01);
+    mem_write8(cpu.mem, 0x7000 + 0x68, 0xFE);
+
+    // Expected
+    TEST_ASSERT(!io_permitted(0, 1));
+    TEST_ASSERT(io_permitted(1, 1));
+    TEST_ASSERT(io_permitted(7, 1));
+    fixture_destroy();
+}
+TEST_CASE(io_map_ports_beyond_the_tss_limit_are_denied) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_io_tss(&cpu, 0x68, 0x87);          // the last map byte is the last byte of the TSS
+
+    // Expected
+    TEST_ASSERT(io_permitted(255, 1));
+    TEST_ASSERT(!io_permitted(256, 1));
+    TEST_ASSERT(!io_permitted(255, 2));     // second port is outside
+    TEST_ASSERT(!io_permitted(0x3F8, 1));
+    fixture_destroy();
+}
+TEST_CASE(io_map_high_port_numbers) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_io_tss(&cpu, 0x68, 0x2067);        // full map, ports 0 to 0xFFFF
+    deny_port(&cpu, 0x68, 0x3F8);
+    deny_port(&cpu, 0x68, 0xFFFF);
+
+    // Expected
+    TEST_ASSERT(!io_permitted(0x3F8, 1));
+    TEST_ASSERT(io_permitted(0x3F9, 1));
+    TEST_ASSERT(io_permitted(0x2F8, 1));
+    TEST_ASSERT(!io_permitted(0xFFFF, 1));
+    TEST_ASSERT(io_permitted(0xFFFE, 1));
+    TEST_ASSERT(!io_permitted(0xFFFE, 2));
+    fixture_destroy();
+}
+TEST_CASE(io_map_base_at_or_beyond_limit_denies_all) {
+    fixture_init(MEM_EXTENDED_BASE);
+    u8 count_wrong = 0;
+
+    u16 map_base[3] = {0x87, 0x88, 0xFFFF};
+    for(u8 i=0; i<3; i++) {
+        load_io_tss(&cpu, map_base[i], 0x87);
+        if(io_permitted(0, 1)) count_wrong++;
+        if(io_permitted(0x60, 1)) count_wrong++;
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    fixture_destroy();
+}
+TEST_CASE(io_map_base_field_outside_limit_denies_all) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_io_tss(&cpu, 0x20, 0x66);          // the map base field ends on offset 0x67
+
+    // Expected
+    TEST_ASSERT(!io_permitted(0, 1));
+    TEST_ASSERT(!io_permitted(0x60, 1));
+    fixture_destroy();
+}
+TEST_CASE(io_map_tss16_denies_all) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_io_tss(&cpu, 0x68, 0x87);
+    cpu.tr.type = DESC_SYS_TSS16_BUSY;
+
+    // Expected
+    TEST_ASSERT(!io_permitted(0, 1));
+    TEST_ASSERT(!io_permitted(0x60, 1));
+    fixture_destroy();
+}
+TEST_CASE(io_map_no_tss_loaded_denies_all) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_io_tss(&cpu, 0x68, 0x87);
+    cpu.tr.valid = false;
+
+    // Expected
+    TEST_ASSERT(!io_permitted(0, 1));
+    TEST_ASSERT(!io_permitted(0x60, 1));
+    fixture_destroy();
+}
+TEST_CASE(io_map_denied_access_raises_nothing) {
+    fixture_init(MEM_EXTENDED_BASE);
+    IoArgs args = {.port=0x60, .size=1, .permitted=true};
+    u8 count_wrong = 0;
+
+    // Denied by a set bit
+    load_io_tss(&cpu, 0x68, 0x87);
+    deny_port(&cpu, 0x68, 0x60);
+    RaisedException exc = exception_wrapper(io_permitted_wrapper, (void *) &args);
+    if(exc.raised) count_wrong++;
+
+    // No map at all
+    load_io_tss(&cpu, 0x88, 0x87);
+    exc = exception_wrapper(io_permitted_wrapper, (void *) &args);
+    if(exc.raised) count_wrong++;
+
+    // 16-bit TSS
+    cpu.tr.type = DESC_SYS_TSS16_BUSY;
+    exc = exception_wrapper(io_permitted_wrapper, (void *) &args);
+    if(exc.raised) count_wrong++;
+
+    // Expected: the caller decides what a denied access raises
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    fixture_destroy();
+}
 TEST_CASE(jmp_to_tss_clears_old_busy_sets_new_busy) {
     TEST_SKIP(M3);
 }
@@ -262,6 +455,18 @@ TEST_RUN(privileged_stack_tss16_limit_per_level);
 TEST_RUN(privileged_stack_error_code_drops_rpl_bits);
 TEST_RUN(privileged_stack_no_tss_loaded_raises_ts);
 TEST_RUN(privileged_stack_changes_no_cpu_state);
+TEST_RUN(io_map_clear_bits_permit_ports);
+TEST_RUN(io_map_set_bit_denies_only_that_port);
+TEST_RUN(io_map_every_port_of_the_access_is_checked);
+TEST_RUN(io_map_access_straddles_two_map_bytes);
+TEST_RUN(io_map_base_is_read_from_the_tss);
+TEST_RUN(io_map_ports_beyond_the_tss_limit_are_denied);
+TEST_RUN(io_map_high_port_numbers);
+TEST_RUN(io_map_base_at_or_beyond_limit_denies_all);
+TEST_RUN(io_map_base_field_outside_limit_denies_all);
+TEST_RUN(io_map_tss16_denies_all);
+TEST_RUN(io_map_no_tss_loaded_denies_all);
+TEST_RUN(io_map_denied_access_raises_nothing);
 TEST_RUN(jmp_to_tss_clears_old_busy_sets_new_busy);
 TEST_RUN(call_to_tss_sets_nt_and_back_link);
 TEST_RUN(iret_with_nt_returns_to_back_link_task);
