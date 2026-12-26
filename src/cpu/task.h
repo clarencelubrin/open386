@@ -3,9 +3,6 @@
  * @file task.h
  * @author Lubrin, Clarence, U.
  * @details Task state segments and hardware task switching.
- *
- * ICS-OS: ltr + `jmp TSS:0` (kernel/startup/asmlib.asm:548-563), task gates for IRQ0 and #PF
- * (kernel/hardware/chips/irqhandlers.c:258,369,413).
  */
 #ifndef open386_CPU_TASK_H
 #define open386_CPU_TASK_H

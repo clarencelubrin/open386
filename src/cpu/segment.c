@@ -230,7 +230,9 @@ void descriptor_set_accessed(CPU *cpu, u32 desc_linear_addr) {
     cpu_sys_write(cpu, desc_linear_addr+5, SIZE_BYTE, desc_byte | DESC_TYPE_ACCESSED);
 }
 void descriptor_set_tss_busy(CPU *cpu, u32 desc_linear_addr, bool busy) {
-    O386_STUB_TODO(M3);
+    u8 desc_byte = cpu_sys_read(cpu, desc_linear_addr+5, SIZE_BYTE);
+    // Set/reset the 2nd bit in the type section of the tss descriptor
+    cpu_sys_write(cpu, desc_linear_addr+5, SIZE_BYTE, (busy) ? desc_byte | DESC_TSS_BUSY_BIT : desc_byte & ~DESC_TSS_BUSY_BIT);
 }
 void segment_cache_from_descriptor(SegCache *cache, u16 selector, const SegmentDescriptor *desc) {
     // Selector is not part of the descriptor, the caller gives it
@@ -354,8 +356,31 @@ void ldtr_load(CPU *cpu, u16 selector) {
     // Every check passed, copy the parsed descriptor to the LDTR cache
     segment_cache_from_descriptor(&cpu->ldtr, selector, &desc);
 }
+/* Load task register from a given selector */
 void tr_load(CPU *cpu, u16 selector) {
-    O386_STUB_TODO(M3);
+    // Null selector is not allowed
+    if(SEL_IS_NULL(selector)) 
+        cpu_raise_exception(cpu, EXC_GP, 0);
+    // The selector must point into the GDT
+    if(SEL_IS_LDT(selector))
+        cpu_raise_exception(cpu, EXC_GP, ERRCODE_SELECTOR(selector, false));
+    DescriptorRaw raw;
+    SegmentDescriptor desc;
+    // Fetch does the table-limit check and raises the fault passed in
+    u32 desc_linear_addr = descriptor_fetch(cpu, selector, &raw, EXC_GP, ERRCODE_SELECTOR(selector, false));
+    descriptor_parse(&raw, &desc);
+    // Acceptable type is a TSS that is not busy
+    if(!desc_is_tss(&desc) || (desc.type & DESC_TSS_BUSY_BIT))
+        cpu_raise_exception(cpu, EXC_GP, ERRCODE_SELECTOR(selector, false));
+    // Check if present
+    if(!desc.present)
+        cpu_raise_exception(cpu, EXC_NP, ERRCODE_SELECTOR(selector, false));
+    // Mark the descriptor busy in the GDT
+    descriptor_set_tss_busy(cpu, desc_linear_addr, true);
+    // Fill cpu->tr from the descriptor
+    desc.type |= DESC_TSS_BUSY_BIT;
+    segment_cache_from_descriptor(&cpu->tr, selector, &desc);
+    
 }
 bool desc_is_code(const SegmentDescriptor *d) {
     return (d->type & DESC_TYPE_CODE) && d->s;

@@ -60,11 +60,14 @@ void op_sldt(CPU *cpu, X86Insn *insn) {
     // Store the LDTR selector, a null load leaves the null selector here
     exec_write_operand(cpu, insn, &insn->ops[0], cpu->ldtr.selector);
 }
+/* Load task register */
 void op_ltr(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
+    u32 sel = exec_read_operand(cpu, insn, &insn->ops[0]);
+    tr_load(cpu, sel & 0xFFFF);
 }
+/* Store task register */
 void op_str(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
+    exec_write_operand(cpu, insn, &insn->ops[0], cpu->tr.selector);
 }
 /* Load machine status word */
 void op_lmsw(CPU *cpu, X86Insn *insn) {
