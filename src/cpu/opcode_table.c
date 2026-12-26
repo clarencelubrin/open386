@@ -117,10 +117,10 @@ static void init_opcode_table_1byte(void) {
     SET1(0x69, "IMUL",  op_imul, OPF_MODRM, OPS_Gv, OPS_Ev, OPS_Iv);
     SET1(0x6A, "PUSH",  op_push_imm, 0, OPS_Ibs, OPS_NONE, OPS_NONE);
     SET1(0x6B, "IMUL",  op_imul, OPF_MODRM, OPS_Gv, OPS_Ev, OPS_Ibs);
-    SET1(0x6C, "INS",   op_ins,  OPF_STRING | OPF_IOPL_SENSITIVE, OPS_Yb, OPS_DX, OPS_NONE);
-    SET1(0x6D, "INS",   op_ins,  OPF_STRING | OPF_IOPL_SENSITIVE, OPS_Yv, OPS_DX, OPS_NONE);
-    SET1(0x6E, "OUTS",  op_outs, OPF_STRING | OPF_IOPL_SENSITIVE, OPS_DX, OPS_Xb, OPS_NONE);
-    SET1(0x6F, "OUTS",  op_outs, OPF_STRING | OPF_IOPL_SENSITIVE, OPS_DX, OPS_Xv, OPS_NONE);
+    SET1(0x6C, "INS",   op_ins,  OPF_STRING, OPS_Yb, OPS_DX, OPS_NONE);
+    SET1(0x6D, "INS",   op_ins,  OPF_STRING, OPS_Yv, OPS_DX, OPS_NONE);
+    SET1(0x6E, "OUTS",  op_outs, OPF_STRING, OPS_DX, OPS_Xb, OPS_NONE);
+    SET1(0x6F, "OUTS",  op_outs, OPF_STRING, OPS_DX, OPS_Xv, OPS_NONE);
 
     // 70-7F Jcc rel8
     // the condition is opcode bits 3:0
@@ -224,18 +224,18 @@ static void init_opcode_table_1byte(void) {
     SET1(0xE1, "LOOPE",  op_loop, 0, OPS_Jb, OPS_NONE, OPS_NONE);
     SET1(0xE2, "LOOP",   op_loop, 0, OPS_Jb, OPS_NONE, OPS_NONE);
     SET1(0xE3, "JCXZ",   op_jcc,  0, OPS_Jb, OPS_NONE, OPS_NONE);   // op_jcc covers JCXZ/JECXZ (see exec.h)
-    SET1(0xE4, "IN",     op_in,   OPF_IOPL_SENSITIVE, OPS_AL,  OPS_Ib,  OPS_NONE);
-    SET1(0xE5, "IN",     op_in,   OPF_IOPL_SENSITIVE, OPS_eAX, OPS_Ib,  OPS_NONE);
-    SET1(0xE6, "OUT",    op_out,  OPF_IOPL_SENSITIVE, OPS_Ib,  OPS_AL,  OPS_NONE);
-    SET1(0xE7, "OUT",    op_out,  OPF_IOPL_SENSITIVE, OPS_Ib,  OPS_eAX, OPS_NONE);
+    SET1(0xE4, "IN",     op_in,   0, OPS_AL,  OPS_Ib,  OPS_NONE);
+    SET1(0xE5, "IN",     op_in,   0, OPS_eAX, OPS_Ib,  OPS_NONE);
+    SET1(0xE6, "OUT",    op_out,  0, OPS_Ib,  OPS_AL,  OPS_NONE);
+    SET1(0xE7, "OUT",    op_out,  0, OPS_Ib,  OPS_eAX, OPS_NONE);
     SET1(0xE8, "CALL",   op_call_rel, 0, OPS_Jv, OPS_NONE, OPS_NONE);
     SET1(0xE9, "JMP",    op_jmp_rel,  0, OPS_Jv, OPS_NONE, OPS_NONE);
     SET1(0xEA, "JMP",    op_jmp_far,  0, OPS_Ap, OPS_NONE, OPS_NONE);
     SET1(0xEB, "JMP",    op_jmp_rel,  0, OPS_Jb, OPS_NONE, OPS_NONE);
-    SET1(0xEC, "IN",     op_in,   OPF_IOPL_SENSITIVE, OPS_AL,  OPS_DX,  OPS_NONE);
-    SET1(0xED, "IN",     op_in,   OPF_IOPL_SENSITIVE, OPS_eAX, OPS_DX,  OPS_NONE);
-    SET1(0xEE, "OUT",    op_out,  OPF_IOPL_SENSITIVE, OPS_DX,  OPS_AL,  OPS_NONE);
-    SET1(0xEF, "OUT",    op_out,  OPF_IOPL_SENSITIVE, OPS_DX,  OPS_eAX, OPS_NONE);
+    SET1(0xEC, "IN",     op_in,   0, OPS_AL,  OPS_DX,  OPS_NONE);
+    SET1(0xED, "IN",     op_in,   0, OPS_eAX, OPS_DX,  OPS_NONE);
+    SET1(0xEE, "OUT",    op_out,  0, OPS_DX,  OPS_AL,  OPS_NONE);
+    SET1(0xEF, "OUT",    op_out,  0, OPS_DX,  OPS_eAX, OPS_NONE);
 
     // F0-FF (F0 F2 F3 are prefixes, set above; F1 is undefined and stays invalid)
     SET1(0xF4, "HLT", op_hlt, OPF_PRIVILEGED, OPS_NONE, OPS_NONE, OPS_NONE);

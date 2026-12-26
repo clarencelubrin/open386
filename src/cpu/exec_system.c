@@ -6,6 +6,7 @@
  */
 #include "cpu/cpu.h"
 #include "cpu/exec.h"
+#include "cpu/protection.h"
 #include "cpu/memaccess.h"
 #include "io/ioport.h"
 
@@ -60,11 +61,14 @@ void op_sldt(CPU *cpu, X86Insn *insn) {
     // Store the LDTR selector, a null load leaves the null selector here
     exec_write_operand(cpu, insn, &insn->ops[0], cpu->ldtr.selector);
 }
+/* Load task register */
 void op_ltr(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
+    u32 sel = exec_read_operand(cpu, insn, &insn->ops[0]);
+    tr_load(cpu, sel & 0xFFFF);
 }
+/* Store task register */
 void op_str(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
+    exec_write_operand(cpu, insn, &insn->ops[0], cpu->tr.selector);
 }
 /* Load machine status word */
 void op_lmsw(CPU *cpu, X86Insn *insn) {
@@ -134,6 +138,11 @@ void op_hlt(CPU *cpu, X86Insn *insn) {
 void op_in(CPU *cpu, X86Insn *insn) {
     u8 size = insn->ops[0].size;
     u32 port = exec_read_operand(cpu, insn, &insn->ops[1]);
+
+    // Check protection rules depending on the cpu mode
+    prot_check_io(cpu, port, size);
+
+    // Read the io then writeback to effective address
     u32 v = io_read(cpu->io, port, size);
     exec_write_operand(cpu, insn, &insn->ops[0], v);
 }
@@ -141,6 +150,11 @@ void op_in(CPU *cpu, X86Insn *insn) {
 void op_out(CPU *cpu, X86Insn *insn) {
     u8 size = insn->ops[1].size;
     u32 port = exec_read_operand(cpu, insn, &insn->ops[0]);
+
+    // Check protection rules depending on the cpu mode
+    prot_check_io(cpu, port, size);
+
+    // Read the operand then writeback to io
     u32 v = exec_read_operand(cpu, insn, &insn->ops[1]);
     io_write(cpu->io, port, size, v);
 }

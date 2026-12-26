@@ -8,6 +8,7 @@
 #include "cpu/cpu.h"
 #include "cpu/protection.h"
 #include "cpu/memaccess.h"
+#include "cpu/task.h"
 
 typedef enum {
     PROT_OP_JMP,
@@ -34,7 +35,21 @@ bool prot_iopl_permits(CPU *cpu) {
     return cpu_get_cpl(cpu) <= iopl;
 }
 void prot_check_io(CPU *cpu, u16 port, u8 size) {
-    O386_STUB_TODO(M2);
+    switch(cpu_get_mode(cpu)) {
+        case CPU_MODE_REAL:
+            break;
+        case CPU_MODE_PROTECTED:
+            // IOPL is tried first, and the bit map is a second chance only when IOPL check fails.
+            if(prot_iopl_permits(cpu)) return;
+            if(!task_io_permitted(cpu, port, size))
+                cpu_raise_exception(cpu, EXC_GP, 0);
+            break;
+        case CPU_MODE_V8086:
+            // IOPL is not used for port I/O, while bitmap is always consulted
+            if(!task_io_permitted(cpu, port, size))
+                cpu_raise_exception(cpu, EXC_GP, 0);
+            break;
+    }
 }
 void prot_check_iopl_sensitive(CPU *cpu) {
     O386_STUB_TODO(M2);

@@ -3,7 +3,7 @@
  * @author Lubrin, Clarence, U.
  * @details Protected-mode control transfer tests: far jump, far call and far return to a code segment, privilege rules
  *          for conforming and nonconforming segments, the pushed return address, faults and their error codes.
- *          Privileged and IOPL-sensitive instructions at each CPL, CLTS, LLDT and SLDT.
+ *          Privileged and IOPL-sensitive instructions at each CPL, CLTS, LLDT, SLDT, LTR and STR.
  */
 #include "test.h"
 #include "cpu/cpu.h"
@@ -110,6 +110,30 @@ static RaisedException run_instruction(CPU *cpu, u8 *bytes, u8 n) {
 /* true when the exception is #GP(0) */
 static bool is_gp0(RaisedException exc) {
     return exc.raised && exc.vector == EXC_GP && exc.error_code == 0;
+}
+/* add an available 32-bit TSS at selector 0x48 to the GDT of load_protected_gdt, base=0x7000, limit=0x67 */
+static void add_tss_entry(CPU *cpu) {
+    cpu->gdtr.limit = 0x4F;
+    write_table_entry(cpu, cpu->gdtr.base, 0x48, 0x00008900, 0x70000067);
+}
+/* point TR to a busy 32-bit TSS at 0x7000 whose bit map covers ports 0 to 255 and denies only port 0x61 */
+static void set_io_tss(CPU *cpu) {
+    cpu->tr.selector = 0x48;
+    cpu->tr.base = 0x7000;
+    cpu->tr.limit = 0x87;
+    cpu->tr.type = DESC_SYS_TSS32_BUSY;
+    cpu->tr.valid = true;
+    for(u32 i=0; i<0x88; i++) mem_write8(cpu->mem, 0x7000 + i, 0x00);
+    mem_write16(cpu->mem, 0x7000 + 102, 0x68);      // bit map starts right after the TSS fields
+    mem_write8(cpu->mem, 0x7000 + 0x68 + 12, 0x02); // port 0x61
+}
+/* port device that counts the accesses it receives */
+static u32 counting_port_read(void *ctx, u16 port, u8 size) {
+    (*(u32 *) ctx)++;
+    return 0xA5;
+}
+static void counting_port_write(void *ctx, u16 port, u8 size, u32 value) {
+    (*(u32 *) ctx)++;
 }
 TEST_CASE(far_jump_loads_cs_and_eip) {
     fixture_init(MEM_EXTENDED_BASE);
@@ -1412,6 +1436,234 @@ TEST_CASE(port_io_at_cpl_within_iopl_passes) {
     TEST_ASSERT(!exc.raised);
     fixture_destroy();
 }
+TEST_CASE(io_bitmap_decides_when_cpl_above_iopl) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values
+    set_protected_cpl_iopl(&cpu, 3, 0);     // CPL=3, IOPL=0
+    set_io_tss(&cpu);
+
+    RaisedException exc = run_instruction(&cpu, (u8[]){0xE4, 0x60}, 2);     // E4 60 = IN AL, 0x60
+    TEST_ASSERT(!exc.raised);
+    exc = run_instruction(&cpu, (u8[]){0xE4, 0x61}, 2);                     // E4 61 = IN AL, 0x61
+    TEST_ASSERT(is_gp0(exc));
+    exc = run_instruction(&cpu, (u8[]){0xE6, 0x60}, 2);                     // E6 60 = OUT 0x60, AL
+    TEST_ASSERT(!exc.raised);
+    exc = run_instruction(&cpu, (u8[]){0xE6, 0x61}, 2);                     // E6 61 = OUT 0x61, AL
+    TEST_ASSERT(is_gp0(exc));
+    fixture_destroy();
+}
+TEST_CASE(io_bitmap_is_skipped_when_cpl_within_iopl) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values
+    set_protected_cpl_iopl(&cpu, 3, 3);     // CPL=3, IOPL=3
+    set_io_tss(&cpu);
+    RaisedException exc = run_instruction(&cpu, (u8[]){0xE4, 0x61}, 2);     // E4 61 = IN AL, 0x61
+    TEST_ASSERT(!exc.raised);
+
+    set_protected_cpl_iopl(&cpu, 0, 0);     // CPL=0, IOPL=0
+    exc = run_instruction(&cpu, (u8[]){0xE6, 0x61}, 2);                     // E6 61 = OUT 0x61, AL
+    TEST_ASSERT(!exc.raised);
+    fixture_destroy();
+}
+TEST_CASE(io_port_allowed_by_iopl_or_by_bitmap) {
+    fixture_init(MEM_EXTENDED_BASE);
+    u8 count_wrong = 0;
+    for(u8 cpl=0; cpl<4; cpl++) {
+        for(u8 iopl=0; iopl<4; iopl++) {
+            // Initial values
+            set_protected_cpl_iopl(&cpu, cpl, iopl);
+            set_io_tss(&cpu);
+            bool within_iopl = cpl <= iopl;
+            // Port 0x60 is clear in the bit map: always allowed
+            RaisedException exc = run_instruction(&cpu, (u8[]){0xE4, 0x60}, 2);
+            if(exc.raised) count_wrong++;
+            // Port 0x61 is set in the bit map: only IOPL can allow it
+            exc = run_instruction(&cpu, (u8[]){0xE4, 0x61}, 2);
+            if(exc.raised == within_iopl) count_wrong++;
+            if(!within_iopl && !is_gp0(exc)) count_wrong++;
+        }
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    fixture_destroy();
+}
+TEST_CASE(io_bitmap_checks_every_port_of_the_operand) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values
+    set_protected_cpl_iopl(&cpu, 3, 0);     // CPL=3, IOPL=0
+    set_io_tss(&cpu);
+
+    RaisedException exc = run_instruction(&cpu, (u8[]){0xE5, 0x5E}, 2);     // E5 5E = IN AX, 0x5E
+    TEST_ASSERT(!exc.raised);
+    exc = run_instruction(&cpu, (u8[]){0xE5, 0x60}, 2);                     // E5 60 = IN AX, 0x60
+    TEST_ASSERT(is_gp0(exc));
+    exc = run_instruction(&cpu, (u8[]){0x66, 0xE5, 0x5E}, 3);               // 66 E5 5E = IN EAX, 0x5E
+    TEST_ASSERT(is_gp0(exc));
+    exc = run_instruction(&cpu, (u8[]){0x66, 0xE5, 0x62}, 3);               // 66 E5 62 = IN EAX, 0x62
+    TEST_ASSERT(!exc.raised);
+    fixture_destroy();
+}
+TEST_CASE(io_denied_out_never_reaches_the_device) {
+    fixture_init(MEM_EXTENDED_BASE);
+    u32 accesses = 0;
+    // Initial values
+    set_protected_cpl_iopl(&cpu, 3, 0);     // CPL=3, IOPL=0
+    set_io_tss(&cpu);
+    iobus_register(cpu.io, 0x60, 2, counting_port_read, counting_port_write, &accesses, "counter");
+
+    RaisedException exc = run_instruction(&cpu, (u8[]){0xE6, 0x61}, 2);     // E6 61 = OUT 0x61, AL
+    // Expected
+    TEST_ASSERT(is_gp0(exc));
+    TEST_ASSERT_EQ_U32(accesses, 0);
+
+    exc = run_instruction(&cpu, (u8[]){0xE6, 0x60}, 2);                     // E6 60 = OUT 0x60, AL
+    // Expected
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(accesses, 1);
+    fixture_destroy();
+}
+TEST_CASE(io_denied_in_reads_no_device_and_keeps_al) {
+    fixture_init(MEM_EXTENDED_BASE);
+    u32 accesses = 0;
+    // Initial values
+    set_protected_cpl_iopl(&cpu, 3, 0);     // CPL=3, IOPL=0
+    set_io_tss(&cpu);
+    iobus_register(cpu.io, 0x60, 2, counting_port_read, counting_port_write, &accesses, "counter");
+    cpu.gpr[REG_EAX] = 0x00000055;
+
+    RaisedException exc = run_instruction(&cpu, (u8[]){0xE4, 0x61}, 2);     // E4 61 = IN AL, 0x61
+    // Expected
+    TEST_ASSERT(is_gp0(exc));
+    TEST_ASSERT_EQ_U32(accesses, 0);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_EAX], 0x00000055);
+
+    exc = run_instruction(&cpu, (u8[]){0xE4, 0x60}, 2);                     // E4 60 = IN AL, 0x60
+    // Expected
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(accesses, 1);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_EAX], 0x000000A5);
+    fixture_destroy();
+}
+TEST_CASE(io_bitmap_applies_to_dx_forms) {
+    fixture_init(MEM_EXTENDED_BASE);
+    u8 count_wrong = 0;
+    // Initial values
+    set_protected_cpl_iopl(&cpu, 3, 0);     // CPL=3, IOPL=0
+    set_io_tss(&cpu);
+
+    // EC = IN AL, DX   ED = IN AX, DX   EE = OUT DX, AL   EF = OUT DX, AX
+    u8 opcodes[4] = {0xEC, 0xED, 0xEE, 0xEF};
+    for(u8 i=0; i<4; i++) {
+        cpu.gpr[REG_EDX] = 0x0061;
+        RaisedException exc = run_instruction(&cpu, (u8[]){opcodes[i]}, 1);
+        if(!is_gp0(exc)) count_wrong++;
+
+        cpu.gpr[REG_EDX] = 0x0062;
+        exc = run_instruction(&cpu, (u8[]){opcodes[i]}, 1);
+        if(exc.raised) count_wrong++;
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    fixture_destroy();
+}
+TEST_CASE(io_bitmap_applies_to_string_io) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values
+    set_protected_cpl_iopl(&cpu, 3, 0);     // CPL=3, IOPL=0
+    set_io_tss(&cpu);
+    cpu.gpr[REG_EDX] = 0x0061;
+    cpu.gpr[REG_ESI] = 0x3000;
+    cpu.gpr[REG_EDI] = 0x4000;
+    mem_write8(cpu.mem, 0x4000, 0x77);
+
+    RaisedException exc = run_instruction(&cpu, (u8[]){0x6C}, 1);           // 6C = INSB
+    // Expected: nothing stored, EDI not advanced
+    TEST_ASSERT(is_gp0(exc));
+    TEST_ASSERT_EQ_U32(mem_read8(cpu.mem, 0x4000), 0x77);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_EDI], 0x4000);
+
+    exc = run_instruction(&cpu, (u8[]){0x6E}, 1);                           // 6E = OUTSB
+    // Expected: ESI not advanced
+    TEST_ASSERT(is_gp0(exc));
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESI], 0x3000);
+
+    // Port 0x60 is clear in the bit map
+    cpu.gpr[REG_EDX] = 0x0060;
+    exc = run_instruction(&cpu, (u8[]){0x6C}, 1);                           // 6C = INSB
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_EDI], 0x4001);
+    exc = run_instruction(&cpu, (u8[]){0x6E}, 1);                           // 6E = OUTSB
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESI], 0x3001);
+    fixture_destroy();
+}
+TEST_CASE(io_rep_ins_with_zero_count_does_not_fault) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values
+    set_protected_cpl_iopl(&cpu, 3, 0);     // CPL=3, IOPL=0
+    set_io_tss(&cpu);
+    cpu.gpr[REG_EDX] = 0x0061;
+    cpu.gpr[REG_ECX] = 0;
+    cpu.gpr[REG_EDI] = 0x4000;
+
+    RaisedException exc = run_instruction(&cpu, (u8[]){0xF3, 0x6C}, 2);     // F3 6C = REP INSB
+    // Expected: no iteration, no port access, no check
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_EDI], 0x4000);
+
+    cpu.gpr[REG_ECX] = 1;
+    exc = run_instruction(&cpu, (u8[]){0xF3, 0x6C}, 2);
+    TEST_ASSERT(is_gp0(exc));
+    fixture_destroy();
+}
+TEST_CASE(io_without_tss_above_iopl_raises_gp_0) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values
+    set_protected_cpl_iopl(&cpu, 3, 0);     // CPL=3, IOPL=0
+    set_io_tss(&cpu);
+    cpu.tr.valid = false;
+
+    RaisedException exc = run_instruction(&cpu, (u8[]){0xE4, 0x60}, 2);     // E4 60 = IN AL, 0x60
+    TEST_ASSERT(is_gp0(exc));
+    exc = run_instruction(&cpu, (u8[]){0xE6, 0x60}, 2);                     // E6 60 = OUT 0x60, AL
+    TEST_ASSERT(is_gp0(exc));
+    fixture_destroy();
+}
+TEST_CASE(io_port_beyond_the_bitmap_raises_gp_0) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values
+    set_protected_cpl_iopl(&cpu, 3, 0);     // CPL=3, IOPL=0
+    set_io_tss(&cpu);
+
+    cpu.gpr[REG_EDX] = 0x00FF;
+    RaisedException exc = run_instruction(&cpu, (u8[]){0xEC}, 1);           // EC = IN AL, DX
+    TEST_ASSERT(!exc.raised);
+    cpu.gpr[REG_EDX] = 0x03F8;
+    exc = run_instruction(&cpu, (u8[]){0xEC}, 1);
+    TEST_ASSERT(is_gp0(exc));
+    fixture_destroy();
+}
+TEST_CASE(io_bitmap_does_not_rescue_cli_and_sti) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values
+    set_protected_cpl_iopl(&cpu, 3, 0);     // CPL=3, IOPL=0
+    set_io_tss(&cpu);
+
+    RaisedException exc = run_instruction(&cpu, (u8[]){0xFA}, 1);           // FA = CLI
+    TEST_ASSERT(is_gp0(exc));
+    exc = run_instruction(&cpu, (u8[]){0xFB}, 1);                           // FB = STI
+    TEST_ASSERT(is_gp0(exc));
+    fixture_destroy();
+}
+TEST_CASE(io_real_mode_ignores_the_bitmap) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values
+    set_io_tss(&cpu);
+
+    RaisedException exc = run_instruction(&cpu, (u8[]){0xE4, 0x61}, 2);     // E4 61 = IN AL, 0x61
+    TEST_ASSERT(!exc.raised);
+    exc = run_instruction(&cpu, (u8[]){0xE6, 0x61}, 2);                     // E6 61 = OUT 0x61, AL
+    TEST_ASSERT(!exc.raised);
+    fixture_destroy();
+}
 TEST_CASE(popf_at_cpl3_keeps_iopl_and_if_without_fault) {
     fixture_init(MEM_EXTENDED_BASE);
     // Initial values: CPL=3, IOPL=0, IF=0, the popped word asks for IOPL=3, IF=1, CF=1
@@ -1601,6 +1853,147 @@ TEST_CASE(sldt_to_read_only_segment_raises_gp_0) {
     TEST_ASSERT_EQ_U32(mem_read16(cpu.mem, 0x3000), 0xFFFF);
     fixture_destroy();
 }
+TEST_CASE(ltr_register_operand_loads_tr_and_marks_busy) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values
+    load_protected_gdt(&cpu);
+    add_tss_entry(&cpu);
+    set_protected_cpl_iopl(&cpu, 0, 0);
+    cpu.tr.valid = false;
+    cpu.gpr[REG_EAX] = 0xFFFF0048;      // only the low word is the selector
+    RaisedException exc = run_instruction(&cpu, (u8[]){0x0F, 0x00, 0xD8}, 3);   // 0F 00 D8 = LTR AX
+    // Expected
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu.tr.selector, 0x48);
+    TEST_ASSERT_EQ_U32(cpu.tr.base, 0x7000);        // base=0x7000
+    TEST_ASSERT_EQ_U32(cpu.tr.limit, 0x67);         // limit=0x67
+    TEST_ASSERT(cpu.tr.valid);
+    TEST_ASSERT_EQ_U32(mem_read8(cpu.mem, 0x8E84 + 0x48 + 5), 0x8B);    // access=0x8B
+    fixture_destroy();
+}
+TEST_CASE(ltr_memory_operand_loads_tr) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values: the selector is the word at DS:0x3000
+    load_protected_gdt(&cpu);
+    add_tss_entry(&cpu);
+    set_protected_cpl_iopl(&cpu, 0, 0);
+    cpu.tr.valid = false;
+    cpu.gpr[REG_EBX] = 0x3000;
+    mem_write16(cpu.mem, 0x3000, 0x0048);
+    RaisedException exc = run_instruction(&cpu, (u8[]){0x0F, 0x00, 0x1F}, 3);   // 0F 00 1F = LTR [BX]
+    // Expected
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu.tr.selector, 0x48);
+    TEST_ASSERT_EQ_U32(cpu.tr.base, 0x7000);
+    TEST_ASSERT(cpu.tr.valid);
+    fixture_destroy();
+}
+TEST_CASE(ltr_at_cpl3_raises_gp_0) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values
+    load_protected_gdt(&cpu);
+    add_tss_entry(&cpu);
+    set_protected_cpl_iopl(&cpu, 3, 3);
+    cpu.tr.valid = false;
+    cpu.gpr[REG_EAX] = 0x0048;
+    RaisedException exc = run_instruction(&cpu, (u8[]){0x0F, 0x00, 0xD8}, 3);   // 0F 00 D8 = LTR AX
+    // Expected: TR and the GDT entry are the same as before
+    TEST_ASSERT(is_gp0(exc));
+    TEST_ASSERT(!cpu.tr.valid);
+    TEST_ASSERT_EQ_U32(mem_read8(cpu.mem, 0x8E84 + 0x48 + 5), 0x89);    // access=0x89
+    fixture_destroy();
+}
+TEST_CASE(ltr_to_data_descriptor_raises_gp_selector) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values
+    load_protected_gdt(&cpu);
+    add_tss_entry(&cpu);
+    set_protected_cpl_iopl(&cpu, 0, 0);
+    cpu.tr.valid = false;
+    cpu.gpr[REG_EAX] = 0x0010;          // selector 0x10 is a data segment
+    RaisedException exc = run_instruction(&cpu, (u8[]){0x0F, 0x00, 0xD8}, 3);   // 0F 00 D8 = LTR AX
+    // Expected
+    TEST_ASSERT(exc.raised);
+    TEST_ASSERT_EQ_U32(exc.vector, EXC_GP);
+    TEST_ASSERT_EQ_U32(exc.error_code, 0x10);
+    TEST_ASSERT(!cpu.tr.valid);
+    fixture_destroy();
+}
+TEST_CASE(ltr_twice_raises_gp_selector) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values
+    load_protected_gdt(&cpu);
+    add_tss_entry(&cpu);
+    set_protected_cpl_iopl(&cpu, 0, 0);
+    cpu.gpr[REG_EAX] = 0x0048;
+    RaisedException exc = run_instruction(&cpu, (u8[]){0x0F, 0x00, 0xD8}, 3);   // 0F 00 D8 = LTR AX
+    TEST_ASSERT(!exc.raised);
+
+    // The first load marked the TSS busy
+    exc = run_instruction(&cpu, (u8[]){0x0F, 0x00, 0xD8}, 3);
+    // Expected
+    TEST_ASSERT(exc.raised);
+    TEST_ASSERT_EQ_U32(exc.vector, EXC_GP);
+    TEST_ASSERT_EQ_U32(exc.error_code, 0x48);
+    fixture_destroy();
+}
+TEST_CASE(ltr_and_str_raise_ud_in_real_mode) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // 0F 00 D8 = LTR AX
+    RaisedException exc = run_instruction(&cpu, (u8[]){0x0F, 0x00, 0xD8}, 3);
+    TEST_ASSERT(exc.raised);
+    TEST_ASSERT_EQ_U32(exc.vector, EXC_UD);
+
+    // 0F 00 C8 = STR AX
+    exc = run_instruction(&cpu, (u8[]){0x0F, 0x00, 0xC8}, 3);
+    TEST_ASSERT(exc.raised);
+    TEST_ASSERT_EQ_U32(exc.vector, EXC_UD);
+    fixture_destroy();
+}
+TEST_CASE(str_stores_selector_loaded_by_ltr) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values
+    load_protected_gdt(&cpu);
+    add_tss_entry(&cpu);
+    set_protected_cpl_iopl(&cpu, 0, 0);
+    cpu.gpr[REG_EAX] = 0x0048;
+    RaisedException exc = run_instruction(&cpu, (u8[]){0x0F, 0x00, 0xD8}, 3);   // 0F 00 D8 = LTR AX
+    TEST_ASSERT(!exc.raised);
+
+    cpu.gpr[REG_ECX] = 0xABCDFFFF;
+    exc = run_instruction(&cpu, (u8[]){0x0F, 0x00, 0xC9}, 3);                   // 0F 00 C9 = STR CX
+    // Expected: only the low word of the register is written
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ECX], 0xABCD0048);       // CX=0x0048
+    fixture_destroy();
+}
+TEST_CASE(str_memory_operand_writes_one_word) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values
+    load_protected_gdt(&cpu);
+    set_protected_cpl_iopl(&cpu, 0, 0);
+    cpu.tr.selector = 0x48;
+    cpu.gpr[REG_EBX] = 0x3000;
+    mem_write32(cpu.mem, 0x3000, 0xFFFFFFFF);
+    RaisedException exc = run_instruction(&cpu, (u8[]){0x0F, 0x00, 0x0F}, 3);   // 0F 00 0F = STR [BX]
+    // Expected: two bytes, the next two are the same as before
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x3000), 0xFFFF0048);
+    fixture_destroy();
+}
+TEST_CASE(str_is_not_privileged) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values
+    load_protected_gdt(&cpu);
+    set_protected_cpl_iopl(&cpu, 3, 0);
+    cpu.tr.selector = 0x48;
+    cpu.gpr[REG_ECX] = 0;
+    RaisedException exc = run_instruction(&cpu, (u8[]){0x0F, 0x00, 0xC9}, 3);   // 0F 00 C9 = STR CX
+    // Expected
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ECX] & 0xFFFF, 0x0048);
+    fixture_destroy();
+}
 
 TEST_MAIN_BEGIN("protection")
 TEST_RUN(far_jump_loads_cs_and_eip);
@@ -1668,6 +2061,19 @@ TEST_RUN(sti_at_cpl_above_iopl_raises_gp_0);
 TEST_RUN(sti_at_cpl_within_iopl_sets_if);
 TEST_RUN(cli_sti_allowed_only_when_cpl_at_most_iopl);
 TEST_RUN(port_io_at_cpl_within_iopl_passes);
+TEST_RUN(io_bitmap_decides_when_cpl_above_iopl);
+TEST_RUN(io_bitmap_is_skipped_when_cpl_within_iopl);
+TEST_RUN(io_port_allowed_by_iopl_or_by_bitmap);
+TEST_RUN(io_bitmap_checks_every_port_of_the_operand);
+TEST_RUN(io_denied_out_never_reaches_the_device);
+TEST_RUN(io_denied_in_reads_no_device_and_keeps_al);
+TEST_RUN(io_bitmap_applies_to_dx_forms);
+TEST_RUN(io_bitmap_applies_to_string_io);
+TEST_RUN(io_rep_ins_with_zero_count_does_not_fault);
+TEST_RUN(io_without_tss_above_iopl_raises_gp_0);
+TEST_RUN(io_port_beyond_the_bitmap_raises_gp_0);
+TEST_RUN(io_bitmap_does_not_rescue_cli_and_sti);
+TEST_RUN(io_real_mode_ignores_the_bitmap);
 TEST_RUN(popf_at_cpl3_keeps_iopl_and_if_without_fault);
 TEST_RUN(popf_at_cpl0_loads_iopl_and_if);
 TEST_RUN(lldt_register_operand_loads_ldtr);
@@ -1681,4 +2087,13 @@ TEST_RUN(sldt_after_null_load_stores_zero);
 TEST_RUN(sldt_memory_operand_writes_one_word);
 TEST_RUN(sldt_is_not_privileged);
 TEST_RUN(sldt_to_read_only_segment_raises_gp_0);
+TEST_RUN(ltr_register_operand_loads_tr_and_marks_busy);
+TEST_RUN(ltr_memory_operand_loads_tr);
+TEST_RUN(ltr_at_cpl3_raises_gp_0);
+TEST_RUN(ltr_to_data_descriptor_raises_gp_selector);
+TEST_RUN(ltr_twice_raises_gp_selector);
+TEST_RUN(ltr_and_str_raise_ud_in_real_mode);
+TEST_RUN(str_stores_selector_loaded_by_ltr);
+TEST_RUN(str_memory_operand_writes_one_word);
+TEST_RUN(str_is_not_privileged);
 TEST_MAIN_END()

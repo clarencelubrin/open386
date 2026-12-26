@@ -22,7 +22,7 @@ enum opcode_flags {
     OPF_MODRM          = 1u << 0,  // a ModR/M byte follows
     OPF_GROUP          = 1u << 1,  // ModR/M.reg selects the entry in opcode_groups[]
     OPF_PRIVILEGED     = 1u << 2,  // CPL must be 0
-    OPF_IOPL_SENSITIVE = 1u << 3,  // IN/OUT/INS/OUTS/CLI/STI
+    OPF_IOPL_SENSITIVE = 1u << 3,  // CLI/STI: requires cpl <= iopl, port I/O goes through prot_check_io
     OPF_LOCKABLE       = 1u << 4,  // LOCK prefix legal with a memory destination
     OPF_STRING         = 1u << 5,  // REP prefixes apply
     OPF_FPU_ESC        = 1u << 6,  // D8-DF escape: route to fpu_exec_esc()
