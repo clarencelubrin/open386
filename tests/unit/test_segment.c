@@ -128,6 +128,37 @@ static void ldtr_load_wrapper(CPU *cpu, void *_args) {
     u16 *selector = (u16*) _args;
     ldtr_load(cpu, *selector);
 }
+/* enter protected mode at CPL=0 with a GDT that holds TSS descriptors and entries that are not a TSS */
+static void load_tss_gdt(CPU *cpu) {
+    cpu->gdtr.base = 0x8E84;
+    cpu->gdtr.limit = 0x5F;
+    write_table_entry(cpu, cpu->gdtr.base, 0x00, 0x00000000, 0x00000000);   // null descriptor
+    write_table_entry(cpu, cpu->gdtr.base, 0x08, 0x00CF9A00, 0x0000FFFF);   // 32-bit code
+    write_table_entry(cpu, cpu->gdtr.base, 0x10, 0x00CF9200, 0x0000FFFF);   // 32-bit data
+    write_table_entry(cpu, cpu->gdtr.base, 0x18, 0x00CF9100, 0x0000FFFF);   // read-only data, type=1 with S=1
+    write_table_entry(cpu, cpu->gdtr.base, 0x20, 0x00008200, 0x50000067);   // LDT
+    write_table_entry(cpu, cpu->gdtr.base, 0x28, 0x00008900, 0x70000067);   // 32-bit TSS, base=0x7000, limit=0x67
+    write_table_entry(cpu, cpu->gdtr.base, 0x30, 0x00008100, 0x7800002B);   // 16-bit TSS, base=0x7800, limit=0x2B
+    write_table_entry(cpu, cpu->gdtr.base, 0x38, 0x00008B00, 0x72000067);   // 32-bit TSS, busy
+    write_table_entry(cpu, cpu->gdtr.base, 0x40, 0x00000900, 0x74000067);   // 32-bit TSS, not present
+    write_table_entry(cpu, cpu->gdtr.base, 0x48, 0x00008C00, 0x00080000);   // 32-bit call gate
+    write_table_entry(cpu, cpu->gdtr.base, 0x50, 0x0080E912, 0x30000001);   // 32-bit TSS, DPL=3, base=0x123000, G=1
+    write_table_entry(cpu, cpu->gdtr.base, 0x58, 0x00008300, 0x7A00002B);   // 16-bit TSS, busy
+    cpu_set_mode(cpu, CPU_MODE_PROTECTED);
+    cpu_set_cpl(cpu, 0);
+}
+/* give TR a known TSS so a failed load can be told from a load that wrote something */
+static void set_tr(CPU *cpu, u16 selector, u32 base, u32 limit) {
+    cpu->tr.selector = selector;
+    cpu->tr.base = base;
+    cpu->tr.limit = limit;
+    cpu->tr.valid = true;
+}
+/* wrapper function for tr_load used for exception_wrapper func arg */
+static void tr_load_wrapper(CPU *cpu, void *_args) {
+    u16 *selector = (u16*) _args;
+    tr_load(cpu, *selector);
+}
 TEST_CASE(descriptor_parse_base_fragments_and_limit_granularity) {
     // hi: base 31..24 = 0x9A, flags = 0101, limit 19..16 = 0x3, access = 0xB2, base 23..16 = 0xBC
     // lo: base 15..0 = 0x5678, limit 15..0 = 0x1234
@@ -1327,6 +1358,338 @@ TEST_CASE(ldtr_loaded_table_serves_ti_selectors) {
     TEST_ASSERT_EQ_U32(cpu.seg[SEG_DS].limit, 0x0FFF);
     fixture_destroy();
 }
+TEST_CASE(set_tss_busy_sets_bit_1_of_access_byte) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values: 32-bit TSS with access=0x89, 16-bit TSS with access=0x81
+    write_table_entry(&cpu, 0x9000, 0x08, 0x00008900, 0x70000067);
+    write_table_entry(&cpu, 0x9000, 0x10, 0x00008100, 0x7800002B);
+
+    descriptor_set_tss_busy(&cpu, 0x9008, true);
+    descriptor_set_tss_busy(&cpu, 0x9010, true);
+
+    // Expected
+    TEST_ASSERT_EQ_U32(mem_read8(cpu.mem, 0x9008 + 5), 0x8B);       // access=0x8B
+    TEST_ASSERT_EQ_U32(mem_read8(cpu.mem, 0x9010 + 5), 0x83);       // access=0x83
+    fixture_destroy();
+}
+TEST_CASE(set_tss_busy_false_clears_the_bit) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values: busy 32-bit TSS with access=0x8B, busy 16-bit TSS with access=0x83
+    write_table_entry(&cpu, 0x9000, 0x08, 0x00008B00, 0x70000067);
+    write_table_entry(&cpu, 0x9000, 0x10, 0x00008300, 0x7800002B);
+
+    descriptor_set_tss_busy(&cpu, 0x9008, false);
+    descriptor_set_tss_busy(&cpu, 0x9010, false);
+
+    // Expected
+    TEST_ASSERT_EQ_U32(mem_read8(cpu.mem, 0x9008 + 5), 0x89);       // access=0x89
+    TEST_ASSERT_EQ_U32(mem_read8(cpu.mem, 0x9010 + 5), 0x81);       // access=0x81
+    fixture_destroy();
+}
+TEST_CASE(set_tss_busy_keeps_other_bits_of_the_entry) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values: 32-bit TSS with DPL=3, base=0x12345678, G=1, AVL=1
+    write_table_entry(&cpu, 0x9000, 0x08, 0x1290E934, 0x5678FFFF);
+
+    descriptor_set_tss_busy(&cpu, 0x9008, true);
+
+    // Expected: only the busy bit is different
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x9008),     0x5678FFFF);
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x9008 + 4), 0x1290EB34);    // access=0xEB
+
+    descriptor_set_tss_busy(&cpu, 0x9008, false);
+
+    // Expected: back to the entry as written
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x9008),     0x5678FFFF);
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x9008 + 4), 0x1290E934);    // access=0xE9
+    fixture_destroy();
+}
+TEST_CASE(set_tss_busy_leaves_neighbour_entries_alone) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values: three available TSS entries in a row
+    write_table_entry(&cpu, 0x9000, 0x08, 0x00008900, 0x70000067);
+    write_table_entry(&cpu, 0x9000, 0x10, 0x00008900, 0x72000067);
+    write_table_entry(&cpu, 0x9000, 0x18, 0x00008900, 0x74000067);
+
+    descriptor_set_tss_busy(&cpu, 0x9010, true);
+
+    // Expected
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x9008 + 4), 0x00008900);
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x9010 + 4), 0x00008B00);
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x9018 + 4), 0x00008900);
+    fixture_destroy();
+}
+TEST_CASE(set_tss_busy_same_state_keeps_the_byte) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values: one busy and one available TSS
+    write_table_entry(&cpu, 0x9000, 0x08, 0x00008B00, 0x70000067);
+    write_table_entry(&cpu, 0x9000, 0x10, 0x00008900, 0x72000067);
+
+    descriptor_set_tss_busy(&cpu, 0x9008, true);
+    descriptor_set_tss_busy(&cpu, 0x9010, false);
+
+    // Expected
+    TEST_ASSERT_EQ_U32(mem_read8(cpu.mem, 0x9008 + 5), 0x8B);
+    TEST_ASSERT_EQ_U32(mem_read8(cpu.mem, 0x9010 + 5), 0x89);
+    fixture_destroy();
+}
+TEST_CASE(tr_load_caches_selector_base_and_limit) {
+    fixture_init(MEM_EXTENDED_BASE);
+    u16 selector = 0x28;
+    load_tss_gdt(&cpu);
+    cpu.tr.valid = false;
+
+    // Load TR with selector 0x28
+    RaisedException exc = exception_wrapper(tr_load_wrapper, (void *) &selector);
+
+    // Expected
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu.tr.selector, 0x28);
+    TEST_ASSERT_EQ_U32(cpu.tr.base, 0x7000);        // base=0x7000
+    TEST_ASSERT_EQ_U32(cpu.tr.limit, 0x67);         // limit=0x67
+    TEST_ASSERT(cpu.tr.valid);
+    fixture_destroy();
+}
+TEST_CASE(tr_load_marks_tss_busy_in_gdt_and_in_cache) {
+    fixture_init(MEM_EXTENDED_BASE);
+    u16 selector = 0x28;
+    load_tss_gdt(&cpu);
+
+    // Load TR with selector 0x28, access=0x89
+    RaisedException exc = exception_wrapper(tr_load_wrapper, (void *) &selector);
+
+    // Expected: busy bit set in the table and in the register, the rest of the entry is the same
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x8E84 + 0x28),     0x70000067);
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x8E84 + 0x28 + 4), 0x00008B00);     // access=0x8B
+    TEST_ASSERT_EQ_U32(cpu.tr.type, DESC_SYS_TSS32_BUSY);                       // type=0xB
+    fixture_destroy();
+}
+TEST_CASE(tr_load_accepts_16bit_tss) {
+    fixture_init(MEM_EXTENDED_BASE);
+    u16 selector = 0x30;
+    load_tss_gdt(&cpu);
+    cpu.tr.valid = false;
+
+    // Load TR with selector 0x30, access=0x81
+    RaisedException exc = exception_wrapper(tr_load_wrapper, (void *) &selector);
+
+    // Expected
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu.tr.base, 0x7800);        // base=0x7800
+    TEST_ASSERT_EQ_U32(cpu.tr.limit, 0x2B);         // limit=0x2B
+    TEST_ASSERT_EQ_U32(cpu.tr.type, DESC_SYS_TSS16_BUSY);                       // type=0x3
+    TEST_ASSERT_EQ_U32(mem_read8(cpu.mem, 0x8E84 + 0x30 + 5), 0x83);            // access=0x83
+    fixture_destroy();
+}
+TEST_CASE(tr_load_scales_limit_and_ignores_dpl) {
+    fixture_init(MEM_EXTENDED_BASE);
+    u16 selector = 0x50;
+    load_tss_gdt(&cpu);
+    cpu.tr.valid = false;
+
+    // Load TR with selector 0x50: DPL=3, G=1, raw limit=1
+    RaisedException exc = exception_wrapper(tr_load_wrapper, (void *) &selector);
+
+    // Expected
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu.tr.base, 0x123000);      // base=0x123000
+    TEST_ASSERT_EQ_U32(cpu.tr.limit, 0x1FFF);       // limit=0x1FFF
+    TEST_ASSERT_EQ_U32(mem_read8(cpu.mem, 0x8E84 + 0x50 + 5), 0xEB);            // access=0xEB
+    fixture_destroy();
+}
+TEST_CASE(tr_load_null_selector_raises_gp_0) {
+    fixture_init(MEM_EXTENDED_BASE);
+    u16 selector = 0x0000;
+    load_tss_gdt(&cpu);
+    set_tr(&cpu, 0x28, 0x7000, 0x67);
+
+    // Load TR with selector 0x0000
+    RaisedException exc = exception_wrapper(tr_load_wrapper, (void *) &selector);
+
+    // Expected: a fault, TR is the same as before
+    TEST_ASSERT(exc.raised);
+    TEST_ASSERT_EQ_U32(exc.vector, EXC_GP);
+    TEST_ASSERT_EQ_U32(exc.error_code, 0);
+    TEST_ASSERT_EQ_U32(cpu.tr.selector, 0x28);
+    TEST_ASSERT(cpu.tr.valid);
+    fixture_destroy();
+}
+TEST_CASE(tr_load_ldt_selector_raises_gp_selector) {
+    fixture_init(MEM_EXTENDED_BASE);
+    u16 selector = 0x0C;
+    load_tss_gdt(&cpu);
+
+    // Initial values: an LDT is loaded and its entry 1 is itself an available TSS
+    cpu.ldtr.base = 0x5000;
+    cpu.ldtr.limit = 0x67;
+    cpu.ldtr.valid = true;
+    write_table_entry(&cpu, 0x5000, 0x08, 0x00008900, 0x90000067);
+    cpu.tr.valid = false;
+
+    // Load TR with selector 0x0C: TI=1, index 1
+    RaisedException exc = exception_wrapper(tr_load_wrapper, (void *) &selector);
+
+    // Expected: the selector must point into the GDT
+    TEST_ASSERT(exc.raised);
+    TEST_ASSERT_EQ_U32(exc.vector, EXC_GP);
+    TEST_ASSERT_EQ_U32(exc.error_code, 0x0C);
+    TEST_ASSERT(!cpu.tr.valid);
+    TEST_ASSERT_EQ_U32(mem_read8(cpu.mem, 0x5008 + 5), 0x89);       // access=0x89, not busy
+    fixture_destroy();
+}
+TEST_CASE(tr_load_outside_gdt_limit_raises_gp_selector) {
+    fixture_init(MEM_EXTENDED_BASE);
+    u16 selector = 0x60;
+    load_tss_gdt(&cpu);
+
+    // Load TR with selector 0x60, the GDT limit is 0x5F
+    RaisedException exc = exception_wrapper(tr_load_wrapper, (void *) &selector);
+
+    // Expected
+    TEST_ASSERT(exc.raised);
+    TEST_ASSERT_EQ_U32(exc.vector, EXC_GP);
+    TEST_ASSERT_EQ_U32(exc.error_code, 0x60);
+    fixture_destroy();
+}
+TEST_CASE(tr_load_other_types_raise_gp_selector) {
+    fixture_init(MEM_EXTENDED_BASE);
+    u8 count_wrong = 0;
+    load_tss_gdt(&cpu);
+
+    // Code, data, read-only data with type=1, LDT, call gate
+    u16 selectors[5] = {0x08, 0x10, 0x18, 0x20, 0x48};
+    for(u8 i=0; i<5; i++) {
+        cpu.tr.valid = false;
+        u8 prev_access = mem_read8(cpu.mem, 0x8E84 + selectors[i] + 5);
+        RaisedException exc = exception_wrapper(tr_load_wrapper, (void *) &selectors[i]);
+        if(!exc.raised) count_wrong++;
+        if(exc.vector != EXC_GP) count_wrong++;
+        if(exc.error_code != selectors[i]) count_wrong++;
+        if(cpu.tr.valid) count_wrong++;
+        if(mem_read8(cpu.mem, 0x8E84 + selectors[i] + 5) != prev_access) count_wrong++;
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    fixture_destroy();
+}
+TEST_CASE(tr_load_busy_tss_raises_gp_selector) {
+    fixture_init(MEM_EXTENDED_BASE);
+    u16 selector = 0x38;
+    load_tss_gdt(&cpu);
+    cpu.tr.valid = false;
+
+    // Load TR with selector 0x38, a busy 32-bit TSS
+    RaisedException exc = exception_wrapper(tr_load_wrapper, (void *) &selector);
+
+    // Expected
+    TEST_ASSERT(exc.raised);
+    TEST_ASSERT_EQ_U32(exc.vector, EXC_GP);
+    TEST_ASSERT_EQ_U32(exc.error_code, 0x38);
+    TEST_ASSERT(!cpu.tr.valid);
+
+    // Load TR with selector 0x58, a busy 16-bit TSS
+    selector = 0x58;
+    exc = exception_wrapper(tr_load_wrapper, (void *) &selector);
+
+    // Expected
+    TEST_ASSERT(exc.raised);
+    TEST_ASSERT_EQ_U32(exc.vector, EXC_GP);
+    TEST_ASSERT_EQ_U32(exc.error_code, 0x58);
+    TEST_ASSERT(!cpu.tr.valid);
+    fixture_destroy();
+}
+TEST_CASE(tr_load_same_tss_twice_raises_gp_selector) {
+    fixture_init(MEM_EXTENDED_BASE);
+    u16 selector = 0x28;
+    load_tss_gdt(&cpu);
+
+    // Load TR with selector 0x28 two times, the first load marks it busy
+    RaisedException exc = exception_wrapper(tr_load_wrapper, (void *) &selector);
+    TEST_ASSERT(!exc.raised);
+    exc = exception_wrapper(tr_load_wrapper, (void *) &selector);
+
+    // Expected
+    TEST_ASSERT(exc.raised);
+    TEST_ASSERT_EQ_U32(exc.vector, EXC_GP);
+    TEST_ASSERT_EQ_U32(exc.error_code, 0x28);
+    fixture_destroy();
+}
+TEST_CASE(tr_load_not_present_raises_np_selector) {
+    fixture_init(MEM_EXTENDED_BASE);
+    u16 selector = 0x40;
+    load_tss_gdt(&cpu);
+    cpu.tr.valid = false;
+
+    // Load TR with selector 0x40, P=0
+    RaisedException exc = exception_wrapper(tr_load_wrapper, (void *) &selector);
+
+    // Expected: not marked busy
+    TEST_ASSERT(exc.raised);
+    TEST_ASSERT_EQ_U32(exc.vector, EXC_NP);
+    TEST_ASSERT_EQ_U32(exc.error_code, 0x40);
+    TEST_ASSERT(!cpu.tr.valid);
+    TEST_ASSERT_EQ_U32(mem_read8(cpu.mem, 0x8E84 + 0x40 + 5), 0x09);            // access=0x09
+    fixture_destroy();
+}
+TEST_CASE(tr_load_error_code_drops_rpl_bits) {
+    fixture_init(MEM_EXTENDED_BASE);
+    u16 selector = 0x13;
+    load_tss_gdt(&cpu);
+
+    // Load TR with selector 0x13: the data segment at index 2 with RPL=3
+    RaisedException exc = exception_wrapper(tr_load_wrapper, (void *) &selector);
+
+    // Expected
+    TEST_ASSERT(exc.raised);
+    TEST_ASSERT_EQ_U32(exc.vector, EXC_GP);
+    TEST_ASSERT_EQ_U32(exc.error_code, 0x10);
+    fixture_destroy();
+}
+TEST_CASE(tr_load_fault_keeps_old_tr) {
+    fixture_init(MEM_EXTENDED_BASE);
+    u8 count_wrong = 0;
+    load_tss_gdt(&cpu);
+    set_tr(&cpu, 0x50, 0x123000, 0x1FFF);
+
+    // Every load here faults: null, TI=1, outside the GDT, data, LDT, busy, not present, call gate
+    u16 selectors[8] = {0x00, 0x2C, 0x60, 0x10, 0x20, 0x38, 0x40, 0x48};
+    for(u8 i=0; i<8; i++) {
+        RaisedException exc = exception_wrapper(tr_load_wrapper, (void *) &selectors[i]);
+        if(!exc.raised) count_wrong++;
+        // TR is the same as before the load
+        if(cpu.tr.selector != 0x50) count_wrong++;
+        if(cpu.tr.base != 0x123000) count_wrong++;
+        if(cpu.tr.limit != 0x1FFF) count_wrong++;
+        if(!cpu.tr.valid) count_wrong++;
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    fixture_destroy();
+}
+TEST_CASE(tr_load_keeps_ldtr_and_segment_registers) {
+    fixture_init(MEM_EXTENDED_BASE);
+    u16 selector = 0x28;
+    load_tss_gdt(&cpu);
+
+    // Initial values
+    cpu.ldtr.selector = 0x20;
+    cpu.ldtr.base = 0x5000;
+    cpu.ldtr.valid = true;
+    cpu.seg[SEG_DS].selector = 0x10;
+    cpu.seg[SEG_DS].base = 0x00ABC000;
+    u32 prev_cr0 = cpu.cr[CREG_CR0];
+
+    // Load TR with selector 0x28
+    RaisedException exc = exception_wrapper(tr_load_wrapper, (void *) &selector);
+
+    // Expected: no task switch, nothing is loaded from the TSS
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu.ldtr.selector, 0x20);
+    TEST_ASSERT_EQ_U32(cpu.ldtr.base, 0x5000);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_DS].selector, 0x10);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_DS].base, 0x00ABC000);
+    TEST_ASSERT_EQ_U32(cpu.cr[CREG_CR0], prev_cr0);
+    fixture_destroy();
+}
 
 TEST_MAIN_BEGIN("segment")
 TEST_RUN(descriptor_parse_base_fragments_and_limit_granularity);
@@ -1378,4 +1741,23 @@ TEST_RUN(ldtr_load_fault_keeps_old_ldtr);
 TEST_RUN(ldtr_load_does_not_write_the_gdt);
 TEST_RUN(ldtr_load_keeps_segment_registers);
 TEST_RUN(ldtr_loaded_table_serves_ti_selectors);
+TEST_RUN(set_tss_busy_sets_bit_1_of_access_byte);
+TEST_RUN(set_tss_busy_false_clears_the_bit);
+TEST_RUN(set_tss_busy_keeps_other_bits_of_the_entry);
+TEST_RUN(set_tss_busy_leaves_neighbour_entries_alone);
+TEST_RUN(set_tss_busy_same_state_keeps_the_byte);
+TEST_RUN(tr_load_caches_selector_base_and_limit);
+TEST_RUN(tr_load_marks_tss_busy_in_gdt_and_in_cache);
+TEST_RUN(tr_load_accepts_16bit_tss);
+TEST_RUN(tr_load_scales_limit_and_ignores_dpl);
+TEST_RUN(tr_load_null_selector_raises_gp_0);
+TEST_RUN(tr_load_ldt_selector_raises_gp_selector);
+TEST_RUN(tr_load_outside_gdt_limit_raises_gp_selector);
+TEST_RUN(tr_load_other_types_raise_gp_selector);
+TEST_RUN(tr_load_busy_tss_raises_gp_selector);
+TEST_RUN(tr_load_same_tss_twice_raises_gp_selector);
+TEST_RUN(tr_load_not_present_raises_np_selector);
+TEST_RUN(tr_load_error_code_drops_rpl_bits);
+TEST_RUN(tr_load_fault_keeps_old_tr);
+TEST_RUN(tr_load_keeps_ldtr_and_segment_registers);
 TEST_MAIN_END()

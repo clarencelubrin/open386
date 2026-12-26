@@ -3,7 +3,7 @@
  * @author Lubrin, Clarence, U.
  * @details Protected-mode control transfer tests: far jump, far call and far return to a code segment, privilege rules
  *          for conforming and nonconforming segments, the pushed return address, faults and their error codes.
- *          Privileged and IOPL-sensitive instructions at each CPL, CLTS, LLDT and SLDT.
+ *          Privileged and IOPL-sensitive instructions at each CPL, CLTS, LLDT, SLDT, LTR and STR.
  */
 #include "test.h"
 #include "cpu/cpu.h"
@@ -110,6 +110,11 @@ static RaisedException run_instruction(CPU *cpu, u8 *bytes, u8 n) {
 /* true when the exception is #GP(0) */
 static bool is_gp0(RaisedException exc) {
     return exc.raised && exc.vector == EXC_GP && exc.error_code == 0;
+}
+/* add an available 32-bit TSS at selector 0x48 to the GDT of load_protected_gdt, base=0x7000, limit=0x67 */
+static void add_tss_entry(CPU *cpu) {
+    cpu->gdtr.limit = 0x4F;
+    write_table_entry(cpu, cpu->gdtr.base, 0x48, 0x00008900, 0x70000067);
 }
 TEST_CASE(far_jump_loads_cs_and_eip) {
     fixture_init(MEM_EXTENDED_BASE);
@@ -1601,6 +1606,147 @@ TEST_CASE(sldt_to_read_only_segment_raises_gp_0) {
     TEST_ASSERT_EQ_U32(mem_read16(cpu.mem, 0x3000), 0xFFFF);
     fixture_destroy();
 }
+TEST_CASE(ltr_register_operand_loads_tr_and_marks_busy) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values
+    load_protected_gdt(&cpu);
+    add_tss_entry(&cpu);
+    set_protected_cpl_iopl(&cpu, 0, 0);
+    cpu.tr.valid = false;
+    cpu.gpr[REG_EAX] = 0xFFFF0048;      // only the low word is the selector
+    RaisedException exc = run_instruction(&cpu, (u8[]){0x0F, 0x00, 0xD8}, 3);   // 0F 00 D8 = LTR AX
+    // Expected
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu.tr.selector, 0x48);
+    TEST_ASSERT_EQ_U32(cpu.tr.base, 0x7000);        // base=0x7000
+    TEST_ASSERT_EQ_U32(cpu.tr.limit, 0x67);         // limit=0x67
+    TEST_ASSERT(cpu.tr.valid);
+    TEST_ASSERT_EQ_U32(mem_read8(cpu.mem, 0x8E84 + 0x48 + 5), 0x8B);    // access=0x8B
+    fixture_destroy();
+}
+TEST_CASE(ltr_memory_operand_loads_tr) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values: the selector is the word at DS:0x3000
+    load_protected_gdt(&cpu);
+    add_tss_entry(&cpu);
+    set_protected_cpl_iopl(&cpu, 0, 0);
+    cpu.tr.valid = false;
+    cpu.gpr[REG_EBX] = 0x3000;
+    mem_write16(cpu.mem, 0x3000, 0x0048);
+    RaisedException exc = run_instruction(&cpu, (u8[]){0x0F, 0x00, 0x1F}, 3);   // 0F 00 1F = LTR [BX]
+    // Expected
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu.tr.selector, 0x48);
+    TEST_ASSERT_EQ_U32(cpu.tr.base, 0x7000);
+    TEST_ASSERT(cpu.tr.valid);
+    fixture_destroy();
+}
+TEST_CASE(ltr_at_cpl3_raises_gp_0) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values
+    load_protected_gdt(&cpu);
+    add_tss_entry(&cpu);
+    set_protected_cpl_iopl(&cpu, 3, 3);
+    cpu.tr.valid = false;
+    cpu.gpr[REG_EAX] = 0x0048;
+    RaisedException exc = run_instruction(&cpu, (u8[]){0x0F, 0x00, 0xD8}, 3);   // 0F 00 D8 = LTR AX
+    // Expected: TR and the GDT entry are the same as before
+    TEST_ASSERT(is_gp0(exc));
+    TEST_ASSERT(!cpu.tr.valid);
+    TEST_ASSERT_EQ_U32(mem_read8(cpu.mem, 0x8E84 + 0x48 + 5), 0x89);    // access=0x89
+    fixture_destroy();
+}
+TEST_CASE(ltr_to_data_descriptor_raises_gp_selector) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values
+    load_protected_gdt(&cpu);
+    add_tss_entry(&cpu);
+    set_protected_cpl_iopl(&cpu, 0, 0);
+    cpu.tr.valid = false;
+    cpu.gpr[REG_EAX] = 0x0010;          // selector 0x10 is a data segment
+    RaisedException exc = run_instruction(&cpu, (u8[]){0x0F, 0x00, 0xD8}, 3);   // 0F 00 D8 = LTR AX
+    // Expected
+    TEST_ASSERT(exc.raised);
+    TEST_ASSERT_EQ_U32(exc.vector, EXC_GP);
+    TEST_ASSERT_EQ_U32(exc.error_code, 0x10);
+    TEST_ASSERT(!cpu.tr.valid);
+    fixture_destroy();
+}
+TEST_CASE(ltr_twice_raises_gp_selector) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values
+    load_protected_gdt(&cpu);
+    add_tss_entry(&cpu);
+    set_protected_cpl_iopl(&cpu, 0, 0);
+    cpu.gpr[REG_EAX] = 0x0048;
+    RaisedException exc = run_instruction(&cpu, (u8[]){0x0F, 0x00, 0xD8}, 3);   // 0F 00 D8 = LTR AX
+    TEST_ASSERT(!exc.raised);
+
+    // The first load marked the TSS busy
+    exc = run_instruction(&cpu, (u8[]){0x0F, 0x00, 0xD8}, 3);
+    // Expected
+    TEST_ASSERT(exc.raised);
+    TEST_ASSERT_EQ_U32(exc.vector, EXC_GP);
+    TEST_ASSERT_EQ_U32(exc.error_code, 0x48);
+    fixture_destroy();
+}
+TEST_CASE(ltr_and_str_raise_ud_in_real_mode) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // 0F 00 D8 = LTR AX
+    RaisedException exc = run_instruction(&cpu, (u8[]){0x0F, 0x00, 0xD8}, 3);
+    TEST_ASSERT(exc.raised);
+    TEST_ASSERT_EQ_U32(exc.vector, EXC_UD);
+
+    // 0F 00 C8 = STR AX
+    exc = run_instruction(&cpu, (u8[]){0x0F, 0x00, 0xC8}, 3);
+    TEST_ASSERT(exc.raised);
+    TEST_ASSERT_EQ_U32(exc.vector, EXC_UD);
+    fixture_destroy();
+}
+TEST_CASE(str_stores_selector_loaded_by_ltr) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values
+    load_protected_gdt(&cpu);
+    add_tss_entry(&cpu);
+    set_protected_cpl_iopl(&cpu, 0, 0);
+    cpu.gpr[REG_EAX] = 0x0048;
+    RaisedException exc = run_instruction(&cpu, (u8[]){0x0F, 0x00, 0xD8}, 3);   // 0F 00 D8 = LTR AX
+    TEST_ASSERT(!exc.raised);
+
+    cpu.gpr[REG_ECX] = 0xABCDFFFF;
+    exc = run_instruction(&cpu, (u8[]){0x0F, 0x00, 0xC9}, 3);                   // 0F 00 C9 = STR CX
+    // Expected: only the low word of the register is written
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ECX], 0xABCD0048);       // CX=0x0048
+    fixture_destroy();
+}
+TEST_CASE(str_memory_operand_writes_one_word) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values
+    load_protected_gdt(&cpu);
+    set_protected_cpl_iopl(&cpu, 0, 0);
+    cpu.tr.selector = 0x48;
+    cpu.gpr[REG_EBX] = 0x3000;
+    mem_write32(cpu.mem, 0x3000, 0xFFFFFFFF);
+    RaisedException exc = run_instruction(&cpu, (u8[]){0x0F, 0x00, 0x0F}, 3);   // 0F 00 0F = STR [BX]
+    // Expected: two bytes, the next two are the same as before
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x3000), 0xFFFF0048);
+    fixture_destroy();
+}
+TEST_CASE(str_is_not_privileged) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values
+    load_protected_gdt(&cpu);
+    set_protected_cpl_iopl(&cpu, 3, 0);
+    cpu.tr.selector = 0x48;
+    cpu.gpr[REG_ECX] = 0;
+    RaisedException exc = run_instruction(&cpu, (u8[]){0x0F, 0x00, 0xC9}, 3);   // 0F 00 C9 = STR CX
+    // Expected
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ECX] & 0xFFFF, 0x0048);
+    fixture_destroy();
+}
 
 TEST_MAIN_BEGIN("protection")
 TEST_RUN(far_jump_loads_cs_and_eip);
@@ -1681,4 +1827,13 @@ TEST_RUN(sldt_after_null_load_stores_zero);
 TEST_RUN(sldt_memory_operand_writes_one_word);
 TEST_RUN(sldt_is_not_privileged);
 TEST_RUN(sldt_to_read_only_segment_raises_gp_0);
+TEST_RUN(ltr_register_operand_loads_tr_and_marks_busy);
+TEST_RUN(ltr_memory_operand_loads_tr);
+TEST_RUN(ltr_at_cpl3_raises_gp_0);
+TEST_RUN(ltr_to_data_descriptor_raises_gp_selector);
+TEST_RUN(ltr_twice_raises_gp_selector);
+TEST_RUN(ltr_and_str_raise_ud_in_real_mode);
+TEST_RUN(str_stores_selector_loaded_by_ltr);
+TEST_RUN(str_memory_operand_writes_one_word);
+TEST_RUN(str_is_not_privileged);
 TEST_MAIN_END()
