@@ -14,6 +14,33 @@ static void cpu_iret_wrapper(CPU *cpu, void *_args) {
     u8 *opsize = (u8*) _args;
     cpu_iret(cpu, *opsize);
 }
+/* arguments of cpu_push_interrupt_frame for a same-level frame */
+typedef struct {
+    bool to_32bit_gate;
+    bool has_error_code;
+    u32 error_code;
+} FrameArgs;
+/* wrapper function for cpu_push_interrupt_frame used for exception_wrapper func arg */
+static void push_frame_wrapper(CPU *cpu, void *_args) {
+    FrameArgs *args = (FrameArgs*) _args;
+    cpu_push_interrupt_frame(cpu, args->to_32bit_gate, false, false, 0, 0, args->has_error_code, args->error_code);
+}
+/* protected mode at CPL 0 with a flat stack, CS=0x08 EIP=0x00011234 EFLAGS has IF set */
+static void set_interrupted_state(CPU *cpu, bool stack_32bit, u32 esp) {
+    cpu_set_mode(cpu, CPU_MODE_PROTECTED);
+    cpu_set_cpl(cpu, 0);
+    cpu->seg[SEG_CS].selector = 0x08;
+    cpu->seg[SEG_SS].selector = 0x10;
+    cpu->seg[SEG_SS].base = 0;
+    cpu->seg[SEG_SS].limit = 0xFFFF;
+    cpu->seg[SEG_SS].type = 0x3;
+    cpu->seg[SEG_SS].db = stack_32bit;
+    cpu->seg[SEG_SS].valid = true;
+    cpu->gpr[REG_ESP] = esp;
+    cpu->eip = 0x00011234;
+    cpu->eflags = 0x00010202;       // RF, IF and the fixed bit 1
+    for(u32 i=0; i<0x40; i++) mem_write8(cpu->mem, 0x1FC0 + i, 0xCC);
+}
 TEST_CASE(error_code_presence_matches_table_9_7) {
     TEST_SKIP(M2);
 }
@@ -249,6 +276,165 @@ TEST_CASE(double_fault_classes_match_table_7_5) {
 TEST_CASE(mov_ss_inhibits_interrupts_for_one_instruction) {
     TEST_SKIP(M1);
 }
+TEST_CASE(frame32_pushes_eflags_cs_eip) {
+    fixture_init(MEM_EXTENDED_BASE);
+    FrameArgs args = {.to_32bit_gate=true, .has_error_code=false};
+    set_interrupted_state(&cpu, true, 0x2000);
+
+    RaisedException exc = exception_wrapper(push_frame_wrapper, (void *) &args);
+
+    // Expected: three dwords
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESP], 0x1FF4);
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x1FFC), 0x00010202);    // EFLAGS
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x1FF8), 0x00000008);    // CS, upper half zero
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x1FF4), 0x00011234);    // EIP
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x1FF0), 0xCCCCCCCC);    // nothing below
+    fixture_destroy();
+}
+TEST_CASE(frame32_error_code_is_on_top) {
+    fixture_init(MEM_EXTENDED_BASE);
+    FrameArgs args = {.to_32bit_gate=true, .has_error_code=true, .error_code=0x0010};
+    set_interrupted_state(&cpu, true, 0x2000);
+
+    RaisedException exc = exception_wrapper(push_frame_wrapper, (void *) &args);
+
+    // Expected: four dwords
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESP], 0x1FF0);
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x1FFC), 0x00010202);    // EFLAGS
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x1FF8), 0x00000008);    // CS
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x1FF4), 0x00011234);    // EIP
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x1FF0), 0x00000010);    // error code
+    fixture_destroy();
+}
+TEST_CASE(frame16_pushes_three_words) {
+    fixture_init(MEM_EXTENDED_BASE);
+    FrameArgs args = {.to_32bit_gate=false, .has_error_code=false};
+    set_interrupted_state(&cpu, true, 0x2000);
+
+    RaisedException exc = exception_wrapper(push_frame_wrapper, (void *) &args);
+
+    // Expected: the low halves of EFLAGS and EIP
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESP], 0x1FFA);
+    TEST_ASSERT_EQ_U32(mem_read16(cpu.mem, 0x1FFE), 0x0202);        // FLAGS
+    TEST_ASSERT_EQ_U32(mem_read16(cpu.mem, 0x1FFC), 0x0008);        // CS
+    TEST_ASSERT_EQ_U32(mem_read16(cpu.mem, 0x1FFA), 0x1234);        // IP
+    TEST_ASSERT_EQ_U32(mem_read16(cpu.mem, 0x1FF8), 0xCCCC);        // nothing below
+    fixture_destroy();
+}
+TEST_CASE(frame16_error_code_is_one_word) {
+    fixture_init(MEM_EXTENDED_BASE);
+    FrameArgs args = {.to_32bit_gate=false, .has_error_code=true, .error_code=0x0052};
+    set_interrupted_state(&cpu, true, 0x2000);
+
+    RaisedException exc = exception_wrapper(push_frame_wrapper, (void *) &args);
+
+    // Expected: four words
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESP], 0x1FF8);
+    TEST_ASSERT_EQ_U32(mem_read16(cpu.mem, 0x1FFA), 0x1234);        // IP
+    TEST_ASSERT_EQ_U32(mem_read16(cpu.mem, 0x1FF8), 0x0052);        // error code
+    TEST_ASSERT_EQ_U32(mem_read16(cpu.mem, 0x1FF6), 0xCCCC);        // nothing below
+    fixture_destroy();
+}
+TEST_CASE(frame_error_code_needs_the_flag) {
+    fixture_init(MEM_EXTENDED_BASE);
+    FrameArgs args = {.to_32bit_gate=true, .has_error_code=false, .error_code=0x1234};
+    set_interrupted_state(&cpu, true, 0x2000);
+
+    RaisedException exc = exception_wrapper(push_frame_wrapper, (void *) &args);
+
+    // Expected: the value is ignored
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESP], 0x1FF4);
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x1FF0), 0xCCCCCCCC);
+    fixture_destroy();
+}
+TEST_CASE(frame_on_16bit_stack_moves_only_sp) {
+    fixture_init(MEM_EXTENDED_BASE);
+    FrameArgs args = {.to_32bit_gate=true, .has_error_code=false};
+    set_interrupted_state(&cpu, false, 0x00052000);     // SS.B=0
+
+    RaisedException exc = exception_wrapper(push_frame_wrapper, (void *) &args);
+
+    // Expected: the upper half of ESP is kept, the frame is at SS:SP
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESP], 0x00051FF4);
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x1FFC), 0x00010202);    // EFLAGS
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x1FF4), 0x00011234);    // EIP
+    fixture_destroy();
+}
+TEST_CASE(frame_on_16bit_stack_wraps_sp) {
+    fixture_init(MEM_EXTENDED_BASE);
+    FrameArgs args = {.to_32bit_gate=false, .has_error_code=false};
+    set_interrupted_state(&cpu, false, 0x0002);         // SS.B=0
+
+    RaisedException exc = exception_wrapper(push_frame_wrapper, (void *) &args);
+
+    // Expected: SP wraps from 0x0000 to 0xFFFE, no fault
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESP], 0xFFFC);
+    TEST_ASSERT_EQ_U32(mem_read16(cpu.mem, 0x0000), 0x0202);        // FLAGS
+    TEST_ASSERT_EQ_U32(mem_read16(cpu.mem, 0xFFFE), 0x0008);        // CS
+    TEST_ASSERT_EQ_U32(mem_read16(cpu.mem, 0xFFFC), 0x1234);        // IP
+    fixture_destroy();
+}
+TEST_CASE(frame_changes_only_esp) {
+    fixture_init(MEM_EXTENDED_BASE);
+    FrameArgs args = {.to_32bit_gate=true, .has_error_code=true, .error_code=0};
+    set_interrupted_state(&cpu, true, 0x2000);
+
+    RaisedException exc = exception_wrapper(push_frame_wrapper, (void *) &args);
+
+    // Expected: the caller loads CS:EIP and clears the flags
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_CS].selector, 0x08);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_SS].selector, 0x10);
+    TEST_ASSERT_EQ_U32(cpu.eip, 0x00011234);
+    TEST_ASSERT_EQ_U32(cpu.eflags, 0x00010202);
+    TEST_ASSERT_EQ_U32(cpu_get_cpl(&cpu), 0);
+    fixture_destroy();
+}
+TEST_CASE(frame_without_stack_room_raises_ss_0) {
+    fixture_init(MEM_EXTENDED_BASE);
+    FrameArgs args = {.to_32bit_gate=true, .has_error_code=false};
+    u8 count_wrong = 0;
+
+    // ESP=8 leaves room for two dwords, 12 are needed
+    set_interrupted_state(&cpu, true, 0x0008);
+    RaisedException exc = exception_wrapper(push_frame_wrapper, (void *) &args);
+    if(!exc.raised || exc.vector != EXC_SS || exc.error_code != 0) count_wrong++;
+
+    // ESP=12 fits the frame but not the error code
+    set_interrupted_state(&cpu, true, 0x000C);
+    exc = exception_wrapper(push_frame_wrapper, (void *) &args);
+    if(exc.raised) count_wrong++;
+    set_interrupted_state(&cpu, true, 0x000C);
+    args.has_error_code = true;
+    exc = exception_wrapper(push_frame_wrapper, (void *) &args);
+    if(!exc.raised || exc.vector != EXC_SS || exc.error_code != 0) count_wrong++;
+
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    fixture_destroy();
+}
+TEST_CASE(frame_without_stack_room_pushes_nothing) {
+    fixture_init(MEM_EXTENDED_BASE);
+    FrameArgs args = {.to_32bit_gate=true, .has_error_code=false};
+    set_interrupted_state(&cpu, true, 0x0008);
+    mem_write32(cpu.mem, 0x0000, 0xCCCCCCCC);
+    mem_write32(cpu.mem, 0x0004, 0xCCCCCCCC);
+
+    RaisedException exc = exception_wrapper(push_frame_wrapper, (void *) &args);
+
+    // Expected: the room is checked before the first push
+    TEST_ASSERT(exc.raised);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESP], 0x0008);
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x0004), 0xCCCCCCCC);
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x0000), 0xCCCCCCCC);
+    fixture_destroy();
+}
 
 TEST_MAIN_BEGIN("interrupt")
 TEST_RUN(error_code_presence_matches_table_9_7);
@@ -269,4 +455,14 @@ TEST_RUN(interrupt_gate_clears_if_trap_gate_keeps_if_both_clear_tf);
 TEST_RUN(int_n_from_cpl3_into_dpl0_gate_raises_gp);
 TEST_RUN(double_fault_classes_match_table_7_5);
 TEST_RUN(mov_ss_inhibits_interrupts_for_one_instruction);
+TEST_RUN(frame32_pushes_eflags_cs_eip);
+TEST_RUN(frame32_error_code_is_on_top);
+TEST_RUN(frame16_pushes_three_words);
+TEST_RUN(frame16_error_code_is_one_word);
+TEST_RUN(frame_error_code_needs_the_flag);
+TEST_RUN(frame_on_16bit_stack_moves_only_sp);
+TEST_RUN(frame_on_16bit_stack_wraps_sp);
+TEST_RUN(frame_changes_only_esp);
+TEST_RUN(frame_without_stack_room_raises_ss_0);
+TEST_RUN(frame_without_stack_room_pushes_nothing);
 TEST_MAIN_END()
