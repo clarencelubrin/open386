@@ -237,10 +237,10 @@ void cpu_deliver_protected_mode(CPU *cpu, u8 vector, enum event_source source, b
         abort();
     }
    
-    // EXT=0 when program asked for it, otherwise EXT=1
+    // EXT=0 when event came from outside the program, otherwise EXT=1
     bool software = (source == EVENT_SOFTWARE_INT || 
-                    source == EVENT_INT3 || 
-                    source == EVENT_INTO);
+                     source == EVENT_INT3 || 
+                     source == EVENT_INTO);
     bool ext = !software;
     u8 cpl = cpu_get_cpl(cpu);
 
@@ -481,10 +481,89 @@ void cpu_iret(CPU *cpu, u8 opsize) {
             cpu->nmi_masked = false;
             break;
         }
-        case CPU_MODE_PROTECTED:
+        case CPU_MODE_PROTECTED: {
             // Protected rules
-            O386_STUB_TODO(M2);
+            u8 cpl = cpu_get_cpl(cpu);
+
+            // NT=1 indicates return to the previous task, not a stack return
+            if(flags_get(cpu, EFLAGS_NT)) {
+                O386_STUB_TODO(M3);
+                LOG(LOG_WARN, LOGC_CPU, "IRET with NT=1 (task return) not implemented");
+                abort();
+            }
+            
+            // The three slots must be inside the stack, checked one by one
+            u32 mask = cpu_stack_mask(cpu);
+            u32 sp   = cpu_get_reg(cpu, REG_ESP, SIZE_DWORD) & mask;
+            for(int i=0; i<3; i++)
+                cpu_check_access(cpu, SEG_SS, (sp + i*opsize) & mask, opsize, ACCESS_READ);   // #SS(0)
+            
+            // Peek the frame, nothing is popped yet
+            u32 new_eip = cpu_stack_peek(cpu, 0, opsize);
+            u32 new_cs  = cpu_stack_peek(cpu, opsize, opsize) & 0xFFFF;
+            u32 new_flags = cpu_stack_peek(cpu, opsize*2, opsize);
+
+            // Return to V86, only possible from CPL 0 with 32-bit frame
+            if(opsize == SIZE_DWORD && (new_flags & EFLAGS_VM) && cpl == 0) {
+                O386_STUB_TODO(M5);
+                LOG(LOG_WARN, LOGC_CPU, "IRET to V86 not implemented");
+                abort();
+            }
+
+            // Calculate for the selector error code to be used for exceptions
+            u32 sel_err = ERRCODE_SELECTOR(new_cs, false);
+
+            // Classify by the RPL of the return CS
+            // No EXT, IRET is an instruction
+            if(SEL_IS_NULL(new_cs)) cpu_raise_exception(cpu, EXC_GP, 0);
+
+            u8 rpl = SEL_RPL(new_cs);
+            if(rpl < cpl) cpu_raise_exception(cpu, EXC_GP, sel_err);
+            if(rpl > cpl) {
+                O386_STUB_TODO(M2);
+                LOG(LOG_WARN, LOGC_CPU, "IRET to outer level not implemented");
+                abort();
+            }
+
+            // Fetch and parse the descriptor based on the selector new_cs
+            DescriptorRaw raw;
+            SegmentDescriptor desc;
+            descriptor_fetch(cpu, new_cs, &raw, EXC_GP, sel_err);
+            descriptor_parse(&raw, &desc);
+
+            // Validate the return code segment
+            // Check if the descriptor is a code segment
+            if(!desc_is_code(&desc)) cpu_raise_exception(cpu, EXC_GP, sel_err);
+            // DPL <= RPL for conforming code
+            if(desc_is_conforming_code(&desc)) {
+                if(desc.dpl > rpl)   cpu_raise_exception(cpu, EXC_GP, sel_err);
+            } 
+            // DPL == RPL for non-conforming code
+            else {
+                if(desc.dpl != rpl)  cpu_raise_exception(cpu, EXC_GP, sel_err);
+            }
+            // Descriptor must be present
+            if(!desc.present)        cpu_raise_exception(cpu, EXC_NP, sel_err);
+            
+            // Return address inside the new CS
+            new_eip = cpu_check_target(cpu, opsize, new_eip, desc.limit);
+
+            // Flag mask, computed with the CPL before the return
+            // IOPL only at CPL 0, IF flag only if CPL <= IOPL
+            u32 mask_flags = flags_popf_writable_mask(cpu, opsize);
+            // IRET restores RF, POPF does not
+            if(opsize == SIZE_DWORD)
+                mask_flags |= EFLAGS_RF;
+            
+            // Commit
+            cpu_stack_adjust(cpu, opsize * 3);
+            segment_cache_from_descriptor(&cpu->seg[SEG_CS], new_cs, &desc);
+            cpu->eip = new_eip;
+            cpu_set_eflags(cpu, new_flags, mask_flags);
+            cpu->nmi_masked = false;
+
             break;
+        }
         case CPU_MODE_V8086:
             // V86 rules
             O386_STUB_TODO(M5);
