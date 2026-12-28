@@ -189,6 +189,29 @@ u32 prot_validate_inner_stack(CPU* cpu, u16 ss_selector, u8 target_dpl, bool ext
 
     return addr;
 }
+u32 prot_validate_outer_stack(CPU *cpu, u16 ss_selector, u8 new_cpl, SegmentDescriptor *desc) {
+    u32 err = ERRCODE_SELECTOR(ss_selector, false);
+
+    // Check null selector 
+    if(SEL_IS_NULL(ss_selector))
+        cpu_raise_exception(cpu, EXC_GP, err);
+    
+    // Table limit, raised by descriptor_fetch when error
+    DescriptorRaw raw;
+    u32 addr = descriptor_fetch(cpu, ss_selector, &raw, EXC_GP, err);
+    descriptor_parse(&raw, desc);
+
+    // RPL must be equal to the new CPL
+    if(SEL_RPL(ss_selector) != new_cpl)     cpu_raise_exception(cpu, EXC_GP, err);
+    // Must be a writable data segment
+    if(!desc_is_writable_data(desc))        cpu_raise_exception(cpu, EXC_GP, err);
+    // DPL must be equal to the new CPL
+    if(desc->dpl != new_cpl)                cpu_raise_exception(cpu, EXC_GP, err);
+    // Must be present
+    if(!desc->present)                      cpu_raise_exception(cpu, EXC_NP, err);
+
+    return addr;
+}
 void prot_copy_gate_parameters(CPU *cpu, u16 old_ss, u32 old_esp, u8 count, bool dword_params) {
     O386_STUB_TODO(M2);
 }

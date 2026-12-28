@@ -539,6 +539,7 @@ void cpu_iret(CPU *cpu, u8 opsize) {
                 cpu_check_access(cpu, SEG_SS, (sp + i*opsize) & mask, opsize, ACCESS_READ);   // #SS(0)
             
             // Peek the frame, nothing is popped yet
+            // TODO(M3): these stack reads are supervisor accesses under paging
             u32 new_eip = cpu_stack_peek(cpu, 0, opsize);
             u32 new_cs  = cpu_stack_peek(cpu, opsize, opsize) & 0xFFFF;
             u32 new_flags = cpu_stack_peek(cpu, opsize*2, opsize);
@@ -559,10 +560,22 @@ void cpu_iret(CPU *cpu, u8 opsize) {
 
             u8 rpl = SEL_RPL(new_cs);
             if(rpl < cpl) cpu_raise_exception(cpu, EXC_GP, sel_err);
-            if(rpl > cpl) {
-                O386_STUB_TODO(M2);
-                LOG(LOG_WARN, LOGC_CPU, "IRET to outer level not implemented");
-                abort();
+            
+            bool outer = (rpl > cpl);
+            u8 new_cpl = rpl;
+
+            // For switching privilege level to lesser privileged level
+            u32 new_esp; u16 new_ss;
+
+            if(outer) {
+                // Two extra blocks must be inside the stack
+                // Check access for slots 3 and 4
+                cpu_check_access(cpu, SEG_SS, (sp + opsize*3) & mask, opsize, ACCESS_READ);   // #SS(0)
+                cpu_check_access(cpu, SEG_SS, (sp + opsize*4) & mask, opsize, ACCESS_READ);   // #SS(0)
+
+                // Peek the frame, nothing is popped yet
+                new_esp = cpu_stack_peek(cpu, opsize*3, opsize);
+                new_ss  = cpu_stack_peek(cpu, opsize*4, opsize) & 0xFFFF;
             }
 
             // Fetch and parse the descriptor based on the selector new_cs
@@ -585,6 +598,13 @@ void cpu_iret(CPU *cpu, u8 opsize) {
             // Descriptor must be present
             if(!desc.present)        cpu_raise_exception(cpu, EXC_NP, sel_err);
             
+            // Return SS for switching to lesser privilege level
+            u32 ss_addr;
+            SegmentDescriptor ss_desc;
+            if(outer) {
+                ss_addr = prot_validate_outer_stack(cpu, new_ss, new_cpl, &ss_desc);
+            }
+
             // Return address inside the new CS
             new_eip = cpu_check_target(cpu, opsize, new_eip, desc.limit);
 
@@ -596,10 +616,29 @@ void cpu_iret(CPU *cpu, u8 opsize) {
                 mask_flags |= EFLAGS_RF;
             
             // Commit
-            cpu_stack_adjust(cpu, opsize * 3);
+            if(outer) {
+                // Load the new stack instead of releasing three slots
+                // if switching to lesser privilege level
+                descriptor_set_accessed(cpu, ss_addr);
+                ss_desc.type |= DESC_TYPE_ACCESSED;
+                segment_cache_from_descriptor(&cpu->seg[SEG_SS], new_ss, &ss_desc);
+                // Write the new SS depending on the b-bit (b=1 indicates 32-bit; b=0 16-bits)
+                cpu_set_reg(cpu, REG_ESP, (ss_desc.db) ? SIZE_DWORD : SIZE_WORD, new_esp);
+            }
+            else {
+                // Release three slots
+                cpu_stack_adjust(cpu, opsize * 3);
+            }
+
             segment_cache_from_descriptor(&cpu->seg[SEG_CS], new_cs, &desc);
             cpu->eip = new_eip;
             cpu_set_eflags(cpu, new_flags, mask_flags);
+            cpu_set_cpl(cpu, new_cpl);
+
+            if(outer) {
+                segment_invalidate_for_cpl(cpu, new_cpl);
+            }
+
             cpu->nmi_masked = false;
 
             break;

@@ -43,5 +43,7 @@ bool prot_verw_allowed(const CPU *cpu, const SegmentDescriptor *d, u8 rpl);
    Raises on failure. On success fills desc and returns the descriptor address.
    Loads nothing. */
 u32 prot_validate_inner_stack(CPU* cpu, u16 ss_selector, u8 target_dpl, bool ext, u8 null_vector, SegmentDescriptor *desc);
-
+/* Validate the stack segment for a return to a less privileged level.
+   Raises on failure. Fills desc, returns the descriptor address. Loads nothing. */
+u32 prot_validate_outer_stack(CPU *cpu, u16 ss_selector, u8 new_cpl, SegmentDescriptor *desc);
 #endif /* open386_CPU_PROTECTION_H */
