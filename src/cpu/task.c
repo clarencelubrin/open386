@@ -77,7 +77,7 @@ void task_switch(CPU *cpu, u16 new_tss_selector, const SegmentDescriptor *new_ts
 void task_validate_segments(CPU *cpu, const TSS32 *tss) {
     O386_STUB_TODO(M3);
 }
-/* Read one stack pointer pair out of the current TSS */
+/* Get the SS and ESP based on the privilege level given to the function */
 void task_get_privileged_stack(CPU *cpu, u8 privilege, u16 *ss_out, u32 *esp_out) {
     // Handles what stack does it switch to when the CPU switches to a
     // more privilege level since each level has its own stack (except ring 3).

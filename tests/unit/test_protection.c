@@ -135,6 +135,37 @@ static u32 counting_port_read(void *ctx, u16 port, u8 size) {
 static void counting_port_write(void *ctx, u16 port, u8 size, u32 value) {
     (*(u32 *) ctx)++;
 }
+/* arguments and results of prot_validate_inner_stack */
+typedef struct {
+    u16 selector;
+    u8 target_dpl;
+    bool ext;
+    u8 null_vector;
+    SegmentDescriptor desc;
+    u32 desc_addr;
+} InnerStackArgs;
+/* wrapper function for prot_validate_inner_stack used for exception_wrapper func arg */
+static void inner_stack_wrapper(CPU *cpu, void *_args) {
+    InnerStackArgs *args = (InnerStackArgs*) _args;
+    args->desc_addr = prot_validate_inner_stack(cpu, args->selector, args->target_dpl, args->ext, args->null_vector, &args->desc);
+}
+/* validate one stack selector for the target level, returns the raised exception */
+static RaisedException validate_inner_stack(u16 selector, u8 target_dpl, bool ext, u8 null_vector) {
+    InnerStackArgs args = {.selector=selector, .target_dpl=target_dpl, .ext=ext, .null_vector=null_vector};
+    return exception_wrapper(inner_stack_wrapper, (void *) &args);
+}
+/* GDT of load_protected_gdt followed by three stack candidates */
+static void load_stack_gdt(CPU *cpu) {
+    load_protected_gdt(cpu);
+    cpu->gdtr.limit = 0x5F;
+    write_table_entry(cpu, cpu->gdtr.base, 0x48, 0x00CFF200, 0x0000FFFF);   // 32-bit data, DPL=3
+    write_table_entry(cpu, cpu->gdtr.base, 0x50, 0x00CF9000, 0x0000FFFF);   // read-only data, DPL=0
+    write_table_entry(cpu, cpu->gdtr.base, 0x58, 0x00CF1200, 0x0000FFFF);   // 32-bit data, not present
+}
+/* true when the exception has this vector and error code */
+static bool is_fault(RaisedException exc, u8 vector, u32 error_code) {
+    return exc.raised && exc.vector == vector && exc.error_code == error_code;
+}
 TEST_CASE(far_jump_loads_cs_and_eip) {
     fixture_init(MEM_EXTENDED_BASE);
     FarJumpArgs args;
@@ -1994,6 +2025,149 @@ TEST_CASE(str_is_not_privileged) {
     TEST_ASSERT_EQ_U32(cpu.gpr[REG_ECX] & 0xFFFF, 0x0048);
     fixture_destroy();
 }
+TEST_CASE(inner_stack_valid_selector_returns_descriptor) {
+    fixture_init(MEM_EXTENDED_BASE);
+    InnerStackArgs args = {.selector=0x10, .target_dpl=0, .ext=false, .null_vector=EXC_TS};
+    load_stack_gdt(&cpu);
+
+    RaisedException exc = exception_wrapper(inner_stack_wrapper, (void *) &args);
+
+    // Expected: the descriptor of 0x10 and the address of its GDT entry
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(args.desc_addr, 0x8E84 + 0x10);
+    TEST_ASSERT_EQ_U32(args.desc.limit, 0xFFFFFFFF);
+    TEST_ASSERT_EQ_U32(args.desc.dpl, 0);
+    TEST_ASSERT(args.desc.db);
+    TEST_ASSERT(args.desc.present);
+    fixture_destroy();
+}
+TEST_CASE(inner_stack_validation_loads_nothing) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_stack_gdt(&cpu);
+
+    // Initial values
+    cpu.seg[SEG_SS].selector = 0x23;
+    cpu.gpr[REG_ESP] = 0x00001234;
+    u32 prev_entry = mem_read32(cpu.mem, 0x8E84 + 0x10 + 4);
+
+    RaisedException exc = validate_inner_stack(0x10, 0, false, EXC_TS);
+
+    // Expected: SS, ESP and the Accessed bit are left to the caller
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_SS].selector, 0x23);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESP], 0x00001234);
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x8E84 + 0x10 + 4), prev_entry);
+    fixture_destroy();
+}
+TEST_CASE(inner_stack_null_uses_the_callers_vector) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_stack_gdt(&cpu);
+
+    // Interrupt delivery
+    RaisedException exc = validate_inner_stack(0x00, 0, true, EXC_GP);
+    TEST_ASSERT(is_fault(exc, EXC_GP, 1));
+    exc = validate_inner_stack(0x00, 0, false, EXC_GP);
+    TEST_ASSERT(is_fault(exc, EXC_GP, 0));
+    // Call gate
+    exc = validate_inner_stack(0x00, 0, false, EXC_TS);
+    TEST_ASSERT(is_fault(exc, EXC_TS, 0));
+    // A null selector with RPL bits is still null
+    exc = validate_inner_stack(0x03, 0, false, EXC_TS);
+    TEST_ASSERT(is_fault(exc, EXC_TS, 0));
+    fixture_destroy();
+}
+TEST_CASE(inner_stack_outside_table_raises_ts_selector) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_stack_gdt(&cpu);
+
+    RaisedException exc = validate_inner_stack(0x60, 0, false, EXC_GP);
+    TEST_ASSERT(is_fault(exc, EXC_TS, 0x60));
+    fixture_destroy();
+}
+TEST_CASE(inner_stack_rpl_must_equal_target_level) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_stack_gdt(&cpu);
+
+    // 0x10 is DPL=0, the selector carries RPL=3
+    RaisedException exc = validate_inner_stack(0x13, 0, false, EXC_GP);
+    TEST_ASSERT(is_fault(exc, EXC_TS, 0x10));
+    // 0x48 is DPL=3, the selector carries RPL=0
+    exc = validate_inner_stack(0x48, 3, false, EXC_GP);
+    TEST_ASSERT(is_fault(exc, EXC_TS, 0x48));
+    fixture_destroy();
+}
+TEST_CASE(inner_stack_dpl_must_equal_target_level) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_stack_gdt(&cpu);
+
+    // 0x48 is DPL=3, target level is 0
+    RaisedException exc = validate_inner_stack(0x48, 0, false, EXC_GP);
+    TEST_ASSERT(is_fault(exc, EXC_TS, 0x48));
+    // 0x10 is DPL=0, target level is 1 and RPL matches it
+    exc = validate_inner_stack(0x11, 1, false, EXC_GP);
+    TEST_ASSERT(is_fault(exc, EXC_TS, 0x10));
+    fixture_destroy();
+}
+TEST_CASE(inner_stack_levels_are_compared_with_target) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_stack_gdt(&cpu);
+
+    // CPL=0 and the target level is 3: only the target matters
+    RaisedException exc = validate_inner_stack(0x4B, 3, false, EXC_GP);
+    TEST_ASSERT(!exc.raised);
+    // CPL=3 and the target level is 0
+    cpu_set_cpl(&cpu, 3);
+    exc = validate_inner_stack(0x10, 0, false, EXC_GP);
+    TEST_ASSERT(!exc.raised);
+    fixture_destroy();
+}
+TEST_CASE(inner_stack_must_be_writable_data) {
+    fixture_init(MEM_EXTENDED_BASE);
+    u8 count_wrong = 0;
+    load_stack_gdt(&cpu);
+
+    // 0x50 read-only data, 0x08 code, 0x18 conforming code, 0x40 LDT descriptor
+    u16 selector[4] = {0x50, 0x08, 0x18, 0x40};
+    for(u8 i=0; i<4; i++) {
+        RaisedException exc = validate_inner_stack(selector[i], 0, false, EXC_GP);
+        if(!is_fault(exc, EXC_TS, selector[i])) count_wrong++;
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    fixture_destroy();
+}
+TEST_CASE(inner_stack_not_present_raises_ss_selector) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_stack_gdt(&cpu);
+
+    RaisedException exc = validate_inner_stack(0x58, 0, false, EXC_GP);
+    TEST_ASSERT(is_fault(exc, EXC_SS, 0x58));
+    fixture_destroy();
+}
+TEST_CASE(inner_stack_ext_bit_is_added_to_error_codes) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_stack_gdt(&cpu);
+
+    RaisedException exc = validate_inner_stack(0x60, 0, true, EXC_GP);      // outside the table
+    TEST_ASSERT(is_fault(exc, EXC_TS, 0x61));
+    exc = validate_inner_stack(0x13, 0, true, EXC_GP);                      // RPL
+    TEST_ASSERT(is_fault(exc, EXC_TS, 0x11));
+    exc = validate_inner_stack(0x48, 0, true, EXC_GP);                      // DPL
+    TEST_ASSERT(is_fault(exc, EXC_TS, 0x49));
+    exc = validate_inner_stack(0x50, 0, true, EXC_GP);                      // not writable
+    TEST_ASSERT(is_fault(exc, EXC_TS, 0x51));
+    exc = validate_inner_stack(0x58, 0, true, EXC_GP);                      // not present
+    TEST_ASSERT(is_fault(exc, EXC_SS, 0x59));
+    fixture_destroy();
+}
+TEST_CASE(inner_stack_type_is_checked_before_present) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_stack_gdt(&cpu);
+
+    // 0x38 is a code segment that is not present
+    RaisedException exc = validate_inner_stack(0x38, 0, false, EXC_GP);
+    TEST_ASSERT(is_fault(exc, EXC_TS, 0x38));
+    fixture_destroy();
+}
 
 TEST_MAIN_BEGIN("protection")
 TEST_RUN(far_jump_loads_cs_and_eip);
@@ -2096,4 +2270,15 @@ TEST_RUN(ltr_and_str_raise_ud_in_real_mode);
 TEST_RUN(str_stores_selector_loaded_by_ltr);
 TEST_RUN(str_memory_operand_writes_one_word);
 TEST_RUN(str_is_not_privileged);
+TEST_RUN(inner_stack_valid_selector_returns_descriptor);
+TEST_RUN(inner_stack_validation_loads_nothing);
+TEST_RUN(inner_stack_null_uses_the_callers_vector);
+TEST_RUN(inner_stack_outside_table_raises_ts_selector);
+TEST_RUN(inner_stack_rpl_must_equal_target_level);
+TEST_RUN(inner_stack_dpl_must_equal_target_level);
+TEST_RUN(inner_stack_levels_are_compared_with_target);
+TEST_RUN(inner_stack_must_be_writable_data);
+TEST_RUN(inner_stack_not_present_raises_ss_selector);
+TEST_RUN(inner_stack_ext_bit_is_added_to_error_codes);
+TEST_RUN(inner_stack_type_is_checked_before_present);
 TEST_MAIN_END()

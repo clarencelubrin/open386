@@ -39,5 +39,9 @@ bool prot_lar_allowed(const CPU *cpu, const SegmentDescriptor *d, u8 rpl);
 bool prot_lsl_allowed(const CPU *cpu, const SegmentDescriptor *d, u8 rpl);
 bool prot_verr_allowed(const CPU *cpu, const SegmentDescriptor *d, u8 rpl);
 bool prot_verw_allowed(const CPU *cpu, const SegmentDescriptor *d, u8 rpl);
+/* Validate the stack segment for a transfer to a more privileged level.
+   Raises on failure. On success fills desc and returns the descriptor address.
+   Loads nothing. */
+u32 prot_validate_inner_stack(CPU* cpu, u16 ss_selector, u8 target_dpl, bool ext, u8 null_vector, SegmentDescriptor *desc);
 
 #endif /* open386_CPU_PROTECTION_H */
