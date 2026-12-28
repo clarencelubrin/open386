@@ -46,9 +46,45 @@ means comparing two logs instead of guessing.
 
 ## Requirements
 
-- GCC or Clang with C11 support
-- GNU make 4.0 or newer
-- A Linux or other POSIX environment (WSL works)
+| Package | Needed for | Required? |
+|---|---|---|
+| GCC (or Clang) with C11, GNU make 4.0+ | building anything | yes |
+| ncurses, wide-character build (`ncursesw`) | the terminal display, `-display term` (the default) | optional |
+| SDL2 | the window display, `-display sdl` | optional |
+| NASM | the assembly tests, `make test-asm` | only for those tests |
+
+The Makefile finds the display libraries through their config scripts, `ncursesw6-config`
+and `sdl2-config`. Both ship in the development packages, so the runtime library alone is
+not enough.
+
+## Setup
+
+### 1. Install the packages
+
+Ubuntu, Debian and WSL:
+
+```bash
+sudo apt update && sudo apt install build-essential libncurses-dev libsdl2-dev nasm
+```
+
+Other distributions (package names not tested here):
+
+```bash
+sudo dnf install gcc make ncurses-devel SDL2-devel nasm
+```
+
+```bash
+sudo pacman -S base-devel ncurses sdl2 nasm
+```
+
+### 2. Check that the libraries are visible
+
+```bash
+make --version | head -1 && ncursesw6-config --version && sdl2-config --version
+```
+
+make must be 4.0 or newer. If either config script is "not found", that display will be
+left out of the build.
 
 ## Build
 
@@ -75,6 +111,18 @@ For example, to boot the ICS-OS demo floppy with 64 MiB of RAM:
 Clean the build files (if you want to rebuild from source).
 ```
 make clean
+```
+
+## Building without a display library
+
+Detection is automatic, but either display can be forced off:
+
+```bash
+make clean && make SDL=0
+```
+
+```bash
+make clean && make CURSES=0
 ```
 
 ## Usage
