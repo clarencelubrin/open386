@@ -41,6 +41,27 @@ static void set_interrupted_state(CPU *cpu, bool stack_32bit, u32 esp) {
     cpu->eflags = 0x00010202;       // RF, IF and the fixed bit 1
     for(u32 i=0; i<0x40; i++) mem_write8(cpu->mem, 0x1FC0 + i, 0xCC);
 }
+/* arguments of cpu_push_interrupt_frame for a frame with a privilege change */
+typedef struct {
+    bool to_32bit_gate;
+    bool privilege_change;
+    u16 old_ss;
+    u32 old_esp;
+    bool has_error_code;
+    u32 error_code;
+} InterFrameArgs;
+/* wrapper function for cpu_push_interrupt_frame with the old stack pointer */
+static void push_inter_frame_wrapper(CPU *cpu, void *_args) {
+    InterFrameArgs *args = (InterFrameArgs*) _args;
+    cpu_push_interrupt_frame(cpu, args->to_32bit_gate, args->privilege_change, false, args->old_ss, args->old_esp,
+                             args->has_error_code, args->error_code);
+}
+/* new stack already loaded at SS=0x10 ESP=esp, interrupted code was CS=0x2B EIP=0x00011234 */
+static void set_switched_stack(CPU *cpu, u32 esp) {
+    set_interrupted_state(cpu, true, esp);
+    cpu->seg[SEG_CS].selector = 0x2B;
+    cpu->eflags = 0x00000202;
+}
 /* arguments of cpu_deliver_protected_mode */
 typedef struct {
     u8 vector;
@@ -98,6 +119,77 @@ static void load_idt(CPU *cpu) {
     set_gate(cpu, 0x2B, 0x30, 0x00002000, DESC_SYS_INTGATE32,  0, true);    // offset beyond the limit
     set_gate(cpu, 0x2C, 0x20, 0x00003C00, DESC_SYS_TRAPGATE32, 3, true);    // gate DPL=3, conforming code
     set_gate(cpu, 0x2D, 0x38, 0x00003D00, DESC_SYS_INTGATE32,  0, true);    // TSS descriptor
+}
+/* load_idt with the interrupted code moved to ring 3 and a TSS that holds SS0:ESP0 = 0x10:0x9000 */
+static void load_ring3_idt(CPU *cpu) {
+    load_idt(cpu);
+    cpu->gdtr.limit = 0x5F;
+    write_entry(cpu, 0x6040, 0x0000FFFF, 0x0040F200);   // 0x40 data, DPL=3
+    write_entry(cpu, 0x6048, 0x0000FFFF, 0x00409000);   // 0x48 read-only data, DPL=0
+    write_entry(cpu, 0x6050, 0x0000FFFF, 0x00401200);   // 0x50 data, not present
+    set_gate(cpu, 0x2E, 0x08, 0x00013E00, DESC_SYS_INTGATE32, 3, true);     // gate DPL=3, ring 0 handler
+    // Task register
+    cpu->tr.selector = 0x38;
+    cpu->tr.base = 0x7000;
+    cpu->tr.limit = 0x67;
+    cpu->tr.type = DESC_SYS_TSS32_BUSY;
+    cpu->tr.valid = true;
+    mem_write32(cpu->mem, 0x7000 + 4, 0x00009000);      // ESP0
+    mem_write32(cpu->mem, 0x7000 + 8, 0x00000010);      // SS0
+    for(u32 i=0; i<0x40; i++) mem_write8(cpu->mem, 0x8FC0 + i, 0xCC);
+    for(u32 i=0; i<0x40; i++) mem_write8(cpu->mem, 0x7FC0 + i, 0xCC);
+    // Interrupted code at CPL 3
+    cpu_set_cpl(cpu, 3);
+    cpu->seg[SEG_CS].selector = 0x2B;
+    cpu->seg[SEG_SS].selector = 0x43;
+    cpu->gpr[REG_ESP] = 0x00007FF0;
+    cpu->eflags = 0x00000202;
+}
+/* true when CPL, CS, SS, ESP and EIP are still the ring 3 ones of load_ring3_idt */
+static bool ring3_untouched(CPU *cpu) {
+    return cpu_get_cpl(cpu) == 3 && cpu->seg[SEG_CS].selector == 0x2B && cpu->seg[SEG_SS].selector == 0x43 &&
+           cpu->gpr[REG_ESP] == 0x00007FF0 && cpu->eip == 0x00011234;
+}
+/* handler state at CPL 0 on the ring 0 stack with a five-slot return frame on top, uses load_ring3_idt */
+static void set_outer_iret_frame(CPU *cpu, u8 opsize, u32 eip, u16 cs, u32 eflags, u32 esp, u16 ss) {
+    load_ring3_idt(cpu);
+    cpu->gdtr.limit = 0x67;
+    write_entry(cpu, 0x6058, 0x0000FFFF, 0x00407200);   // 0x58 data, DPL=3, not present
+    write_entry(cpu, 0x6060, 0x0000FFFF, 0x0040F000);   // 0x60 read-only data, DPL=3
+    cpu_set_cpl(cpu, 0);
+    cpu->seg[SEG_CS].selector = 0x08;
+    cpu->seg[SEG_SS].selector = 0x10;
+    cpu->eflags = 0x00000002;
+    cpu->gpr[REG_ESP] = 0x9000 - 5 * opsize;
+    if(opsize == SIZE_DWORD) {
+        mem_write32(cpu->mem, 0x8FEC, eip);
+        mem_write32(cpu->mem, 0x8FF0, cs);
+        mem_write32(cpu->mem, 0x8FF4, eflags);
+        mem_write32(cpu->mem, 0x8FF8, esp);
+        mem_write32(cpu->mem, 0x8FFC, 0xFFFF0000 | ss);     // upper half of the SS slot is ignored
+    } else {
+        mem_write16(cpu->mem, 0x8FF6, eip);
+        mem_write16(cpu->mem, 0x8FF8, cs);
+        mem_write16(cpu->mem, 0x8FFA, eflags);
+        mem_write16(cpu->mem, 0x8FFC, esp);
+        mem_write16(cpu->mem, 0x8FFE, ss);
+    }
+}
+/* put a loaded data segment in the cache of one segment register */
+static void set_cached_data(CPU *cpu, u8 reg, u16 selector, u8 dpl) {
+    cpu->seg[reg].selector = selector;
+    cpu->seg[reg].base = 0;
+    cpu->seg[reg].limit = 0xFFFF;
+    cpu->seg[reg].type = 0x3;
+    cpu->seg[reg].s = true;
+    cpu->seg[reg].dpl = dpl;
+    cpu->seg[reg].present = true;
+    cpu->seg[reg].valid = true;
+}
+/* true when the handler is still at CPL 0 on the ring 0 stack of set_outer_iret_frame */
+static bool ring0_untouched(CPU *cpu, u8 opsize) {
+    return cpu_get_cpl(cpu) == 0 && cpu->seg[SEG_CS].selector == 0x08 && cpu->seg[SEG_SS].selector == 0x10 &&
+           cpu->gpr[REG_ESP] == (u32)(0x9000 - 5 * opsize) && cpu->eip == 0x00011234;
 }
 /* write a three-slot return frame at SS:0x2000, ESP is left at 0x2000 */
 static void set_iret_frame(CPU *cpu, u8 opsize, u32 eip, u16 cs, u32 eflags) {
@@ -525,6 +617,126 @@ TEST_CASE(frame_without_stack_room_pushes_nothing) {
     TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x0000), 0xCCCCCCCC);
     fixture_destroy();
 }
+TEST_CASE(inter_frame32_pushes_old_ss_esp_first) {
+    fixture_init(MEM_EXTENDED_BASE);
+    InterFrameArgs args = {.to_32bit_gate=true, .privilege_change=true, .old_ss=0x33, .old_esp=0x00017FF0};
+    set_switched_stack(&cpu, 0x2000);
+
+    RaisedException exc = exception_wrapper(push_inter_frame_wrapper, (void *) &args);
+
+    // Expected: five dwords, the old stack pointer is the deepest
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESP], 0x1FEC);
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x1FFC), 0x00000033);    // old SS, upper half zero
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x1FF8), 0x00017FF0);    // old ESP
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x1FF4), 0x00000202);    // EFLAGS
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x1FF0), 0x0000002B);    // CS
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x1FEC), 0x00011234);    // EIP
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x1FE8), 0xCCCCCCCC);    // nothing below
+    fixture_destroy();
+}
+TEST_CASE(inter_frame32_error_code_is_on_top) {
+    fixture_init(MEM_EXTENDED_BASE);
+    InterFrameArgs args = {.to_32bit_gate=true, .privilege_change=true, .old_ss=0x33, .old_esp=0x00017FF0,
+                           .has_error_code=true, .error_code=0x0010};
+    set_switched_stack(&cpu, 0x2000);
+
+    RaisedException exc = exception_wrapper(push_inter_frame_wrapper, (void *) &args);
+
+    // Expected: six dwords
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESP], 0x1FE8);
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x1FFC), 0x00000033);    // old SS
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x1FF8), 0x00017FF0);    // old ESP
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x1FEC), 0x00011234);    // EIP
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x1FE8), 0x00000010);    // error code
+    fixture_destroy();
+}
+TEST_CASE(inter_frame16_pushes_five_words) {
+    fixture_init(MEM_EXTENDED_BASE);
+    InterFrameArgs args = {.to_32bit_gate=false, .privilege_change=true, .old_ss=0x33, .old_esp=0x00017FF0};
+    set_switched_stack(&cpu, 0x2000);
+
+    RaisedException exc = exception_wrapper(push_inter_frame_wrapper, (void *) &args);
+
+    // Expected: the old stack pointer is stored as SP
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESP], 0x1FF6);
+    TEST_ASSERT_EQ_U32(mem_read16(cpu.mem, 0x1FFE), 0x0033);        // old SS
+    TEST_ASSERT_EQ_U32(mem_read16(cpu.mem, 0x1FFC), 0x7FF0);        // old SP
+    TEST_ASSERT_EQ_U32(mem_read16(cpu.mem, 0x1FFA), 0x0202);        // FLAGS
+    TEST_ASSERT_EQ_U32(mem_read16(cpu.mem, 0x1FF8), 0x002B);        // CS
+    TEST_ASSERT_EQ_U32(mem_read16(cpu.mem, 0x1FF6), 0x1234);        // IP
+    TEST_ASSERT_EQ_U32(mem_read16(cpu.mem, 0x1FF4), 0xCCCC);        // nothing below
+    fixture_destroy();
+}
+TEST_CASE(inter_frame16_error_code_is_one_word) {
+    fixture_init(MEM_EXTENDED_BASE);
+    InterFrameArgs args = {.to_32bit_gate=false, .privilege_change=true, .old_ss=0x33, .old_esp=0x7FF0,
+                           .has_error_code=true, .error_code=0x0052};
+    set_switched_stack(&cpu, 0x2000);
+
+    RaisedException exc = exception_wrapper(push_inter_frame_wrapper, (void *) &args);
+
+    // Expected: six words
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESP], 0x1FF4);
+    TEST_ASSERT_EQ_U32(mem_read16(cpu.mem, 0x1FF6), 0x1234);        // IP
+    TEST_ASSERT_EQ_U32(mem_read16(cpu.mem, 0x1FF4), 0x0052);        // error code
+    fixture_destroy();
+}
+TEST_CASE(inter_frame_old_stack_needs_the_flag) {
+    fixture_init(MEM_EXTENDED_BASE);
+    InterFrameArgs args = {.to_32bit_gate=true, .privilege_change=false, .old_ss=0x33, .old_esp=0x00017FF0};
+    set_switched_stack(&cpu, 0x2000);
+
+    RaisedException exc = exception_wrapper(push_inter_frame_wrapper, (void *) &args);
+
+    // Expected: the same-level frame, the old stack pointer is ignored
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESP], 0x1FF4);
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x1FFC), 0x00000202);    // EFLAGS
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x1FF4), 0x00011234);    // EIP
+    fixture_destroy();
+}
+TEST_CASE(inter_frame_changes_only_esp) {
+    fixture_init(MEM_EXTENDED_BASE);
+    InterFrameArgs args = {.to_32bit_gate=true, .privilege_change=true, .old_ss=0x33, .old_esp=0x00017FF0};
+    set_switched_stack(&cpu, 0x2000);
+    cpu_set_cpl(&cpu, 3);
+
+    RaisedException exc = exception_wrapper(push_inter_frame_wrapper, (void *) &args);
+
+    // Expected: the caller loads CS:EIP, clears the flags and sets CPL
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_CS].selector, 0x2B);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_SS].selector, 0x10);
+    TEST_ASSERT_EQ_U32(cpu.eip, 0x00011234);
+    TEST_ASSERT_EQ_U32(cpu.eflags, 0x00000202);
+    TEST_ASSERT_EQ_U32(cpu_get_cpl(&cpu), 3);
+    fixture_destroy();
+}
+TEST_CASE(inter_frame_room_is_checked_on_new_stack) {
+    fixture_init(MEM_EXTENDED_BASE);
+    InterFrameArgs args = {.to_32bit_gate=true, .privilege_change=true, .old_ss=0x33, .old_esp=0x00017FF0};
+    u8 count_wrong = 0;
+
+    // 20 bytes are needed, 24 with an error code
+    u32 esp[4] = {0x10, 0x14, 0x14, 0x18};
+    bool has_error_code[4] = {false, false, true, true};
+    bool fits[4] = {false, true, false, true};
+    for(u8 i=0; i<4; i++) {
+        set_switched_stack(&cpu, esp[i]);
+        args.has_error_code = has_error_code[i];
+        RaisedException exc = exception_wrapper(push_inter_frame_wrapper, (void *) &args);
+        if(fits[i] && exc.raised) count_wrong++;
+        if(fits[i] && cpu.gpr[REG_ESP] != 0) count_wrong++;
+        if(!fits[i] && (!exc.raised || exc.vector != EXC_SS || exc.error_code != 0)) count_wrong++;
+        if(!fits[i] && cpu.gpr[REG_ESP] != esp[i]) count_wrong++;      // nothing pushed
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    fixture_destroy();
+}
 TEST_CASE(deliver_interrupt_gate32_enters_handler) {
     fixture_init(MEM_EXTENDED_BASE);
     load_idt(&cpu);
@@ -825,6 +1037,247 @@ TEST_CASE(deliver_gate_selector_rpl_is_ignored) {
     TEST_ASSERT(!exc.raised);
     TEST_ASSERT_EQ_U32(cpu.seg[SEG_CS].selector, 0x08);
     TEST_ASSERT_EQ_U32(cpu.eip, 0x00003E00);
+    fixture_destroy();
+}
+TEST_CASE(inner_deliver_enters_handler_on_ring0_stack) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_ring3_idt(&cpu);
+
+    RaisedException exc = deliver(0x20, EVENT_EXTERNAL_INTR);
+
+    // Expected: CPL 0 on SS0:ESP0, five dwords pushed
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu_get_cpl(&cpu), 0);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_CS].selector, 0x08);
+    TEST_ASSERT_EQ_U32(cpu.eip, 0x00013000);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_SS].selector, 0x10);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESP], 0x8FEC);
+    TEST_ASSERT(!(cpu.eflags & EFLAGS_IF));
+    fixture_destroy();
+}
+TEST_CASE(inner_deliver_frame_holds_ring3_state) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_ring3_idt(&cpu);
+
+    RaisedException exc = deliver(0x20, EVENT_EXTERNAL_INTR);
+
+    // Expected
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x8FFC), 0x00000043);    // old SS
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x8FF8), 0x00007FF0);    // old ESP
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x8FF4), 0x00000202);    // EFLAGS with IF
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x8FF0), 0x0000002B);    // old CS
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x8FEC), 0x00011234);    // old EIP
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x7FEC), 0xCCCCCCCC);    // ring 3 stack untouched
+    fixture_destroy();
+}
+TEST_CASE(inner_deliver_error_code_is_on_top) {
+    fixture_init(MEM_EXTENDED_BASE);
+    DeliverArgs args = {.vector=0x20, .source=EVENT_EXCEPTION, .has_error_code=true, .error_code=0x0052};
+    load_ring3_idt(&cpu);
+
+    RaisedException exc = exception_wrapper(deliver_wrapper, (void *) &args);
+
+    // Expected: six dwords
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESP], 0x8FE8);
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x8FE8), 0x00000052);    // error code
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x8FEC), 0x00011234);    // old EIP
+    fixture_destroy();
+}
+TEST_CASE(inner_deliver_trap_gate_keeps_if) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_ring3_idt(&cpu);
+
+    RaisedException exc = deliver(0x21, EVENT_EXTERNAL_INTR);
+
+    // Expected
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu_get_cpl(&cpu), 0);
+    TEST_ASSERT_EQ_U32(cpu.eip, 0x00013100);
+    TEST_ASSERT(cpu.eflags & EFLAGS_IF);
+    fixture_destroy();
+}
+TEST_CASE(inner_deliver_gate16_pushes_five_words) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_ring3_idt(&cpu);
+
+    RaisedException exc = deliver(0x22, EVENT_EXTERNAL_INTR);
+
+    // Expected
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu.eip, 0x00003200);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESP], 0x8FF6);
+    TEST_ASSERT_EQ_U32(mem_read16(cpu.mem, 0x8FFE), 0x0043);        // old SS
+    TEST_ASSERT_EQ_U32(mem_read16(cpu.mem, 0x8FFC), 0x7FF0);        // old SP
+    TEST_ASSERT_EQ_U32(mem_read16(cpu.mem, 0x8FFA), 0x0202);        // FLAGS
+    TEST_ASSERT_EQ_U32(mem_read16(cpu.mem, 0x8FF8), 0x002B);        // old CS
+    TEST_ASSERT_EQ_U32(mem_read16(cpu.mem, 0x8FF6), 0x1234);        // old IP
+    fixture_destroy();
+}
+TEST_CASE(inner_deliver_sets_accessed_on_cs_and_ss) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_ring3_idt(&cpu);
+
+    RaisedException exc = deliver(0x20, EVENT_EXTERNAL_INTR);
+
+    // Expected
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT(mem_read32(cpu.mem, 0x600C) & 0x00000100);          // 0x08 code
+    TEST_ASSERT(mem_read32(cpu.mem, 0x6014) & 0x00000100);          // 0x10 data
+    TEST_ASSERT(cpu.seg[SEG_SS].valid);
+    TEST_ASSERT(cpu.seg[SEG_SS].db);
+    fixture_destroy();
+}
+TEST_CASE(inner_deliver_software_int_needs_gate_dpl3) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_ring3_idt(&cpu);
+
+    // Gate 0x20 has DPL=0: refused before the TSS is read
+    cpu.tr.valid = false;
+    RaisedException exc = deliver(0x20, EVENT_SOFTWARE_INT);
+    TEST_ASSERT(is_fault(exc, EXC_GP, 0x20 * 8 + 2));
+    TEST_ASSERT(ring3_untouched(&cpu));
+
+    // Gate 0x2E has DPL=3
+    cpu.tr.valid = true;
+    exc = deliver(0x2E, EVENT_SOFTWARE_INT);
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu_get_cpl(&cpu), 0);
+    TEST_ASSERT_EQ_U32(cpu.eip, 0x00013E00);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESP], 0x8FEC);
+    fixture_destroy();
+}
+TEST_CASE(inner_deliver_stack_outside_tss_raises_ts) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_ring3_idt(&cpu);
+
+    // The TSS limit cuts off SS0
+    cpu.tr.limit = 0x08;
+    RaisedException exc = deliver(0x20, EVENT_EXTERNAL_INTR);
+    TEST_ASSERT(exc.raised);
+    TEST_ASSERT_EQ_U32(exc.vector, EXC_TS);
+    TEST_ASSERT_EQ_U32(exc.error_code & 0xFFFC, 0x38);
+    TEST_ASSERT(ring3_untouched(&cpu));
+    fixture_destroy();
+}
+TEST_CASE(inner_deliver_null_ss0_raises_gp_ext) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_ring3_idt(&cpu);
+    mem_write32(cpu.mem, 0x7000 + 8, 0x00000000);       // SS0
+
+    RaisedException exc = deliver(0x2E, EVENT_SOFTWARE_INT);
+    TEST_ASSERT(is_fault(exc, EXC_GP, 0));
+    exc = deliver(0x20, EVENT_EXTERNAL_INTR);
+    TEST_ASSERT(is_fault(exc, EXC_GP, 1));
+    TEST_ASSERT(ring3_untouched(&cpu));
+    fixture_destroy();
+}
+TEST_CASE(inner_deliver_bad_ss0_raises_ts_selector) {
+    fixture_init(MEM_EXTENDED_BASE);
+    u8 count_wrong = 0;
+
+    // RPL=3, DPL=3 data, read-only data, code, outside the GDT
+    u16 ss0[5] = {0x13, 0x40, 0x48, 0x08, 0x60};
+    for(u8 i=0; i<5; i++) {
+        load_ring3_idt(&cpu);
+        mem_write32(cpu.mem, 0x7000 + 8, ss0[i]);
+        RaisedException exc = deliver(0x2E, EVENT_SOFTWARE_INT);
+        if(!is_fault(exc, EXC_TS, ss0[i] & 0xFFFC)) count_wrong++;
+        if(!ring3_untouched(&cpu)) count_wrong++;
+
+        exc = deliver(0x20, EVENT_EXTERNAL_INTR);
+        if(!is_fault(exc, EXC_TS, (ss0[i] & 0xFFFC) | 1)) count_wrong++;
+        if(!ring3_untouched(&cpu)) count_wrong++;
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    fixture_destroy();
+}
+TEST_CASE(inner_deliver_ss0_not_present_raises_ss) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_ring3_idt(&cpu);
+    mem_write32(cpu.mem, 0x7000 + 8, 0x00000050);       // SS0
+
+    RaisedException exc = deliver(0x2E, EVENT_SOFTWARE_INT);
+    TEST_ASSERT(is_fault(exc, EXC_SS, 0x50));
+    exc = deliver(0x20, EVENT_EXTERNAL_INTR);
+    TEST_ASSERT(is_fault(exc, EXC_SS, 0x51));
+    TEST_ASSERT(ring3_untouched(&cpu));
+    fixture_destroy();
+}
+TEST_CASE(inner_deliver_offset_beyond_limit_raises_gp_0) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_ring3_idt(&cpu);
+
+    // Gate 0x2B enters a ring 0 segment with limit 0x0FFF at offset 0x2000
+    RaisedException exc = deliver(0x2B, EVENT_EXTERNAL_INTR);
+    TEST_ASSERT(is_fault(exc, EXC_GP, 0));
+    TEST_ASSERT(ring3_untouched(&cpu));
+    fixture_destroy();
+}
+TEST_CASE(inner_deliver_no_room_on_new_stack_raises_ss_0) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_ring3_idt(&cpu);
+    mem_write32(cpu.mem, 0x7000 + 4, 0x00000010);       // ESP0 leaves 16 bytes, 20 are needed
+
+    RaisedException exc = deliver(0x20, EVENT_EXTERNAL_INTR);
+
+    // Expected: the handler is not entered
+    TEST_ASSERT(is_fault(exc, EXC_SS, 0));
+    TEST_ASSERT_EQ_U32(cpu_get_cpl(&cpu), 3);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_CS].selector, 0x2B);
+    TEST_ASSERT_EQ_U32(cpu.eip, 0x00011234);
+    fixture_destroy();
+}
+TEST_CASE(inner_deliver_from_ring0_stays_on_same_stack) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_ring3_idt(&cpu);
+    cpu_set_cpl(&cpu, 0);
+    cpu.seg[SEG_CS].selector = 0x08;
+    cpu.seg[SEG_SS].selector = 0x10;
+    cpu.tr.valid = false;
+
+    RaisedException exc = deliver(0x20, EVENT_EXTERNAL_INTR);
+
+    // Expected: three dwords on the current stack, the TSS is not read
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_SS].selector, 0x10);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESP], 0x7FE4);
+    fixture_destroy();
+}
+TEST_CASE(dispatch_bad_ss0_delivers_ts_on_ring3_stack) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_ring3_idt(&cpu);
+    mem_write32(cpu.mem, 0x7000 + 8, 0x00000048);       // SS0 is read-only
+    set_gate(&cpu, EXC_TS, 0x20, 0x00004A00, DESC_SYS_INTGATE32, 0, true);  // conforming handler
+
+    bool delivered = cpu_dispatch_event(&cpu, 0x20, EVENT_EXTERNAL_INTR, false, 0);
+
+    // Expected: the #TS handler runs at CPL 3, error code names SS0 with EXT
+    TEST_ASSERT(delivered);
+    TEST_ASSERT_EQ_U32(cpu.eip, 0x00004A00);
+    TEST_ASSERT_EQ_U32(cpu_get_cpl(&cpu), 3);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_SS].selector, 0x43);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESP], 0x7FE0);
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x7FE0), 0x49);
+    fixture_destroy();
+}
+TEST_CASE(dispatch_no_room_on_ring0_stack_restores_ring3) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_ring3_idt(&cpu);
+    mem_write32(cpu.mem, 0x7000 + 4, 0x00000010);       // ESP0 leaves 16 bytes
+    set_gate(&cpu, EXC_SS, 0x20, 0x00004C00, DESC_SYS_INTGATE32, 0, true);  // conforming handler
+
+    bool delivered = cpu_dispatch_event(&cpu, 0x20, EVENT_EXTERNAL_INTR, false, 0);
+
+    // Expected: the #SS handler runs on the ring 3 stack, the half switch is undone
+    TEST_ASSERT(delivered);
+    TEST_ASSERT_EQ_U32(cpu.eip, 0x00004C00);
+    TEST_ASSERT_EQ_U32(cpu_get_cpl(&cpu), 3);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_SS].selector, 0x43);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESP], 0x7FE0);
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x7FE0), 0);             // error code
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x7FE8), 0x0000002B);    // old CS
     fixture_destroy();
 }
 TEST_CASE(dispatch_missing_gate_delivers_gp_with_idt_code) {
@@ -1160,6 +1613,241 @@ TEST_CASE(iret_frame_outside_stack_raises_ss_0) {
     TEST_ASSERT_EQ_U32(count_wrong, 0);
     fixture_destroy();
 }
+TEST_CASE(outer_iret32_returns_to_ring3) {
+    fixture_init(MEM_EXTENDED_BASE);
+    set_outer_iret_frame(&cpu, SIZE_DWORD, 0x00002000, 0x2B, 0x00000203, 0x00007FF0, 0x43);
+
+    RaisedException exc = iret(SIZE_DWORD);
+
+    // Expected: CPL 3 with CS:EIP, SS:ESP and EFLAGS from the frame
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu_get_cpl(&cpu), 3);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_CS].selector, 0x2B);
+    TEST_ASSERT_EQ_U32(cpu.eip, 0x00002000);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_SS].selector, 0x43);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESP], 0x00007FF0);
+    TEST_ASSERT(cpu.eflags & EFLAGS_IF);
+    TEST_ASSERT(cpu.eflags & EFLAGS_CF);
+    fixture_destroy();
+}
+TEST_CASE(outer_iret16_pops_five_words) {
+    fixture_init(MEM_EXTENDED_BASE);
+    set_outer_iret_frame(&cpu, SIZE_WORD, 0x2000, 0x2B, 0x0203, 0x7FF0, 0x43);
+    cpu.eip = 0x00055555;
+
+    RaisedException exc = iret(SIZE_WORD);
+
+    // Expected
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu_get_cpl(&cpu), 3);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_CS].selector, 0x2B);
+    TEST_ASSERT_EQ_U32(cpu.eip, 0x00002000);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_SS].selector, 0x43);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESP], 0x00007FF0);
+    TEST_ASSERT(cpu.eflags & EFLAGS_IF);
+    fixture_destroy();
+}
+TEST_CASE(outer_iret_loads_ss_descriptor) {
+    fixture_init(MEM_EXTENDED_BASE);
+    set_outer_iret_frame(&cpu, SIZE_DWORD, 0x00002000, 0x2B, 0x00000002, 0x00007FF0, 0x43);
+    cpu.seg[SEG_SS].dpl = 0;
+
+    RaisedException exc = iret(SIZE_DWORD);
+
+    // Expected: cache from the ring 3 data descriptor, Accessed bit set in the GDT
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT(cpu.seg[SEG_SS].valid);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_SS].dpl, 3);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_SS].limit, 0xFFFF);
+    TEST_ASSERT(mem_read32(cpu.mem, 0x6044) & 0x00000100);
+    fixture_destroy();
+}
+TEST_CASE(outer_iret_nulls_ring0_data_registers) {
+    fixture_init(MEM_EXTENDED_BASE);
+    set_outer_iret_frame(&cpu, SIZE_DWORD, 0x00002000, 0x2B, 0x00000002, 0x00007FF0, 0x43);
+
+    // Initial values
+    set_cached_data(&cpu, SEG_DS, 0x10, 0);     // ring 0 data
+    set_cached_data(&cpu, SEG_ES, 0x43, 3);     // ring 3 data
+    set_cached_data(&cpu, SEG_FS, 0x10, 0);
+    set_cached_data(&cpu, SEG_GS, 0x43, 3);
+
+    RaisedException exc = iret(SIZE_DWORD);
+
+    // Expected
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT(!cpu.seg[SEG_DS].valid);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_DS].selector, 0);
+    TEST_ASSERT(cpu.seg[SEG_ES].valid);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_ES].selector, 0x43);
+    TEST_ASSERT(!cpu.seg[SEG_FS].valid);
+    TEST_ASSERT(cpu.seg[SEG_GS].valid);
+    fixture_destroy();
+}
+TEST_CASE(outer_iret_flag_mask_uses_cpl_before_return) {
+    fixture_init(MEM_EXTENDED_BASE);
+    set_outer_iret_frame(&cpu, SIZE_DWORD, 0x00002000, 0x2B, 0x00003202, 0x00007FF0, 0x43);   // IOPL=3, IF=1
+
+    RaisedException exc = iret(SIZE_DWORD);
+
+    // Expected: the handler ran at CPL 0, so IOPL and IF load
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(IOPL(cpu.eflags), 3);
+    TEST_ASSERT(cpu.eflags & EFLAGS_IF);
+    fixture_destroy();
+}
+TEST_CASE(outer_iret_to_conforming_segment_sets_cpl3) {
+    fixture_init(MEM_EXTENDED_BASE);
+    set_outer_iret_frame(&cpu, SIZE_DWORD, 0x00002000, 0x23, 0x00000002, 0x00007FF0, 0x43);   // conforming DPL=0
+
+    RaisedException exc = iret(SIZE_DWORD);
+
+    // Expected
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu_get_cpl(&cpu), 3);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_CS].selector, 0x23);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_SS].selector, 0x43);
+    fixture_destroy();
+}
+TEST_CASE(outer_iret_after_delivery_restores_ring3) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_ring3_idt(&cpu);
+    cpu.eflags = 0x00000302;        // IF and TF set
+    cpu.eip = 0x00001234;           // inside the ring 3 code limit
+    set_cached_data(&cpu, SEG_DS, 0x43, 3);
+
+    // Interrupt at CPL 3 through the 32-bit interrupt gate then return
+    RaisedException exc = deliver(0x20, EVENT_EXTERNAL_INTR);
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu_get_cpl(&cpu), 0);
+    exc = iret(SIZE_DWORD);
+
+    // Expected
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu_get_cpl(&cpu), 3);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_CS].selector, 0x2B);
+    TEST_ASSERT_EQ_U32(cpu.eip, 0x00001234);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_SS].selector, 0x43);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESP], 0x00007FF0);
+    TEST_ASSERT_EQ_U32(cpu.eflags, 0x00000302);
+    TEST_ASSERT(cpu.seg[SEG_DS].valid);
+    fixture_destroy();
+}
+TEST_CASE(outer_iret_after_16bit_gate_restores_ring3) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_ring3_idt(&cpu);
+    cpu.eip = 0x00001234;
+
+    RaisedException exc = deliver(0x22, EVENT_EXTERNAL_INTR);
+    TEST_ASSERT(!exc.raised);
+    exc = iret(SIZE_WORD);
+
+    // Expected
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu_get_cpl(&cpu), 3);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_CS].selector, 0x2B);
+    TEST_ASSERT_EQ_U32(cpu.eip, 0x00001234);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_SS].selector, 0x43);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESP], 0x00007FF0);
+    TEST_ASSERT_EQ_U32(cpu.eflags, 0x00000202);
+    fixture_destroy();
+}
+TEST_CASE(outer_iret_frame_outside_stack_raises_ss_0) {
+    fixture_init(MEM_EXTENDED_BASE);
+    u8 count_wrong = 0;
+
+    // SS limit is 0xFFFF: the frame needs 20 bytes from ESP
+    u32 esp[3] = {0xFFEC, 0xFFF0, 0xFFF4};
+    bool fits[3] = {true, false, false};
+    for(u8 i=0; i<3; i++) {
+        set_outer_iret_frame(&cpu, SIZE_DWORD, 0x00002000, 0x2B, 0x00000002, 0x00007FF0, 0x43);
+        cpu.gpr[REG_ESP] = esp[i];
+        mem_write32(cpu.mem, esp[i], 0x00002000);
+        mem_write32(cpu.mem, esp[i] + 4, 0x2B);
+        mem_write32(cpu.mem, esp[i] + 8, 0x00000002);
+        mem_write32(cpu.mem, esp[i] + 12, 0x00007FF0);
+        mem_write32(cpu.mem, esp[i] + 16, 0x43);
+        RaisedException exc = iret(SIZE_DWORD);
+        if(fits[i] && (exc.raised || cpu_get_cpl(&cpu) != 3)) count_wrong++;
+        if(!fits[i] && !is_fault(exc, EXC_SS, 0)) count_wrong++;
+        if(!fits[i] && (cpu_get_cpl(&cpu) != 0 || cpu.gpr[REG_ESP] != esp[i])) count_wrong++;
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    fixture_destroy();
+}
+TEST_CASE(outer_iret_null_ss_raises_gp_0) {
+    fixture_init(MEM_EXTENDED_BASE);
+    set_outer_iret_frame(&cpu, SIZE_DWORD, 0x00002000, 0x2B, 0x00000002, 0x00007FF0, 0x00);
+
+    RaisedException exc = iret(SIZE_DWORD);
+
+    // Expected
+    TEST_ASSERT(is_fault(exc, EXC_GP, 0));
+    TEST_ASSERT(ring0_untouched(&cpu, SIZE_DWORD));
+    fixture_destroy();
+}
+TEST_CASE(outer_iret_bad_ss_raises_gp_selector) {
+    fixture_init(MEM_EXTENDED_BASE);
+    u8 count_wrong = 0;
+
+    // RPL=0, ring 0 data, read-only data, code, outside the GDT
+    u16 ss[5] = {0x40, 0x13, 0x63, 0x2B, 0x6B};
+    for(u8 i=0; i<5; i++) {
+        set_outer_iret_frame(&cpu, SIZE_DWORD, 0x00002000, 0x2B, 0x00000002, 0x00007FF0, ss[i]);
+        RaisedException exc = iret(SIZE_DWORD);
+        if(!is_fault(exc, EXC_GP, ss[i] & 0xFFFC)) count_wrong++;
+        if(!ring0_untouched(&cpu, SIZE_DWORD)) count_wrong++;
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    fixture_destroy();
+}
+TEST_CASE(outer_iret_ss_not_present_raises_np_selector) {
+    fixture_init(MEM_EXTENDED_BASE);
+    set_outer_iret_frame(&cpu, SIZE_DWORD, 0x00002000, 0x2B, 0x00000002, 0x00007FF0, 0x5B);
+
+    RaisedException exc = iret(SIZE_DWORD);
+
+    // Expected
+    TEST_ASSERT(is_fault(exc, EXC_NP, 0x58));
+    TEST_ASSERT(ring0_untouched(&cpu, SIZE_DWORD));
+    fixture_destroy();
+}
+TEST_CASE(outer_iret_cs_dpl_must_equal_rpl) {
+    fixture_init(MEM_EXTENDED_BASE);
+    set_outer_iret_frame(&cpu, SIZE_DWORD, 0x00002000, 0x0B, 0x00000002, 0x00007FF0, 0x43);   // ring 0 code, RPL=3
+
+    RaisedException exc = iret(SIZE_DWORD);
+
+    // Expected
+    TEST_ASSERT(is_fault(exc, EXC_GP, 0x08));
+    TEST_ASSERT(ring0_untouched(&cpu, SIZE_DWORD));
+    fixture_destroy();
+}
+TEST_CASE(outer_iret_eip_beyond_cs_limit_raises_gp_0) {
+    fixture_init(MEM_EXTENDED_BASE);
+    set_outer_iret_frame(&cpu, SIZE_DWORD, 0x00010000, 0x2B, 0x00000002, 0x00007FF0, 0x43);   // limit=0xFFFF
+
+    RaisedException exc = iret(SIZE_DWORD);
+
+    // Expected
+    TEST_ASSERT(is_fault(exc, EXC_GP, 0));
+    TEST_ASSERT(ring0_untouched(&cpu, SIZE_DWORD));
+    fixture_destroy();
+}
+TEST_CASE(outer_iret_fault_keeps_data_registers) {
+    fixture_init(MEM_EXTENDED_BASE);
+    set_outer_iret_frame(&cpu, SIZE_DWORD, 0x00002000, 0x2B, 0x00000002, 0x00007FF0, 0x13);   // bad SS
+    set_cached_data(&cpu, SEG_DS, 0x10, 0);
+
+    RaisedException exc = iret(SIZE_DWORD);
+
+    // Expected: nothing is invalidated when the return fails
+    TEST_ASSERT(exc.raised);
+    TEST_ASSERT(cpu.seg[SEG_DS].valid);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_DS].selector, 0x10);
+    TEST_ASSERT_EQ_U32(cpu.eflags, 0x00000002);
+    fixture_destroy();
+}
 
 TEST_MAIN_BEGIN("interrupt")
 TEST_RUN(error_code_presence_matches_table_9_7);
@@ -1190,6 +1878,13 @@ TEST_RUN(frame_on_16bit_stack_wraps_sp);
 TEST_RUN(frame_changes_only_esp);
 TEST_RUN(frame_without_stack_room_raises_ss_0);
 TEST_RUN(frame_without_stack_room_pushes_nothing);
+TEST_RUN(inter_frame32_pushes_old_ss_esp_first);
+TEST_RUN(inter_frame32_error_code_is_on_top);
+TEST_RUN(inter_frame16_pushes_five_words);
+TEST_RUN(inter_frame16_error_code_is_one_word);
+TEST_RUN(inter_frame_old_stack_needs_the_flag);
+TEST_RUN(inter_frame_changes_only_esp);
+TEST_RUN(inter_frame_room_is_checked_on_new_stack);
 TEST_RUN(deliver_interrupt_gate32_enters_handler);
 TEST_RUN(deliver_frame_holds_interrupted_state);
 TEST_RUN(deliver_trap_gate_keeps_if);
@@ -1212,6 +1907,22 @@ TEST_RUN(deliver_offset_beyond_handler_limit_raises_gp_0);
 TEST_RUN(deliver_without_stack_room_raises_ss_0);
 TEST_RUN(deliver_conforming_handler_keeps_cpl);
 TEST_RUN(deliver_gate_selector_rpl_is_ignored);
+TEST_RUN(inner_deliver_enters_handler_on_ring0_stack);
+TEST_RUN(inner_deliver_frame_holds_ring3_state);
+TEST_RUN(inner_deliver_error_code_is_on_top);
+TEST_RUN(inner_deliver_trap_gate_keeps_if);
+TEST_RUN(inner_deliver_gate16_pushes_five_words);
+TEST_RUN(inner_deliver_sets_accessed_on_cs_and_ss);
+TEST_RUN(inner_deliver_software_int_needs_gate_dpl3);
+TEST_RUN(inner_deliver_stack_outside_tss_raises_ts);
+TEST_RUN(inner_deliver_null_ss0_raises_gp_ext);
+TEST_RUN(inner_deliver_bad_ss0_raises_ts_selector);
+TEST_RUN(inner_deliver_ss0_not_present_raises_ss);
+TEST_RUN(inner_deliver_offset_beyond_limit_raises_gp_0);
+TEST_RUN(inner_deliver_no_room_on_new_stack_raises_ss_0);
+TEST_RUN(inner_deliver_from_ring0_stays_on_same_stack);
+TEST_RUN(dispatch_bad_ss0_delivers_ts_on_ring3_stack);
+TEST_RUN(dispatch_no_room_on_ring0_stack_restores_ring3);
 TEST_RUN(dispatch_missing_gate_delivers_gp_with_idt_code);
 TEST_RUN(dispatch_fault_without_gp_gate_delivers_df);
 TEST_RUN(dispatch_empty_idt_shuts_down);
@@ -1234,4 +1945,19 @@ TEST_RUN(iret_cs_rpl_below_cpl_raises_gp_selector);
 TEST_RUN(iret_cs_dpl_mismatch_raises_gp_selector);
 TEST_RUN(iret_eip_beyond_cs_limit_raises_gp_0);
 TEST_RUN(iret_frame_outside_stack_raises_ss_0);
+TEST_RUN(outer_iret32_returns_to_ring3);
+TEST_RUN(outer_iret16_pops_five_words);
+TEST_RUN(outer_iret_loads_ss_descriptor);
+TEST_RUN(outer_iret_nulls_ring0_data_registers);
+TEST_RUN(outer_iret_flag_mask_uses_cpl_before_return);
+TEST_RUN(outer_iret_to_conforming_segment_sets_cpl3);
+TEST_RUN(outer_iret_after_delivery_restores_ring3);
+TEST_RUN(outer_iret_after_16bit_gate_restores_ring3);
+TEST_RUN(outer_iret_frame_outside_stack_raises_ss_0);
+TEST_RUN(outer_iret_null_ss_raises_gp_0);
+TEST_RUN(outer_iret_bad_ss_raises_gp_selector);
+TEST_RUN(outer_iret_ss_not_present_raises_np_selector);
+TEST_RUN(outer_iret_cs_dpl_must_equal_rpl);
+TEST_RUN(outer_iret_eip_beyond_cs_limit_raises_gp_0);
+TEST_RUN(outer_iret_fault_keeps_data_registers);
 TEST_MAIN_END()

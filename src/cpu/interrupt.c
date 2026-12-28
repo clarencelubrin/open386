@@ -154,6 +154,9 @@
 #include "cpu/cpu.h"
 #include "cpu/memaccess.h"
 #include "cpu/segment.h"
+#include "cpu/task.h"
+#include "cpu/protection.h"
+
 /* Raise exceptions for faults and aborts */
 O386_NORETURN void cpu_raise_exception(CPU *cpu, enum x86_exception vector, u32 error_code) {
     // If exc_jmp_valid is false, nothing is ready to catch the jump
@@ -288,27 +291,60 @@ void cpu_deliver_protected_mode(CPU *cpu, u8 vector, enum event_source source, b
 
     // Handle stack switch when not conforming and dpl < cpl
     bool conforming = desc_is_conforming_code(&desc);
-    if(!conforming && desc.dpl < cpl) {
-        O386_STUB_TODO(M2);
-        LOG(LOG_WARN, LOGC_INT, "cpu_deliver_protected_mode to a more privileged handler (stack switch) not implemented yet");
-        abort();
-    }
+    bool inner = (!conforming && desc.dpl < cpl);
 
     if(!conforming && desc.dpl > cpl) cpu_raise_exception(cpu, EXC_GP, sel_err);
+
+    u8 new_cpl = inner ? desc.dpl : cpl;
 
     // Target check
     bool is32 = IDT_GATE_IS_32BIT(gate.type);
     u8 opsize = is32 ? SIZE_DWORD : SIZE_WORD;
+
+    // New SS and ESP for switching privilege level down (dpl < cpl)
+    u16 new_ss; u32 new_esp; u32 ss_addr;
+    SegmentDescriptor ss_desc;
+
+    if(inner) {
+        // New stack for the handler's level
+        task_get_privileged_stack(cpu, new_cpl, &new_ss, &new_esp);
+        // Validate the new stack
+        ss_addr = prot_validate_inner_stack(cpu, new_ss, new_cpl, ext, EXC_GP, &ss_desc);
+    }
+
+    // Check the target offset then set as the new EIP
     u32 new_eip = cpu_check_target(cpu, opsize, gate.offset, desc.limit);   // #GP(0)
 
-    // still the old CS, EIP and EFLAGS at this point
-    cpu_push_interrupt_frame(cpu, is32, false, false, 0, 0, has_error_code, error_code);    // #SS(0)
+    if(inner) {
+        // Stack switch and frame
+        u16 old_ss = cpu->seg[SEG_SS].selector;
+        u32 old_esp = cpu_get_reg(cpu, REG_ESP, SIZE_DWORD);
 
-    // Commit
+        // Switch to the new stack, cpu_dispatch_event restores SS and ESP if the push faults
+        ss_desc.type |= DESC_TYPE_ACCESSED;
+        segment_cache_from_descriptor(&cpu->seg[SEG_SS], new_ss, &ss_desc);
+        cpu_set_reg(cpu, REG_ESP, SIZE_DWORD, new_esp);
+
+        cpu_push_interrupt_frame(cpu, is32, true, false, old_ss, old_esp, has_error_code, error_code);   // #SS(0)
+    }
+    // still the old CS, EIP and EFLAGS at this point
+    else {
+        cpu_push_interrupt_frame(cpu, is32, false, false, 0, 0, has_error_code, error_code);    // #SS(0)
+    }
+
+    // Commit the new state
+
+    // Set the new SS descriptor access bit and set the new cpl
+    if(inner) {
+        descriptor_set_accessed(cpu, ss_addr);
+        cpu_set_cpl(cpu, new_cpl);
+    }
+
+    // Set the new descriptor address bit and set the new dpl
     descriptor_set_accessed(cpu, desc_addr);
-    u32 new_sel = (gate.selector & 0xFFFC) | cpl;
+    u32 new_sel = (gate.selector & 0xFFFC) | new_cpl;
+    // Write the new selector to the CS segment register
     segment_cache_from_descriptor(&cpu->seg[SEG_CS], new_sel, &desc);
-    // CPL is unchanged on a same-level delivery
     cpu->eip = new_eip;
 
     // Clear IF flag if interrupt gate
@@ -436,25 +472,29 @@ void cpu_push_interrupt_frame(CPU *cpu, bool to_32bit_gate, bool privilege_chang
         LOG(LOG_WARN, LOGC_INT, "frame from V86 not implemented");
         abort();
     }
-    if(privilege_change) {
-        // later: push old_ss, then old_esp, at gate size, before everything else
-        LOG(LOG_WARN, LOGC_INT, "inter-level frame not implemented");
-        abort();
-    }
 
     // One width for every slot
     u8 size = to_32bit_gate ? SIZE_DWORD : SIZE_WORD;
+    // Stack room
+    u8 slots = 3;
+    if(privilege_change)
+        slots += 2;     // add slots for SS and ESP
+    if(has_error_code)
+        slots += 1;     // add slot for error code
 
-    // Stack room, 3 slots, or 4 with an error code
-    u8 slots = has_error_code ? 4 : 3;
+    // Room check on the current stack, every slot, one by one
     u32 mask  = cpu_stack_mask(cpu);
     u32 sp    = cpu_get_reg(cpu, REG_ESP, SIZE_DWORD) & mask;
     for(int i=1; i<=slots; i++) {
         u32 slot = (sp - i*size) & mask;
         cpu_check_access(cpu, SEG_SS, slot, size, ACCESS_WRITE);        // #SS(0) on failure
     }
-
     // Push the frame, the error code goes last so it sits on top
+    // Old stack pointer first, so it ends up deepest
+    if(privilege_change) {
+        cpu_push(cpu, old_ss, size);
+        cpu_push(cpu, old_esp, size);
+    }
     cpu_push(cpu, cpu_get_eflags(cpu), size);
     cpu_push(cpu, cpu->seg[SEG_CS].selector, size);     // upper half zero in a dword slot
     cpu_push(cpu, cpu->eip, size);
@@ -499,6 +539,7 @@ void cpu_iret(CPU *cpu, u8 opsize) {
                 cpu_check_access(cpu, SEG_SS, (sp + i*opsize) & mask, opsize, ACCESS_READ);   // #SS(0)
             
             // Peek the frame, nothing is popped yet
+            // TODO(M3): these stack reads are supervisor accesses under paging
             u32 new_eip = cpu_stack_peek(cpu, 0, opsize);
             u32 new_cs  = cpu_stack_peek(cpu, opsize, opsize) & 0xFFFF;
             u32 new_flags = cpu_stack_peek(cpu, opsize*2, opsize);
@@ -519,10 +560,22 @@ void cpu_iret(CPU *cpu, u8 opsize) {
 
             u8 rpl = SEL_RPL(new_cs);
             if(rpl < cpl) cpu_raise_exception(cpu, EXC_GP, sel_err);
-            if(rpl > cpl) {
-                O386_STUB_TODO(M2);
-                LOG(LOG_WARN, LOGC_CPU, "IRET to outer level not implemented");
-                abort();
+            
+            bool outer = (rpl > cpl);
+            u8 new_cpl = rpl;
+
+            // For switching privilege level to lesser privileged level
+            u32 new_esp; u16 new_ss;
+
+            if(outer) {
+                // Two extra blocks must be inside the stack
+                // Check access for slots 3 and 4
+                cpu_check_access(cpu, SEG_SS, (sp + opsize*3) & mask, opsize, ACCESS_READ);   // #SS(0)
+                cpu_check_access(cpu, SEG_SS, (sp + opsize*4) & mask, opsize, ACCESS_READ);   // #SS(0)
+
+                // Peek the frame, nothing is popped yet
+                new_esp = cpu_stack_peek(cpu, opsize*3, opsize);
+                new_ss  = cpu_stack_peek(cpu, opsize*4, opsize) & 0xFFFF;
             }
 
             // Fetch and parse the descriptor based on the selector new_cs
@@ -545,6 +598,13 @@ void cpu_iret(CPU *cpu, u8 opsize) {
             // Descriptor must be present
             if(!desc.present)        cpu_raise_exception(cpu, EXC_NP, sel_err);
             
+            // Return SS for switching to lesser privilege level
+            u32 ss_addr;
+            SegmentDescriptor ss_desc;
+            if(outer) {
+                ss_addr = prot_validate_outer_stack(cpu, new_ss, new_cpl, &ss_desc);
+            }
+
             // Return address inside the new CS
             new_eip = cpu_check_target(cpu, opsize, new_eip, desc.limit);
 
@@ -556,10 +616,29 @@ void cpu_iret(CPU *cpu, u8 opsize) {
                 mask_flags |= EFLAGS_RF;
             
             // Commit
-            cpu_stack_adjust(cpu, opsize * 3);
+            if(outer) {
+                // Load the new stack instead of releasing three slots
+                // if switching to lesser privilege level
+                descriptor_set_accessed(cpu, ss_addr);
+                ss_desc.type |= DESC_TYPE_ACCESSED;
+                segment_cache_from_descriptor(&cpu->seg[SEG_SS], new_ss, &ss_desc);
+                // Write the new SS depending on the b-bit (b=1 indicates 32-bit; b=0 16-bits)
+                cpu_set_reg(cpu, REG_ESP, (ss_desc.db) ? SIZE_DWORD : SIZE_WORD, new_esp);
+            }
+            else {
+                // Release three slots
+                cpu_stack_adjust(cpu, opsize * 3);
+            }
+
             segment_cache_from_descriptor(&cpu->seg[SEG_CS], new_cs, &desc);
             cpu->eip = new_eip;
             cpu_set_eflags(cpu, new_flags, mask_flags);
+            cpu_set_cpl(cpu, new_cpl);
+
+            if(outer) {
+                segment_invalidate_for_cpl(cpu, new_cpl);
+            }
+
             cpu->nmi_masked = false;
 
             break;

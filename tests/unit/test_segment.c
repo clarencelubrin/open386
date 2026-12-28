@@ -159,6 +159,29 @@ static void tr_load_wrapper(CPU *cpu, void *_args) {
     u16 *selector = (u16*) _args;
     tr_load(cpu, *selector);
 }
+/* put a loaded code or data segment in the cache of one segment register */
+static void set_cached_segment(CPU *cpu, u8 reg, u16 selector, u8 type, u8 dpl) {
+    cpu->seg[reg].selector = selector;
+    cpu->seg[reg].base = 0;
+    cpu->seg[reg].limit = 0xFFFF;
+    cpu->seg[reg].type = type;
+    cpu->seg[reg].s = true;
+    cpu->seg[reg].dpl = dpl;
+    cpu->seg[reg].present = true;
+    cpu->seg[reg].valid = true;
+}
+/* arguments of cpu_check_access */
+typedef struct {
+    u8 seg;
+    u32 offset;
+    u8 size;
+    u8 access;
+} SegAccessArgs;
+/* wrapper function for cpu_check_access used for exception_wrapper func arg */
+static void segment_access_wrapper(CPU *cpu, void *_args) {
+    SegAccessArgs *args = (SegAccessArgs*) _args;
+    cpu_check_access(cpu, args->seg, args->offset, args->size, args->access);
+}
 TEST_CASE(descriptor_parse_base_fragments_and_limit_granularity) {
     // hi: base 31..24 = 0x9A, flags = 0101, limit 19..16 = 0x3, access = 0xB2, base 23..16 = 0xBC
     // lo: base 15..0 = 0x5678, limit 15..0 = 0x1234
@@ -1690,6 +1713,181 @@ TEST_CASE(tr_load_keeps_ldtr_and_segment_registers) {
     TEST_ASSERT_EQ_U32(cpu.cr[CREG_CR0], prev_cr0);
     fixture_destroy();
 }
+TEST_CASE(invalidate_nulls_ring0_data_on_return_to_ring3) {
+    fixture_init(MEM_EXTENDED_BASE);
+    u8 count_wrong = 0;
+    cpu_set_mode(&cpu, CPU_MODE_PROTECTED);
+
+    // Initial values: the four data registers hold ring 0 data
+    u8 reg[4] = {SEG_DS, SEG_ES, SEG_FS, SEG_GS};
+    for(u8 i=0; i<4; i++) set_cached_segment(&cpu, reg[i], 0x10, 0x3, 0);
+
+    segment_invalidate_for_cpl(&cpu, 3);
+
+    // Expected
+    for(u8 i=0; i<4; i++) {
+        if(cpu.seg[reg[i]].valid) count_wrong++;
+        if(cpu.seg[reg[i]].selector != 0) count_wrong++;
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    fixture_destroy();
+}
+TEST_CASE(invalidate_keeps_ring3_data) {
+    fixture_init(MEM_EXTENDED_BASE);
+    u8 count_wrong = 0;
+    cpu_set_mode(&cpu, CPU_MODE_PROTECTED);
+
+    // Initial values
+    u8 reg[4] = {SEG_DS, SEG_ES, SEG_FS, SEG_GS};
+    for(u8 i=0; i<4; i++) set_cached_segment(&cpu, reg[i], 0x23, 0x3, 3);
+
+    segment_invalidate_for_cpl(&cpu, 3);
+
+    // Expected
+    for(u8 i=0; i<4; i++) {
+        if(!cpu.seg[reg[i]].valid) count_wrong++;
+        if(cpu.seg[reg[i]].selector != 0x23) count_wrong++;
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    fixture_destroy();
+}
+TEST_CASE(invalidate_decides_each_register_alone) {
+    fixture_init(MEM_EXTENDED_BASE);
+    cpu_set_mode(&cpu, CPU_MODE_PROTECTED);
+
+    // Initial values
+    set_cached_segment(&cpu, SEG_DS, 0x10, 0x3, 0);     // ring 0 data
+    set_cached_segment(&cpu, SEG_ES, 0x23, 0x3, 3);     // ring 3 data
+    set_cached_segment(&cpu, SEG_FS, 0x10, 0x1, 0);     // ring 0 read-only data
+    set_cached_segment(&cpu, SEG_GS, 0x23, 0x1, 3);     // ring 3 read-only data
+
+    segment_invalidate_for_cpl(&cpu, 3);
+
+    // Expected
+    TEST_ASSERT(!cpu.seg[SEG_DS].valid);
+    TEST_ASSERT(cpu.seg[SEG_ES].valid);
+    TEST_ASSERT(!cpu.seg[SEG_FS].valid);
+    TEST_ASSERT(cpu.seg[SEG_GS].valid);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_DS].selector, 0);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_ES].selector, 0x23);
+    fixture_destroy();
+}
+TEST_CASE(invalidate_nulls_ring0_nonconforming_code) {
+    fixture_init(MEM_EXTENDED_BASE);
+    cpu_set_mode(&cpu, CPU_MODE_PROTECTED);
+
+    // Initial values
+    set_cached_segment(&cpu, SEG_DS, 0x08, 0xB, 0);     // ring 0 readable code
+    set_cached_segment(&cpu, SEG_ES, 0x2B, 0xB, 3);     // ring 3 readable code
+
+    segment_invalidate_for_cpl(&cpu, 3);
+
+    // Expected
+    TEST_ASSERT(!cpu.seg[SEG_DS].valid);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_DS].selector, 0);
+    TEST_ASSERT(cpu.seg[SEG_ES].valid);
+    fixture_destroy();
+}
+TEST_CASE(invalidate_keeps_conforming_code_of_any_dpl) {
+    fixture_init(MEM_EXTENDED_BASE);
+    u8 count_wrong = 0;
+    cpu_set_mode(&cpu, CPU_MODE_PROTECTED);
+
+    for(u8 dpl=0; dpl<4; dpl++) {
+        // Initial values: readable conforming code, with and without the accessed bit
+        set_cached_segment(&cpu, SEG_DS, 0x18, 0xE, dpl);
+        set_cached_segment(&cpu, SEG_GS, 0x18, 0xF, dpl);
+        segment_invalidate_for_cpl(&cpu, 3);
+        if(!cpu.seg[SEG_DS].valid || cpu.seg[SEG_DS].selector != 0x18) count_wrong++;
+        if(!cpu.seg[SEG_GS].valid || cpu.seg[SEG_GS].selector != 0x18) count_wrong++;
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    fixture_destroy();
+}
+TEST_CASE(invalidate_expand_down_data_is_not_conforming) {
+    fixture_init(MEM_EXTENDED_BASE);
+    cpu_set_mode(&cpu, CPU_MODE_PROTECTED);
+
+    // Initial values: type bit 2 of a data segment means expand-down
+    set_cached_segment(&cpu, SEG_DS, 0x10, 0x7, 0);
+
+    segment_invalidate_for_cpl(&cpu, 3);
+
+    // Expected
+    TEST_ASSERT(!cpu.seg[SEG_DS].valid);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_DS].selector, 0);
+    fixture_destroy();
+}
+TEST_CASE(invalidate_follows_dpl_against_new_cpl) {
+    fixture_init(MEM_EXTENDED_BASE);
+    u8 count_wrong = 0;
+    cpu_set_mode(&cpu, CPU_MODE_PROTECTED);
+
+    // Expected: kept only when DPL >= new CPL
+    for(u8 new_cpl=0; new_cpl<4; new_cpl++) {
+        for(u8 dpl=0; dpl<4; dpl++) {
+            set_cached_segment(&cpu, SEG_DS, 0x10, 0x3, dpl);
+            segment_invalidate_for_cpl(&cpu, new_cpl);
+            bool kept = dpl >= new_cpl;
+            if(cpu.seg[SEG_DS].valid != kept) count_wrong++;
+            if(kept && cpu.seg[SEG_DS].selector != 0x10) count_wrong++;
+            if(!kept && cpu.seg[SEG_DS].selector != 0) count_wrong++;
+        }
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    fixture_destroy();
+}
+TEST_CASE(invalidate_leaves_null_registers_alone) {
+    fixture_init(MEM_EXTENDED_BASE);
+    cpu_set_mode(&cpu, CPU_MODE_PROTECTED);
+
+    // Initial values: a null selector with RPL bits, loaded earlier
+    set_cached_segment(&cpu, SEG_DS, 0x0003, 0x3, 0);
+    cpu.seg[SEG_DS].valid = false;
+
+    segment_invalidate_for_cpl(&cpu, 3);
+
+    // Expected
+    TEST_ASSERT(!cpu.seg[SEG_DS].valid);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_DS].selector, 0x0003);
+    fixture_destroy();
+}
+TEST_CASE(invalidate_never_touches_cs_and_ss) {
+    fixture_init(MEM_EXTENDED_BASE);
+    cpu_set_mode(&cpu, CPU_MODE_PROTECTED);
+
+    // Initial values: both would fail the rule
+    set_cached_segment(&cpu, SEG_CS, 0x08, 0xB, 0);
+    set_cached_segment(&cpu, SEG_SS, 0x10, 0x3, 0);
+
+    segment_invalidate_for_cpl(&cpu, 3);
+
+    // Expected
+    TEST_ASSERT(cpu.seg[SEG_CS].valid);
+    TEST_ASSERT(cpu.seg[SEG_SS].valid);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_CS].selector, 0x08);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_SS].selector, 0x10);
+    fixture_destroy();
+}
+TEST_CASE(invalidated_register_faults_on_access) {
+    fixture_init(MEM_EXTENDED_BASE);
+    SegAccessArgs args = {.seg=SEG_DS, .offset=0x0100, .size=SIZE_BYTE, .access=ACCESS_READ};
+    cpu_set_mode(&cpu, CPU_MODE_PROTECTED);
+    set_cached_segment(&cpu, SEG_DS, 0x10, 0x3, 0);
+
+    // The access works before the return
+    RaisedException exc = exception_wrapper(segment_access_wrapper, (void *) &args);
+    TEST_ASSERT(!exc.raised);
+
+    segment_invalidate_for_cpl(&cpu, 3);
+    exc = exception_wrapper(segment_access_wrapper, (void *) &args);
+
+    // Expected
+    TEST_ASSERT(exc.raised);
+    TEST_ASSERT_EQ_U32(exc.vector, EXC_GP);
+    TEST_ASSERT_EQ_U32(exc.error_code, 0);
+    fixture_destroy();
+}
 
 TEST_MAIN_BEGIN("segment")
 TEST_RUN(descriptor_parse_base_fragments_and_limit_granularity);
@@ -1760,4 +1958,14 @@ TEST_RUN(tr_load_not_present_raises_np_selector);
 TEST_RUN(tr_load_error_code_drops_rpl_bits);
 TEST_RUN(tr_load_fault_keeps_old_tr);
 TEST_RUN(tr_load_keeps_ldtr_and_segment_registers);
+TEST_RUN(invalidate_nulls_ring0_data_on_return_to_ring3);
+TEST_RUN(invalidate_keeps_ring3_data);
+TEST_RUN(invalidate_decides_each_register_alone);
+TEST_RUN(invalidate_nulls_ring0_nonconforming_code);
+TEST_RUN(invalidate_keeps_conforming_code_of_any_dpl);
+TEST_RUN(invalidate_expand_down_data_is_not_conforming);
+TEST_RUN(invalidate_follows_dpl_against_new_cpl);
+TEST_RUN(invalidate_leaves_null_registers_alone);
+TEST_RUN(invalidate_never_touches_cs_and_ss);
+TEST_RUN(invalidated_register_faults_on_access);
 TEST_MAIN_END()
