@@ -328,8 +328,34 @@ void segment_load_real_mode(CPU *cpu, enum x86_sreg reg, u16 selector) {
 void segment_cache_init_real_mode(SegCache *cache, u16 selector) {
     O386_STUB_TODO(M1);
 }
+/* Invalidates data segments and non-conforming code segments with DPL < new CPL */
 void segment_invalidate_for_cpl(CPU *cpu, u8 new_cpl) {
-    O386_STUB_TODO(M2);
+    // Check DS, ES, FS, and GS if it still holds segment the kernel loaded
+    // when switching to lesser privilege level. This may hand ring 3 programs
+    // access to ring 0 data.
+    const u8 segs[4] = { SEG_ES, SEG_FS, SEG_GS, SEG_DS }; // SEGSS!!!
+
+    // Register is kept if either a conforming segment, or it is a data
+    // or non-conforming code segment with DPL >= new CPL
+    for(int i=0; i<4; i++) {
+        SegCache *cache = &cpu->seg[segs[i]];
+
+        // If already unusable, nothing to protect
+        if(!cache->valid) continue;
+
+        // Conforming code is accessible from every level
+        bool is_code = cache->s && (cache->type & 0x8);
+        bool is_conforming = is_code && (cache->type & 0x4);
+
+        if(is_conforming) continue;
+
+        // Data or non-conforming code
+        // Must be at least as unprivilege as the new level
+        if(cache->dpl < new_cpl) {
+            cache->selector = 0;
+            cache->valid = false;
+        }
+    }
 }
 /* Load LDT register */
 void ldtr_load(CPU *cpu, u16 selector) {
