@@ -154,6 +154,9 @@
 #include "cpu/cpu.h"
 #include "cpu/memaccess.h"
 #include "cpu/segment.h"
+#include "cpu/task.h"
+#include "cpu/protection.h"
+
 /* Raise exceptions for faults and aborts */
 O386_NORETURN void cpu_raise_exception(CPU *cpu, enum x86_exception vector, u32 error_code) {
     // If exc_jmp_valid is false, nothing is ready to catch the jump
@@ -288,27 +291,60 @@ void cpu_deliver_protected_mode(CPU *cpu, u8 vector, enum event_source source, b
 
     // Handle stack switch when not conforming and dpl < cpl
     bool conforming = desc_is_conforming_code(&desc);
-    if(!conforming && desc.dpl < cpl) {
-        O386_STUB_TODO(M2);
-        LOG(LOG_WARN, LOGC_INT, "cpu_deliver_protected_mode to a more privileged handler (stack switch) not implemented yet");
-        abort();
-    }
+    bool inner = (!conforming && desc.dpl < cpl);
 
     if(!conforming && desc.dpl > cpl) cpu_raise_exception(cpu, EXC_GP, sel_err);
+
+    u8 new_cpl = inner ? desc.dpl : cpl;
 
     // Target check
     bool is32 = IDT_GATE_IS_32BIT(gate.type);
     u8 opsize = is32 ? SIZE_DWORD : SIZE_WORD;
+
+    // New SS and ESP for switching privilege level down (dpl < cpl)
+    u16 new_ss; u32 new_esp; u32 ss_addr;
+    SegmentDescriptor ss_desc;
+
+    if(inner) {
+        // New stack for the handler's level
+        task_get_privileged_stack(cpu, new_cpl, &new_ss, &new_esp);
+        // Validate the new stack
+        ss_addr = prot_validate_inner_stack(cpu, new_ss, new_cpl, ext, EXC_GP, &ss_desc);
+    }
+
+    // Check the target offset then set as the new EIP
     u32 new_eip = cpu_check_target(cpu, opsize, gate.offset, desc.limit);   // #GP(0)
 
-    // still the old CS, EIP and EFLAGS at this point
-    cpu_push_interrupt_frame(cpu, is32, false, false, 0, 0, has_error_code, error_code);    // #SS(0)
+    if(inner) {
+        // Stack switch and frame
+        u16 old_ss = cpu->seg[SEG_SS].selector;
+        u32 old_esp = cpu_get_reg(cpu, REG_ESP, SIZE_DWORD);
 
-    // Commit
+        // Switch to the new stack, cpu_dispatch_event restores SS and ESP if the push faults
+        ss_desc.type |= DESC_TYPE_ACCESSED;
+        segment_cache_from_descriptor(&cpu->seg[SEG_SS], new_ss, &ss_desc);
+        cpu_set_reg(cpu, REG_ESP, SIZE_DWORD, new_esp);
+
+        cpu_push_interrupt_frame(cpu, is32, true, false, old_ss, old_esp, has_error_code, error_code);   // #SS(0)
+    }
+    // still the old CS, EIP and EFLAGS at this point
+    else {
+        cpu_push_interrupt_frame(cpu, is32, false, false, 0, 0, has_error_code, error_code);    // #SS(0)
+    }
+
+    // Commit the new state
+
+    // Set the new SS descriptor access bit and set the new cpl
+    if(inner) {
+        descriptor_set_accessed(cpu, ss_addr);
+        cpu_set_cpl(cpu, new_cpl);
+    }
+
+    // Set the new descriptor address bit and set the new dpl
     descriptor_set_accessed(cpu, desc_addr);
-    u32 new_sel = (gate.selector & 0xFFFC) | cpl;
+    u32 new_sel = (gate.selector & 0xFFFC) | new_cpl;
+    // Write the new selector to the CS segment register
     segment_cache_from_descriptor(&cpu->seg[SEG_CS], new_sel, &desc);
-    // CPL is unchanged on a same-level delivery
     cpu->eip = new_eip;
 
     // Clear IF flag if interrupt gate
