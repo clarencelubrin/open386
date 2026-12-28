@@ -436,25 +436,29 @@ void cpu_push_interrupt_frame(CPU *cpu, bool to_32bit_gate, bool privilege_chang
         LOG(LOG_WARN, LOGC_INT, "frame from V86 not implemented");
         abort();
     }
-    if(privilege_change) {
-        // later: push old_ss, then old_esp, at gate size, before everything else
-        LOG(LOG_WARN, LOGC_INT, "inter-level frame not implemented");
-        abort();
-    }
 
     // One width for every slot
     u8 size = to_32bit_gate ? SIZE_DWORD : SIZE_WORD;
+    // Stack room
+    u8 slots = 3;
+    if(privilege_change)
+        slots += 2;     // add slots for SS and ESP
+    if(has_error_code)
+        slots += 1;     // add slot for error code
 
-    // Stack room, 3 slots, or 4 with an error code
-    u8 slots = has_error_code ? 4 : 3;
+    // Room check on the current stack, every slot, one by one
     u32 mask  = cpu_stack_mask(cpu);
     u32 sp    = cpu_get_reg(cpu, REG_ESP, SIZE_DWORD) & mask;
     for(int i=1; i<=slots; i++) {
         u32 slot = (sp - i*size) & mask;
         cpu_check_access(cpu, SEG_SS, slot, size, ACCESS_WRITE);        // #SS(0) on failure
     }
-
     // Push the frame, the error code goes last so it sits on top
+    // Old stack pointer first, so it ends up deepest
+    if(privilege_change) {
+        cpu_push(cpu, old_ss, size);
+        cpu_push(cpu, old_esp, size);
+    }
     cpu_push(cpu, cpu_get_eflags(cpu), size);
     cpu_push(cpu, cpu->seg[SEG_CS].selector, size);     // upper half zero in a dword slot
     cpu_push(cpu, cpu->eip, size);
