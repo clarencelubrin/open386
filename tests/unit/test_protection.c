@@ -166,6 +166,61 @@ static void load_stack_gdt(CPU *cpu) {
 static bool is_fault(RaisedException exc, u8 vector, u32 error_code) {
     return exc.raised && exc.vector == vector && exc.error_code == error_code;
 }
+/* load_stack_gdt followed by the call gates at 0x100 and up, TR holds SS0:ESP0 = 0x10:0x6000 */
+static void load_gate_gdt(CPU *cpu) {
+    load_stack_gdt(cpu);
+    cpu->gdtr.limit = 0x15F;
+    for(u32 i=0x60; i<0x160; i++) mem_write8(cpu->mem, cpu->gdtr.base + i, 0x00);
+    write_table_entry(cpu, cpu->gdtr.base, 0x100, 0x0000EC02, 0x00083000);  // 32-bit gate DPL=3 to 0x08:0x3000, 2 params
+    write_table_entry(cpu, cpu->gdtr.base, 0x108, 0x00008C00, 0x00083000);  // 32-bit gate DPL=0 to 0x08:0x3000
+    write_table_entry(cpu, cpu->gdtr.base, 0x110, 0x0000E402, 0x00083000);  // 16-bit gate DPL=3 to 0x08:0x3000, 2 params
+    write_table_entry(cpu, cpu->gdtr.base, 0x118, 0x00006C00, 0x00083000);  // gate not present
+    write_table_entry(cpu, cpu->gdtr.base, 0x120, 0x0000EC00, 0x00003000);  // target is the null selector
+    write_table_entry(cpu, cpu->gdtr.base, 0x128, 0x0000EC00, 0x00103000);  // target is a data segment
+    write_table_entry(cpu, cpu->gdtr.base, 0x130, 0x0000EC00, 0x00383000);  // target code is not present
+    write_table_entry(cpu, cpu->gdtr.base, 0x138, 0x0000EC00, 0x00283000);  // target is code DPL=3
+    write_table_entry(cpu, cpu->gdtr.base, 0x140, 0x0000EC00, 0x00183000);  // target is conforming code DPL=0
+    write_table_entry(cpu, cpu->gdtr.base, 0x148, 0x0000CC00, 0x00083000);  // 32-bit gate DPL=2 to 0x08:0x3000
+    write_table_entry(cpu, cpu->gdtr.base, 0x150, 0x0000EC00, 0x01003000);  // target is another gate
+    write_table_entry(cpu, cpu->gdtr.base, 0x158, 0x0001EC00, 0x00180000);  // offset 0x10000 beyond limit 0xFFFF
+    // Task register
+    cpu->tr.selector = 0x60;
+    cpu->tr.base = 0x7000;
+    cpu->tr.limit = 0x67;
+    cpu->tr.type = DESC_SYS_TSS32_BUSY;
+    cpu->tr.valid = true;
+    mem_write32(cpu->mem, 0x7000 + 4, 0x00006000);      // ESP0
+    mem_write32(cpu->mem, 0x7000 + 8, 0x00000010);      // SS0
+    for(u32 i=0; i<0x40; i++) mem_write8(cpu->mem, 0x5FC0 + i, 0xCC);
+}
+/* caller at this CPL in a flat 32-bit stack at ESP=0x4FF8 with two dwords on it, CS:EIP = code:0x1234 */
+static void set_gate_caller(CPU *cpu, u8 cpl) {
+    cpu_set_cpl(cpu, cpl);
+    cpu->seg[SEG_CS].selector = (cpl == 3) ? 0x2B : 0x08;
+    cpu->seg[SEG_SS].selector = (cpl == 3) ? 0x4B : 0x10;
+    cpu->seg[SEG_SS].s = true;
+    cpu->seg[SEG_SS].valid = true;
+    set_stack(cpu, true, 0x4FF8);
+    for(u32 i=0; i<0x40; i++) mem_write8(cpu->mem, 0x4FC0 + i, 0xCC);
+    mem_write32(cpu->mem, 0x4FF8, 0x11111111);          // top of stack: last pushed parameter
+    mem_write32(cpu->mem, 0x4FFC, 0x22222222);
+    cpu->eip = 0x1234;
+}
+/* far CALL to this selector, the offset of the instruction is 0xDEAD */
+static RaisedException call_gate(u16 selector) {
+    FarCallArgs args = {.selector=selector, .offset=0xDEAD, .opsize=SIZE_DWORD};
+    return exception_wrapper(prot_far_call_wrapper, (void *) &args);
+}
+/* far JMP to this selector, the offset of the instruction is 0xDEAD */
+static RaisedException jmp_gate(u16 selector) {
+    FarJumpArgs args = {.selector=selector, .offset=0xDEAD, .opsize=SIZE_DWORD};
+    return exception_wrapper(prot_far_jump_wrapper, (void *) &args);
+}
+/* true when the caller of set_gate_caller has not moved */
+static bool caller_untouched(CPU *cpu, u8 cpl) {
+    return cpu_get_cpl(cpu) == cpl && cpu->seg[SEG_CS].selector == ((cpl == 3) ? 0x2B : 0x08) &&
+           cpu->seg[SEG_SS].selector == ((cpl == 3) ? 0x4B : 0x10) && cpu->gpr[REG_ESP] == 0x4FF8 && cpu->eip == 0x1234;
+}
 TEST_CASE(far_jump_loads_cs_and_eip) {
     fixture_init(MEM_EXTENDED_BASE);
     FarJumpArgs args;
@@ -2168,6 +2223,326 @@ TEST_CASE(inner_stack_type_is_checked_before_present) {
     TEST_ASSERT(is_fault(exc, EXC_TS, 0x38));
     fixture_destroy();
 }
+TEST_CASE(call_gate_inward_enters_ring0_on_new_stack) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_gate_gdt(&cpu);
+    set_gate_caller(&cpu, 3);
+
+    RaisedException exc = call_gate(0x103);
+
+    // Expected: target comes from the gate, the offset of the instruction is ignored
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu_get_cpl(&cpu), 0);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_CS].selector, 0x08);
+    TEST_ASSERT_EQ_U32(cpu.eip, 0x3000);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_SS].selector, 0x10);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESP], 0x5FE8);
+    fixture_destroy();
+}
+TEST_CASE(call_gate_inward_frame_layout) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_gate_gdt(&cpu);
+    set_gate_caller(&cpu, 3);
+
+    RaisedException exc = call_gate(0x103);
+
+    // Expected: old stack pointer, the two parameters in the same order, return address
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x5FFC), 0x0000004B);    // old SS
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x5FF8), 0x00004FF8);    // old ESP
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x5FF4), 0x22222222);    // second parameter
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x5FF0), 0x11111111);    // first parameter
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x5FEC), 0x0000002B);    // old CS
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x5FE8), 0x00001234);    // old EIP
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x5FE4), 0xCCCCCCCC);    // nothing below
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x4FF4), 0xCCCCCCCC);    // old stack untouched
+    fixture_destroy();
+}
+TEST_CASE(call_gate_inward_sets_accessed_bits) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_gate_gdt(&cpu);
+    set_gate_caller(&cpu, 3);
+
+    RaisedException exc = call_gate(0x103);
+
+    // Expected
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT(mem_read32(cpu.mem, 0x8E84 + 0x08 + 4) & 0x00000100);   // 0x08 code
+    TEST_ASSERT(mem_read32(cpu.mem, 0x8E84 + 0x10 + 4) & 0x00000100);   // 0x10 data
+    TEST_ASSERT(cpu.seg[SEG_SS].valid);
+    fixture_destroy();
+}
+TEST_CASE(call_gate16_inward_pushes_words) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_gate_gdt(&cpu);
+    set_gate_caller(&cpu, 3);
+    mem_write16(cpu.mem, 0x4FF8, 0x1111);
+    mem_write16(cpu.mem, 0x4FFA, 0x2222);
+
+    RaisedException exc = call_gate(0x113);
+
+    // Expected: six words
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu_get_cpl(&cpu), 0);
+    TEST_ASSERT_EQ_U32(cpu.eip, 0x3000);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESP], 0x5FF4);
+    TEST_ASSERT_EQ_U32(mem_read16(cpu.mem, 0x5FFE), 0x004B);        // old SS
+    TEST_ASSERT_EQ_U32(mem_read16(cpu.mem, 0x5FFC), 0x4FF8);        // old SP
+    TEST_ASSERT_EQ_U32(mem_read16(cpu.mem, 0x5FFA), 0x2222);        // second parameter
+    TEST_ASSERT_EQ_U32(mem_read16(cpu.mem, 0x5FF8), 0x1111);        // first parameter
+    TEST_ASSERT_EQ_U32(mem_read16(cpu.mem, 0x5FF6), 0x002B);        // old CS
+    TEST_ASSERT_EQ_U32(mem_read16(cpu.mem, 0x5FF4), 0x1234);        // old IP
+    fixture_destroy();
+}
+TEST_CASE(call_gate_without_parameters_pushes_four_slots) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_gate_gdt(&cpu);
+    set_gate_caller(&cpu, 3);
+    write_table_entry(&cpu, cpu.gdtr.base, 0x100, 0x0000EC00, 0x00083000);  // count=0
+
+    RaisedException exc = call_gate(0x103);
+
+    // Expected
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESP], 0x5FF0);
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x5FF8), 0x00004FF8);    // old ESP
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x5FF4), 0x0000002B);    // old CS
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x5FF0), 0x00001234);    // old EIP
+    fixture_destroy();
+}
+TEST_CASE(call_gate_same_level_pushes_return_address) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_gate_gdt(&cpu);
+    set_gate_caller(&cpu, 0);
+
+    RaisedException exc = call_gate(0x108);
+
+    // Expected: no stack switch, no parameter copy
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu_get_cpl(&cpu), 0);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_CS].selector, 0x08);
+    TEST_ASSERT_EQ_U32(cpu.eip, 0x3000);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_SS].selector, 0x10);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESP], 0x4FF0);
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x4FF4), 0x00000008);    // old CS
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x4FF0), 0x00001234);    // old EIP
+    fixture_destroy();
+}
+TEST_CASE(call_gate_to_conforming_code_keeps_cpl_and_stack) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_gate_gdt(&cpu);
+    set_gate_caller(&cpu, 3);
+
+    RaisedException exc = call_gate(0x143);
+
+    // Expected: CS gets RPL=3
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu_get_cpl(&cpu), 3);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_CS].selector, 0x1B);
+    TEST_ASSERT_EQ_U32(cpu.eip, 0x3000);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_SS].selector, 0x4B);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESP], 0x4FF0);
+    fixture_destroy();
+}
+TEST_CASE(jmp_gate_same_level_loads_target_without_stack) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_gate_gdt(&cpu);
+    set_gate_caller(&cpu, 0);
+
+    RaisedException exc = jmp_gate(0x108);
+
+    // Expected
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_CS].selector, 0x08);
+    TEST_ASSERT_EQ_U32(cpu.eip, 0x3000);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESP], 0x4FF8);
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x4FF4), 0xCCCCCCCC);
+    fixture_destroy();
+}
+TEST_CASE(jmp_gate_cannot_go_inward) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_gate_gdt(&cpu);
+    set_gate_caller(&cpu, 3);
+
+    RaisedException exc = jmp_gate(0x103);
+
+    // Expected: the target is ring 0 non-conforming code
+    TEST_ASSERT(is_fault(exc, EXC_GP, 0x08));
+    TEST_ASSERT(caller_untouched(&cpu, 3));
+
+    // A conforming target is fine
+    exc = jmp_gate(0x143);
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu_get_cpl(&cpu), 3);
+    TEST_ASSERT_EQ_U32(cpu.seg[SEG_CS].selector, 0x1B);
+    fixture_destroy();
+}
+TEST_CASE(call_gate_dpl_below_cpl_raises_gp_gate) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_gate_gdt(&cpu);
+    set_gate_caller(&cpu, 3);
+
+    RaisedException exc = call_gate(0x10B);     // gate DPL=0
+
+    // Expected
+    TEST_ASSERT(is_fault(exc, EXC_GP, 0x108));
+    TEST_ASSERT(caller_untouched(&cpu, 3));
+    fixture_destroy();
+}
+TEST_CASE(call_gate_dpl_below_rpl_raises_gp_gate) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_gate_gdt(&cpu);
+    set_gate_caller(&cpu, 0);
+
+    RaisedException exc = call_gate(0x14B);     // gate DPL=2, selector RPL=3
+
+    // Expected
+    TEST_ASSERT(is_fault(exc, EXC_GP, 0x148));
+    exc = call_gate(0x14A);                     // RPL=2
+    TEST_ASSERT(!exc.raised);
+    fixture_destroy();
+}
+TEST_CASE(call_gate_not_present_raises_np_gate) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_gate_gdt(&cpu);
+    set_gate_caller(&cpu, 3);
+
+    RaisedException exc = call_gate(0x11B);
+
+    // Expected
+    TEST_ASSERT(is_fault(exc, EXC_NP, 0x118));
+    TEST_ASSERT(caller_untouched(&cpu, 3));
+    fixture_destroy();
+}
+TEST_CASE(call_gate_bad_target_raises_gp) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_gate_gdt(&cpu);
+    set_gate_caller(&cpu, 3);
+
+    RaisedException exc = call_gate(0x123);     // null target
+    TEST_ASSERT(is_fault(exc, EXC_GP, 0));
+    exc = call_gate(0x12B);                     // data segment
+    TEST_ASSERT(is_fault(exc, EXC_GP, 0x10));
+    exc = call_gate(0x153);                     // another gate
+    TEST_ASSERT(is_fault(exc, EXC_GP, 0x100));
+    exc = call_gate(0x133);                     // code not present
+    TEST_ASSERT(is_fault(exc, EXC_NP, 0x38));
+    TEST_ASSERT(caller_untouched(&cpu, 3));
+    fixture_destroy();
+}
+TEST_CASE(call_gate_target_less_privileged_raises_gp) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_gate_gdt(&cpu);
+    set_gate_caller(&cpu, 0);
+
+    RaisedException exc = call_gate(0x138);     // target code DPL=3, CPL=0
+
+    // Expected
+    TEST_ASSERT(is_fault(exc, EXC_GP, 0x28));
+    TEST_ASSERT(caller_untouched(&cpu, 0));
+    fixture_destroy();
+}
+TEST_CASE(call_gate_offset_beyond_limit_raises_gp_0) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_gate_gdt(&cpu);
+    set_gate_caller(&cpu, 3);
+
+    RaisedException exc = call_gate(0x15B);
+
+    // Expected
+    TEST_ASSERT(is_fault(exc, EXC_GP, 0));
+    TEST_ASSERT(caller_untouched(&cpu, 3));
+    fixture_destroy();
+}
+TEST_CASE(call_gate_bad_inner_stack_raises_ts) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_gate_gdt(&cpu);
+    u8 count_wrong = 0;
+
+    // RPL=3, DPL=3 data, read-only data, code, outside the GDT
+    u16 ss0[5] = {0x13, 0x48, 0x50, 0x08, 0x160};
+    for(u8 i=0; i<5; i++) {
+        set_gate_caller(&cpu, 3);
+        mem_write32(cpu.mem, 0x7000 + 8, ss0[i]);
+        RaisedException exc = call_gate(0x103);
+        if(!is_fault(exc, EXC_TS, ss0[i] & 0xFFFC)) count_wrong++;
+        if(!caller_untouched(&cpu, 3)) count_wrong++;
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+
+    // Null is #TS(0), not present is #SS(selector)
+    mem_write32(cpu.mem, 0x7000 + 8, 0x00);
+    RaisedException exc = call_gate(0x103);
+    TEST_ASSERT(is_fault(exc, EXC_TS, 0));
+    mem_write32(cpu.mem, 0x7000 + 8, 0x58);
+    exc = call_gate(0x103);
+    TEST_ASSERT(is_fault(exc, EXC_SS, 0x58));
+    TEST_ASSERT(caller_untouched(&cpu, 3));
+    fixture_destroy();
+}
+TEST_CASE(call_gate_stack_outside_tss_raises_ts_tr) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_gate_gdt(&cpu);
+    set_gate_caller(&cpu, 3);
+    cpu.tr.limit = 0x08;
+
+    RaisedException exc = call_gate(0x103);
+
+    // Expected
+    TEST_ASSERT(is_fault(exc, EXC_TS, 0x60));
+    TEST_ASSERT(caller_untouched(&cpu, 3));
+    fixture_destroy();
+}
+TEST_CASE(call_gate_no_room_on_inner_stack_raises_ss_0) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_gate_gdt(&cpu);
+    u8 count_wrong = 0;
+
+    // Two parameters: 24 bytes are needed on the new stack, SS0 is a 32-bit stack with limit 0xFFFF
+    write_table_entry(&cpu, cpu.gdtr.base, 0x68, 0x00409200, 0x0000FFFF);
+    mem_write32(cpu.mem, 0x7000 + 8, 0x00000068);
+    u32 esp0[2] = {0x14, 0x18};
+    bool fits[2] = {false, true};
+    for(u8 i=0; i<2; i++) {
+        set_gate_caller(&cpu, 3);
+        mem_write32(cpu.mem, 0x7000 + 4, esp0[i]);
+        RaisedException exc = call_gate(0x103);
+        if(fits[i] && (exc.raised || cpu.gpr[REG_ESP] != 0)) count_wrong++;
+        if(!fits[i] && !is_fault(exc, EXC_SS, 0)) count_wrong++;
+        if(!fits[i] && !caller_untouched(&cpu, 3)) count_wrong++;
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    fixture_destroy();
+}
+TEST_CASE(call_gate_params_outside_old_stack_raise_ss_0) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_gate_gdt(&cpu);
+    set_gate_caller(&cpu, 3);
+    cpu.seg[SEG_SS].limit = 0x4FFB;     // only the first parameter is inside
+
+    RaisedException exc = call_gate(0x103);
+
+    // Expected: nothing switched
+    TEST_ASSERT(is_fault(exc, EXC_SS, 0));
+    TEST_ASSERT(caller_untouched(&cpu, 3));
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x5FFC), 0xCCCCCCCC);
+    fixture_destroy();
+}
+TEST_CASE(call_gate_same_level_without_room_raises_ss_0) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_gate_gdt(&cpu);
+    set_gate_caller(&cpu, 0);
+    cpu.seg[SEG_SS].limit = 0xFFFF;     // 32-bit stack that cannot wrap below zero
+    cpu.gpr[REG_ESP] = 0x0004;
+
+    RaisedException exc = call_gate(0x108);
+
+    // Expected
+    TEST_ASSERT(is_fault(exc, EXC_SS, 0));
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESP], 0x0004);
+    TEST_ASSERT_EQ_U32(cpu.eip, 0x1234);
+    fixture_destroy();
+}
 
 TEST_MAIN_BEGIN("protection")
 TEST_RUN(far_jump_loads_cs_and_eip);
@@ -2281,4 +2656,24 @@ TEST_RUN(inner_stack_must_be_writable_data);
 TEST_RUN(inner_stack_not_present_raises_ss_selector);
 TEST_RUN(inner_stack_ext_bit_is_added_to_error_codes);
 TEST_RUN(inner_stack_type_is_checked_before_present);
+TEST_RUN(call_gate_inward_enters_ring0_on_new_stack);
+TEST_RUN(call_gate_inward_frame_layout);
+TEST_RUN(call_gate_inward_sets_accessed_bits);
+TEST_RUN(call_gate16_inward_pushes_words);
+TEST_RUN(call_gate_without_parameters_pushes_four_slots);
+TEST_RUN(call_gate_same_level_pushes_return_address);
+TEST_RUN(call_gate_to_conforming_code_keeps_cpl_and_stack);
+TEST_RUN(jmp_gate_same_level_loads_target_without_stack);
+TEST_RUN(jmp_gate_cannot_go_inward);
+TEST_RUN(call_gate_dpl_below_cpl_raises_gp_gate);
+TEST_RUN(call_gate_dpl_below_rpl_raises_gp_gate);
+TEST_RUN(call_gate_not_present_raises_np_gate);
+TEST_RUN(call_gate_bad_target_raises_gp);
+TEST_RUN(call_gate_target_less_privileged_raises_gp);
+TEST_RUN(call_gate_offset_beyond_limit_raises_gp_0);
+TEST_RUN(call_gate_bad_inner_stack_raises_ts);
+TEST_RUN(call_gate_stack_outside_tss_raises_ts_tr);
+TEST_RUN(call_gate_no_room_on_inner_stack_raises_ss_0);
+TEST_RUN(call_gate_params_outside_old_stack_raise_ss_0);
+TEST_RUN(call_gate_same_level_without_room_raises_ss_0);
 TEST_MAIN_END()
