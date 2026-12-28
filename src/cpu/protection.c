@@ -101,6 +101,58 @@ void prot_far_jump(CPU *cpu, u16 selector, u32 offset, u8 opsize) {
 void prot_far_call(CPU *cpu, u16 selector, u32 offset, u8 opsize) {
     prot_far_control(cpu, selector, offset, opsize, PROT_OP_CALL);
 }
+/* Holds every check for a far return to a less privileged level, then commits. */
+static void prot_far_return_outer(CPU *cpu, u16 cs_sel, u32 pop_bytes, u8 opsize) {
+    u8 new_cpl = SEL_RPL(cs_sel);
+    u16 cs_err = ERRCODE_SELECTOR(cs_sel, false);
+
+    // Read the whole frame, each peek will check if it is within the limit
+    u32 new_eip = cpu_stack_peek(cpu, 0, opsize);
+    // The stack pointer of the caller sits above the parameter bytes
+    u32 new_esp = cpu_stack_peek(cpu, 2*opsize + pop_bytes, opsize);
+    u16 new_ss  = cpu_stack_peek(cpu, 3*opsize + pop_bytes, opsize) & 0xFFFF;
+
+    // Check and validate the CS selector
+    if(SEL_IS_NULL(cs_sel)) cpu_raise_exception(cpu, EXC_GP, 0);
+    // Fetch then parse the CS descriptor from the CS selector
+    // Then validate the CS descriptor
+    DescriptorRaw raw;
+    SegmentDescriptor cs_desc;
+    u32 cs_addr = descriptor_fetch(cpu, cs_sel, &raw, EXC_GP, cs_err);
+    descriptor_parse(&raw, &cs_desc);
+
+    if(!desc_is_code(&cs_desc)) cpu_raise_exception(cpu, EXC_GP, cs_err);
+    // Compared against the selector's RPL
+    bool conforming = desc_is_conforming_code(&cs_desc);
+    if(conforming && cs_desc.dpl > new_cpl)   cpu_raise_exception(cpu, EXC_GP, cs_err);
+    if(!conforming && cs_desc.dpl != new_cpl) cpu_raise_exception(cpu, EXC_GP, cs_err);
+    if(!cs_desc.present) cpu_raise_exception(cpu, EXC_NP, cs_err);
+
+    // Caller stack segment
+    SegmentDescriptor ss_desc;
+    u32 ss_addr = prot_validate_outer_stack(cpu, new_ss, new_cpl, &ss_desc);
+
+    // Return offset
+    new_eip = cpu_check_target(cpu, opsize, new_eip, cs_desc.limit);
+
+    // Commit to CPU state
+    // Set accessed on the CS and SS descriptors
+    cs_desc.type |= DESC_TYPE_ACCESSED;
+    descriptor_set_accessed(cpu, cs_addr);
+    ss_desc.type |= DESC_TYPE_ACCESSED;
+    descriptor_set_accessed(cpu, ss_addr);
+
+    segment_load_cs(cpu, cs_sel, &cs_desc, new_cpl);
+    cpu->eip = new_eip;
+    segment_cache_from_descriptor(&cpu->seg[SEG_SS], new_ss, &ss_desc);
+
+    // Release the parameters on the caller's stack, at the new stack width
+    // A 16-bit stack keeps the upper half of ESP
+    if(ss_desc.db) cpu_set_reg(cpu, REG_ESP, SIZE_DWORD, new_esp + pop_bytes);
+    else           cpu_set_reg(cpu, REG_ESP, SIZE_WORD,  new_esp + pop_bytes);
+    // Data segments the caller may not use are invalidated
+    segment_invalidate_for_cpl(cpu, new_cpl);
+}
 void prot_far_return(CPU *cpu, u16 pop_bytes, u8 opsize) {
     // CS slot must be within the stack limit
     // Second word at 16-bit size, and third word at 32-bit size
@@ -112,9 +164,8 @@ void prot_far_return(CPU *cpu, u16 pop_bytes, u8 opsize) {
         cpu_raise_exception(cpu, EXC_GP, ERRCODE_SELECTOR(cs, false));
     // RPL > CPL goes to outer privilege level
     if(SEL_RPL(cs) > cpl) {
-        O386_STUB_TODO(M2);
-        LOG(LOG_ERROR, LOGC_CPU, "prot_far_return outer privilege level not implemented, selector %04X", cs);
-        abort();
+        prot_far_return_outer(cpu, cs, pop_bytes, opsize);
+        return;
     }
     // RPL = CPL goes to same level
     // The return offset is read from the stack by prot_code_segment_transfer after its checks
@@ -195,7 +246,7 @@ void prot_call_gate_transfer(CPU *cpu, u16 gate_selector, const GateDescriptor *
         SegCache new_ss_cache;
         segment_cache_from_descriptor(&new_ss_cache, new_ss, &ss_desc);
         u32 new_mask = ss_desc.db ? 0xFFFFFFFF : 0xFFFF;
-        
+
         // Old SS, old ESP, the parameters, old CS, old EIP
         u8 slots = 4 + count;                      
         for(int i=1; i<=slots; i++)
