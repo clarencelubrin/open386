@@ -287,6 +287,37 @@ static SegmentDescriptor make_descriptor(u8 type, bool s, u8 dpl) {
     SegmentDescriptor d = {.type=type, .s=s, .dpl=dpl, .present=true, .limit=0xFFFF, .limit_raw=0xFFFF};
     return d;
 }
+/* load_protected_gdt followed by descriptors with DPL=3 for the pointer validation instructions */
+static void load_pointer_gdt(CPU *cpu) {
+    load_protected_gdt(cpu);
+    cpu->gdtr.limit = 0x7F;
+    write_table_entry(cpu, cpu->gdtr.base, 0x48, 0x00CFF200, 0x0000FFFF);   // writable data
+    write_table_entry(cpu, cpu->gdtr.base, 0x50, 0x00CFF000, 0x0000FFFF);   // read-only data
+    write_table_entry(cpu, cpu->gdtr.base, 0x58, 0x00CFF800, 0x0000FFFF);   // execute-only code
+    write_table_entry(cpu, cpu->gdtr.base, 0x60, 0x0000EC00, 0x00083000);   // 32-bit call gate
+    write_table_entry(cpu, cpu->gdtr.base, 0x68, 0x0000EE00, 0x00083000);   // 32-bit interrupt gate
+    write_table_entry(cpu, cpu->gdtr.base, 0x70, 0x0000E900, 0x70000067);   // available 32-bit TSS, limit 0x67
+    write_table_entry(cpu, cpu->gdtr.base, 0x78, 0x0000F200, 0x00001234);   // 16-bit data, limit 0x1234
+}
+/* 16-bit protected mode code at this CPL with CF, PF, AF, SF and OF set */
+static void set_pointer_state(CPU *cpu, u8 cpl) {
+    set_protected_cpl_iopl(cpu, cpl, 0);
+    cpu->eflags |= EFLAGS_CF | EFLAGS_PF | EFLAGS_AF | EFLAGS_SF | EFLAGS_OF;
+}
+/* true when the instruction raises nothing, sets ZF and keeps the other status flags */
+static bool sets_zf(CPU *cpu, u8 *bytes, u8 n) {
+    u32 others = EFLAGS_CF | EFLAGS_PF | EFLAGS_AF | EFLAGS_SF | EFLAGS_OF;
+    cpu->eflags &= ~EFLAGS_ZF;
+    RaisedException exc = run_instruction(cpu, bytes, n);
+    return !exc.raised && (cpu->eflags & EFLAGS_ZF) && (cpu->eflags & others) == others;
+}
+/* true when the instruction raises nothing, clears ZF and keeps the other status flags */
+static bool clears_zf(CPU *cpu, u8 *bytes, u8 n) {
+    u32 others = EFLAGS_CF | EFLAGS_PF | EFLAGS_AF | EFLAGS_SF | EFLAGS_OF;
+    cpu->eflags |= EFLAGS_ZF;
+    RaisedException exc = run_instruction(cpu, bytes, n);
+    return !exc.raised && !(cpu->eflags & EFLAGS_ZF) && (cpu->eflags & others) == others;
+}
 TEST_CASE(far_jump_loads_cs_and_eip) {
     fixture_init(MEM_EXTENDED_BASE);
     FarJumpArgs args;
@@ -3031,6 +3062,576 @@ TEST_CASE(verr_does_not_check_present_or_accessed) {
     TEST_ASSERT(prot_verr_allowed(&cpu, &d, 0));
     fixture_destroy();
 }
+TEST_CASE(verw_writable_data_at_same_level_is_writable) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_protected_gdt(&cpu);
+    cpu_set_cpl(&cpu, 3);
+    SegmentDescriptor writable = make_descriptor(0x2, true, 3);
+    SegmentDescriptor expand_down = make_descriptor(0x6, true, 3);
+
+    // Expected
+    TEST_ASSERT(prot_verw_allowed(&cpu, &writable, 3));
+    TEST_ASSERT(prot_verw_allowed(&cpu, &expand_down, 3));
+    fixture_destroy();
+}
+TEST_CASE(verw_read_only_data_is_not_writable) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_protected_gdt(&cpu);
+    cpu_set_cpl(&cpu, 0);
+    SegmentDescriptor read_only = make_descriptor(0x0, true, 0);
+    SegmentDescriptor expand_down = make_descriptor(0x4, true, 0);
+
+    // Expected
+    TEST_ASSERT(!prot_verw_allowed(&cpu, &read_only, 0));
+    TEST_ASSERT(!prot_verw_allowed(&cpu, &expand_down, 0));
+    fixture_destroy();
+}
+TEST_CASE(verw_data_needs_dpl_at_least_cpl_and_rpl) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_protected_gdt(&cpu);
+    u8 count_wrong = 0;
+
+    // Every combination of CPL, DPL and RPL
+    for(u8 cpl=0; cpl<4; cpl++) {
+        for(u8 dpl=0; dpl<4; dpl++) {
+            for(u8 rpl=0; rpl<4; rpl++) {
+                cpu_set_cpl(&cpu, cpl);
+                SegmentDescriptor d = make_descriptor(0x2, true, dpl);
+                bool expected = dpl >= cpl && dpl >= rpl;
+                if(prot_verw_allowed(&cpu, &d, rpl) != expected) count_wrong++;
+            }
+        }
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    fixture_destroy();
+}
+TEST_CASE(verw_code_is_never_writable) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_protected_gdt(&cpu);
+    u8 count_wrong = 0;
+    cpu_set_cpl(&cpu, 0);
+
+    // Every code type: bit 1 means readable here, not writable
+    for(u8 type=0x8; type<16; type++) {
+        SegmentDescriptor d = make_descriptor(type, true, 3);
+        if(prot_verw_allowed(&cpu, &d, 0)) count_wrong++;
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    fixture_destroy();
+}
+TEST_CASE(verw_system_descriptor_is_never_writable) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_protected_gdt(&cpu);
+    u8 count_wrong = 0;
+    cpu_set_cpl(&cpu, 0);
+
+    // TSS, LDT, gates and reserved types, all with DPL=3
+    for(u8 type=0; type<16; type++) {
+        SegmentDescriptor d = make_descriptor(type, false, 3);
+        if(prot_verw_allowed(&cpu, &d, 0)) count_wrong++;
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    fixture_destroy();
+}
+TEST_CASE(verw_does_not_check_present_or_accessed) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_protected_gdt(&cpu);
+    cpu_set_cpl(&cpu, 0);
+    SegmentDescriptor d = make_descriptor(0x3, true, 0);    // accessed writable data
+    d.present = false;
+
+    // Expected
+    TEST_ASSERT(prot_verw_allowed(&cpu, &d, 0));
+    fixture_destroy();
+}
+TEST_CASE(lar_segment_needs_dpl_at_least_cpl_and_rpl) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_protected_gdt(&cpu);
+    u8 count_wrong = 0;
+
+    // Data and non-conforming code, every combination of CPL, DPL and RPL
+    u8 type[2] = {0x2, 0xA};
+    for(u8 t=0; t<2; t++) {
+        for(u8 cpl=0; cpl<4; cpl++) {
+            for(u8 dpl=0; dpl<4; dpl++) {
+                for(u8 rpl=0; rpl<4; rpl++) {
+                    cpu_set_cpl(&cpu, cpl);
+                    SegmentDescriptor d = make_descriptor(type[t], true, dpl);
+                    bool expected = dpl >= cpl && dpl >= rpl;
+                    if(prot_lar_allowed(&cpu, &d, rpl) != expected) count_wrong++;
+                }
+            }
+        }
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    fixture_destroy();
+}
+TEST_CASE(lar_accepts_every_code_and_data_type) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_protected_gdt(&cpu);
+    u8 count_wrong = 0;
+    cpu_set_cpl(&cpu, 0);
+
+    // Read-only data and execute-only code have access rights too
+    for(u8 type=0; type<16; type++) {
+        SegmentDescriptor d = make_descriptor(type, true, 0);
+        if(!prot_lar_allowed(&cpu, &d, 0)) count_wrong++;
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    fixture_destroy();
+}
+TEST_CASE(lar_conforming_code_skips_privilege_check) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_protected_gdt(&cpu);
+    u8 count_wrong = 0;
+
+    // Conforming code with DPL=0, readable or not, from every CPL and RPL
+    u8 type[2] = {0xC, 0xE};
+    for(u8 t=0; t<2; t++) {
+        for(u8 cpl=0; cpl<4; cpl++) {
+            for(u8 rpl=0; rpl<4; rpl++) {
+                cpu_set_cpl(&cpu, cpl);
+                SegmentDescriptor d = make_descriptor(type[t], true, 0);
+                if(!prot_lar_allowed(&cpu, &d, rpl)) count_wrong++;
+            }
+        }
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    fixture_destroy();
+}
+TEST_CASE(lar_system_type_table) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_protected_gdt(&cpu);
+    u8 count_wrong = 0;
+    cpu_set_cpl(&cpu, 0);
+
+    // TSS, LDT, call gates and the task gate are valid, interrupt gates, trap gates and reserved types are not
+    bool valid[16] = {false, true, true, true, true, true, false, false,
+                      false, true, false, true, true, false, false, false};
+    for(u8 type=0; type<16; type++) {
+        SegmentDescriptor d = make_descriptor(type, false, 0);
+        if(prot_lar_allowed(&cpu, &d, 0) != valid[type]) count_wrong++;
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    fixture_destroy();
+}
+TEST_CASE(lar_system_descriptor_follows_privilege) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_protected_gdt(&cpu);
+    SegmentDescriptor gate0 = make_descriptor(DESC_SYS_CALLGATE32, false, 0);
+    SegmentDescriptor gate3 = make_descriptor(DESC_SYS_CALLGATE32, false, 3);
+    SegmentDescriptor tss2 = make_descriptor(DESC_SYS_TSS32_AVAIL, false, 2);
+
+    // Expected at CPL=3
+    cpu_set_cpl(&cpu, 3);
+    TEST_ASSERT(!prot_lar_allowed(&cpu, &gate0, 3));
+    TEST_ASSERT(prot_lar_allowed(&cpu, &gate3, 3));
+
+    // Expected at CPL=0: the RPL of the selector still counts
+    cpu_set_cpl(&cpu, 0);
+    TEST_ASSERT(prot_lar_allowed(&cpu, &tss2, 2));
+    TEST_ASSERT(!prot_lar_allowed(&cpu, &tss2, 3));
+    fixture_destroy();
+}
+TEST_CASE(lar_does_not_check_present) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_protected_gdt(&cpu);
+    cpu_set_cpl(&cpu, 0);
+    SegmentDescriptor d = make_descriptor(0x2, true, 0);
+    SegmentDescriptor gate = make_descriptor(DESC_SYS_CALLGATE32, false, 0);
+    d.present = false;
+    gate.present = false;
+
+    // Expected
+    TEST_ASSERT(prot_lar_allowed(&cpu, &d, 0));
+    TEST_ASSERT(prot_lar_allowed(&cpu, &gate, 0));
+    fixture_destroy();
+}
+TEST_CASE(lsl_segment_needs_dpl_at_least_cpl_and_rpl) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_protected_gdt(&cpu);
+    u8 count_wrong = 0;
+
+    // Data and non-conforming code, every combination of CPL, DPL and RPL
+    u8 type[2] = {0x2, 0xA};
+    for(u8 t=0; t<2; t++) {
+        for(u8 cpl=0; cpl<4; cpl++) {
+            for(u8 dpl=0; dpl<4; dpl++) {
+                for(u8 rpl=0; rpl<4; rpl++) {
+                    cpu_set_cpl(&cpu, cpl);
+                    SegmentDescriptor d = make_descriptor(type[t], true, dpl);
+                    bool expected = dpl >= cpl && dpl >= rpl;
+                    if(prot_lsl_allowed(&cpu, &d, rpl) != expected) count_wrong++;
+                }
+            }
+        }
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    fixture_destroy();
+}
+TEST_CASE(lsl_accepts_every_code_and_data_type) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_protected_gdt(&cpu);
+    u8 count_wrong = 0;
+    cpu_set_cpl(&cpu, 0);
+
+    // Read-only data and execute-only code have a limit too
+    for(u8 type=0; type<16; type++) {
+        SegmentDescriptor d = make_descriptor(type, true, 0);
+        if(!prot_lsl_allowed(&cpu, &d, 0)) count_wrong++;
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    fixture_destroy();
+}
+TEST_CASE(lsl_conforming_code_skips_privilege_check) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_protected_gdt(&cpu);
+    u8 count_wrong = 0;
+
+    // Conforming code with DPL=0, readable or not, from every CPL and RPL
+    u8 type[2] = {0xC, 0xE};
+    for(u8 t=0; t<2; t++) {
+        for(u8 cpl=0; cpl<4; cpl++) {
+            for(u8 rpl=0; rpl<4; rpl++) {
+                cpu_set_cpl(&cpu, cpl);
+                SegmentDescriptor d = make_descriptor(type[t], true, 0);
+                if(!prot_lsl_allowed(&cpu, &d, rpl)) count_wrong++;
+            }
+        }
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    fixture_destroy();
+}
+TEST_CASE(lsl_system_type_table) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_protected_gdt(&cpu);
+    u8 count_wrong = 0;
+    cpu_set_cpl(&cpu, 0);
+
+    // TSS and LDT are valid, a gate has no limit
+    bool valid[16] = {false, true, true, true, false, false, false, false,
+                      false, true, false, true, false, false, false, false};
+    for(u8 type=0; type<16; type++) {
+        SegmentDescriptor d = make_descriptor(type, false, 0);
+        if(prot_lsl_allowed(&cpu, &d, 0) != valid[type]) count_wrong++;
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    fixture_destroy();
+}
+TEST_CASE(lsl_system_descriptor_follows_privilege) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_protected_gdt(&cpu);
+    SegmentDescriptor ldt0 = make_descriptor(DESC_SYS_LDT, false, 0);
+    SegmentDescriptor ldt3 = make_descriptor(DESC_SYS_LDT, false, 3);
+    SegmentDescriptor tss2 = make_descriptor(DESC_SYS_TSS32_AVAIL, false, 2);
+
+    // Expected at CPL=3
+    cpu_set_cpl(&cpu, 3);
+    TEST_ASSERT(!prot_lsl_allowed(&cpu, &ldt0, 3));
+    TEST_ASSERT(prot_lsl_allowed(&cpu, &ldt3, 3));
+
+    // Expected at CPL=0: the RPL of the selector still counts
+    cpu_set_cpl(&cpu, 0);
+    TEST_ASSERT(prot_lsl_allowed(&cpu, &tss2, 2));
+    TEST_ASSERT(!prot_lsl_allowed(&cpu, &tss2, 3));
+    fixture_destroy();
+}
+TEST_CASE(lsl_does_not_check_present) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_protected_gdt(&cpu);
+    cpu_set_cpl(&cpu, 0);
+    SegmentDescriptor d = make_descriptor(0x2, true, 0);
+    SegmentDescriptor tss = make_descriptor(DESC_SYS_TSS32_BUSY, false, 0);
+    d.present = false;
+    tss.present = false;
+
+    // Expected
+    TEST_ASSERT(prot_lsl_allowed(&cpu, &d, 0));
+    TEST_ASSERT(prot_lsl_allowed(&cpu, &tss, 0));
+    fixture_destroy();
+}
+TEST_CASE(verr_sets_zf_for_readable_segment) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_pointer_gdt(&cpu);
+    set_pointer_state(&cpu, 3);
+
+    // Ring 3 data, then conforming code with DPL=0
+    cpu.gpr[REG_EAX] = 0x4B;
+    TEST_ASSERT(sets_zf(&cpu, (u8[]){0x0F, 0x00, 0xE0}, 3));        // 0F 00 E0 = VERR AX
+    cpu.gpr[REG_EAX] = 0x1B;
+    TEST_ASSERT(sets_zf(&cpu, (u8[]){0x0F, 0x00, 0xE0}, 3));
+    fixture_destroy();
+}
+TEST_CASE(verr_clears_zf_without_fault) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_pointer_gdt(&cpu);
+    set_pointer_state(&cpu, 3);
+    u8 count_wrong = 0;
+
+    // Ring 0 data, execute-only code, LDT, call gate, null, beyond the GDT limit
+    u16 selector[6] = {0x13, 0x5B, 0x43, 0x63, 0x0000, 0x83};
+    for(u8 i=0; i<6; i++) {
+        cpu.gpr[REG_EAX] = selector[i];
+        if(!clears_zf(&cpu, (u8[]){0x0F, 0x00, 0xE0}, 3)) count_wrong++;
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    fixture_destroy();
+}
+TEST_CASE(verr_checks_rpl_of_selector) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_pointer_gdt(&cpu);
+    set_pointer_state(&cpu, 0);
+
+    // Ring 0 data at CPL=0: RPL=0 passes, RPL=3 does not
+    cpu.gpr[REG_EAX] = 0x10;
+    TEST_ASSERT(sets_zf(&cpu, (u8[]){0x0F, 0x00, 0xE0}, 3));
+    cpu.gpr[REG_EAX] = 0x13;
+    TEST_ASSERT(clears_zf(&cpu, (u8[]){0x0F, 0x00, 0xE0}, 3));
+    fixture_destroy();
+}
+TEST_CASE(verr_memory_operand_reads_selector_word) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_pointer_gdt(&cpu);
+    set_pointer_state(&cpu, 3);
+    cpu.gpr[REG_EBX] = 0x3000;
+    mem_write32(cpu.mem, 0x3000, 0xFFFF004B);       // only the low word is the selector
+
+    // Expected
+    TEST_ASSERT(sets_zf(&cpu, (u8[]){0x0F, 0x00, 0x27}, 3));        // 0F 00 27 = VERR [BX]
+    mem_write16(cpu.mem, 0x3000, 0x0013);
+    TEST_ASSERT(clears_zf(&cpu, (u8[]){0x0F, 0x00, 0x27}, 3));
+    fixture_destroy();
+}
+TEST_CASE(verw_sets_zf_for_writable_segment) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_pointer_gdt(&cpu);
+    set_pointer_state(&cpu, 3);
+
+    // Expected
+    cpu.gpr[REG_EAX] = 0x4B;
+    TEST_ASSERT(sets_zf(&cpu, (u8[]){0x0F, 0x00, 0xE8}, 3));        // 0F 00 E8 = VERW AX
+    cpu.gpr[REG_EBX] = 0x3000;
+    mem_write16(cpu.mem, 0x3000, 0x004B);
+    TEST_ASSERT(sets_zf(&cpu, (u8[]){0x0F, 0x00, 0x2F}, 3));        // 0F 00 2F = VERW [BX]
+    fixture_destroy();
+}
+TEST_CASE(verw_clears_zf_without_fault) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_pointer_gdt(&cpu);
+    set_pointer_state(&cpu, 3);
+    u8 count_wrong = 0;
+
+    // Read-only data, readable code, conforming code, ring 0 data, null, beyond the GDT limit
+    u16 selector[6] = {0x53, 0x2B, 0x33, 0x13, 0x0000, 0x83};
+    for(u8 i=0; i<6; i++) {
+        cpu.gpr[REG_EAX] = selector[i];
+        if(!clears_zf(&cpu, (u8[]){0x0F, 0x00, 0xE8}, 3)) count_wrong++;
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    fixture_destroy();
+}
+TEST_CASE(lar_loads_access_rights_word) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_pointer_gdt(&cpu);
+    set_pointer_state(&cpu, 3);
+    cpu.gpr[REG_EAX] = 0xAAAA5555;
+    cpu.gpr[REG_EBX] = 0x4B;
+
+    // Expected: the upper half of EAX is kept at 16-bit size
+    TEST_ASSERT(sets_zf(&cpu, (u8[]){0x0F, 0x02, 0xC3}, 3));        // 0F 02 C3 = LAR AX, BX
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_EAX], 0xAAAAF200);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_EBX], 0x4B);
+    fixture_destroy();
+}
+TEST_CASE(lar_32bit_loads_masked_dword) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_pointer_gdt(&cpu);
+    set_pointer_state(&cpu, 3);
+    cpu.gpr[REG_EAX] = 0xAAAA5555;
+    cpu.gpr[REG_EBX] = 0x4B;
+
+    // Expected: the limit bits 16 to 19 are masked out
+    TEST_ASSERT(sets_zf(&cpu, (u8[]){0x66, 0x0F, 0x02, 0xC3}, 4));  // 66 0F 02 C3 = LAR EAX, EBX
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_EAX], 0x00C0F200);
+    fixture_destroy();
+}
+TEST_CASE(lar_reads_system_descriptors) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_pointer_gdt(&cpu);
+    set_pointer_state(&cpu, 3);
+
+    // Call gate, TSS, then the LDT descriptor with DPL=0 at CPL=0
+    cpu.gpr[REG_EBX] = 0x63;
+    TEST_ASSERT(sets_zf(&cpu, (u8[]){0x0F, 0x02, 0xC3}, 3));
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_EAX] & 0xFFFF, 0xEC00);
+    cpu.gpr[REG_EBX] = 0x73;
+    TEST_ASSERT(sets_zf(&cpu, (u8[]){0x0F, 0x02, 0xC3}, 3));
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_EAX] & 0xFFFF, 0xE900);
+    cpu_set_cpl(&cpu, 0);
+    cpu.gpr[REG_EBX] = 0x40;
+    TEST_ASSERT(sets_zf(&cpu, (u8[]){0x0F, 0x02, 0xC3}, 3));
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_EAX] & 0xFFFF, 0x8200);
+    fixture_destroy();
+}
+TEST_CASE(lar_failure_keeps_destination) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_pointer_gdt(&cpu);
+    set_pointer_state(&cpu, 3);
+    u8 count_wrong = 0;
+
+    // Ring 0 data, interrupt gate, null, beyond the GDT limit
+    u16 selector[4] = {0x13, 0x6B, 0x0000, 0x83};
+    for(u8 i=0; i<4; i++) {
+        cpu.gpr[REG_EAX] = 0xAAAA5555;
+        cpu.gpr[REG_EBX] = selector[i];
+        if(!clears_zf(&cpu, (u8[]){0x66, 0x0F, 0x02, 0xC3}, 4)) count_wrong++;
+        if(cpu.gpr[REG_EAX] != 0xAAAA5555) count_wrong++;
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    fixture_destroy();
+}
+TEST_CASE(lar_memory_operand_reads_selector_word) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_pointer_gdt(&cpu);
+    set_pointer_state(&cpu, 3);
+    cpu.gpr[REG_EAX] = 0x5555;
+    cpu.gpr[REG_EBX] = 0x3000;
+    mem_write32(cpu.mem, 0x3000, 0xFFFF0053);       // read-only data
+
+    // Expected
+    TEST_ASSERT(sets_zf(&cpu, (u8[]){0x0F, 0x02, 0x07}, 3));        // 0F 02 07 = LAR AX, [BX]
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_EAX], 0xF000);
+    fixture_destroy();
+}
+TEST_CASE(lsl_32bit_loads_byte_granular_limit) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_pointer_gdt(&cpu);
+    set_pointer_state(&cpu, 3);
+    cpu.gpr[REG_EAX] = 0x5555;
+    cpu.gpr[REG_EBX] = 0x4B;                        // limit 0xFFFFF with G=1
+
+    // Expected
+    TEST_ASSERT(sets_zf(&cpu, (u8[]){0x66, 0x0F, 0x03, 0xC3}, 4));  // 66 0F 03 C3 = LSL EAX, EBX
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_EAX], 0xFFFFFFFF);
+    fixture_destroy();
+}
+TEST_CASE(lsl_16bit_loads_low_word_of_limit) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_pointer_gdt(&cpu);
+    set_pointer_state(&cpu, 3);
+    cpu.gpr[REG_EAX] = 0xAAAA5555;
+    cpu.gpr[REG_EBX] = 0x7B;                        // limit 0x1234
+
+    // Expected: the upper half of EAX is kept
+    TEST_ASSERT(sets_zf(&cpu, (u8[]){0x0F, 0x03, 0xC3}, 3));        // 0F 03 C3 = LSL AX, BX
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_EAX], 0xAAAA1234);
+    cpu.gpr[REG_EBX] = 0x4B;
+    TEST_ASSERT(sets_zf(&cpu, (u8[]){0x0F, 0x03, 0xC3}, 3));
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_EAX], 0xAAAAFFFF);
+    fixture_destroy();
+}
+TEST_CASE(lsl_reads_tss_and_ldt_limit) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_pointer_gdt(&cpu);
+    set_pointer_state(&cpu, 3);
+
+    // TSS with DPL=3, then the LDT descriptor with DPL=0 at CPL=0
+    cpu.gpr[REG_EBX] = 0x73;
+    TEST_ASSERT(sets_zf(&cpu, (u8[]){0x66, 0x0F, 0x03, 0xC3}, 4));
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_EAX], 0x67);
+    cpu_set_cpl(&cpu, 0);
+    cpu.gpr[REG_EAX] = 0;
+    cpu.gpr[REG_EBX] = 0x40;
+    TEST_ASSERT(sets_zf(&cpu, (u8[]){0x66, 0x0F, 0x03, 0xC3}, 4));
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_EAX], 0x67);
+    fixture_destroy();
+}
+TEST_CASE(lsl_failure_keeps_destination) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_pointer_gdt(&cpu);
+    set_pointer_state(&cpu, 3);
+    u8 count_wrong = 0;
+
+    // Call gate, ring 0 data, null, beyond the GDT limit
+    u16 selector[4] = {0x63, 0x13, 0x0000, 0x83};
+    for(u8 i=0; i<4; i++) {
+        cpu.gpr[REG_EAX] = 0xAAAA5555;
+        cpu.gpr[REG_EBX] = selector[i];
+        if(!clears_zf(&cpu, (u8[]){0x66, 0x0F, 0x03, 0xC3}, 4)) count_wrong++;
+        if(cpu.gpr[REG_EAX] != 0xAAAA5555) count_wrong++;
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    fixture_destroy();
+}
+TEST_CASE(lsl_memory_operand_reads_selector_word) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_pointer_gdt(&cpu);
+    set_pointer_state(&cpu, 3);
+    cpu.gpr[REG_EAX] = 0x5555;
+    cpu.gpr[REG_EBX] = 0x3000;
+    mem_write32(cpu.mem, 0x3000, 0xFFFF007B);
+
+    // Expected
+    TEST_ASSERT(sets_zf(&cpu, (u8[]){0x0F, 0x03, 0x07}, 3));        // 0F 03 07 = LSL AX, [BX]
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_EAX], 0x1234);
+    fixture_destroy();
+}
+TEST_CASE(arpl_raises_rpl_to_source) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_pointer_gdt(&cpu);
+    set_pointer_state(&cpu, 3);
+    cpu.gpr[REG_EBX] = 0xAAAA0008;
+    cpu.gpr[REG_EAX] = 0x002B;
+
+    // Expected: only the two RPL bits change
+    TEST_ASSERT(sets_zf(&cpu, (u8[]){0x63, 0xC3}, 2));              // 63 C3 = ARPL BX, AX
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_EBX], 0xAAAA000B);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_EAX], 0x002B);
+    fixture_destroy();
+}
+TEST_CASE(arpl_keeps_larger_or_equal_rpl) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_pointer_gdt(&cpu);
+    set_pointer_state(&cpu, 3);
+
+    // Larger
+    cpu.gpr[REG_EBX] = 0x002B;
+    cpu.gpr[REG_EAX] = 0x0008;
+    TEST_ASSERT(clears_zf(&cpu, (u8[]){0x63, 0xC3}, 2));
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_EBX], 0x002B);
+
+    // Equal
+    cpu.gpr[REG_EBX] = 0x000A;
+    cpu.gpr[REG_EAX] = 0x0012;
+    TEST_ASSERT(clears_zf(&cpu, (u8[]){0x63, 0xC3}, 2));
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_EBX], 0x000A);
+    fixture_destroy();
+}
+TEST_CASE(arpl_memory_operand_writes_selector_word) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_pointer_gdt(&cpu);
+    set_pointer_state(&cpu, 3);
+    cpu.gpr[REG_EBX] = 0x3000;
+    cpu.gpr[REG_EAX] = 0x0003;
+    mem_write32(cpu.mem, 0x3000, 0xCCCC0010);
+
+    // Expected: the word after the selector is untouched
+    TEST_ASSERT(sets_zf(&cpu, (u8[]){0x63, 0x07}, 2));              // 63 07 = ARPL [BX], AX
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x3000), 0xCCCC0013);
+    fixture_destroy();
+}
+TEST_CASE(arpl_does_not_look_at_descriptors) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_pointer_gdt(&cpu);
+    set_pointer_state(&cpu, 3);
+    cpu.gpr[REG_EBX] = 0xFFF8;                      // far beyond the GDT limit
+    cpu.gpr[REG_EAX] = 0x0002;
+
+    // Expected
+    TEST_ASSERT(sets_zf(&cpu, (u8[]){0x63, 0xC3}, 2));
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_EBX], 0xFFFA);
+    fixture_destroy();
+}
 
 TEST_MAIN_BEGIN("protection")
 TEST_RUN(far_jump_loads_cs_and_eip);
@@ -3191,4 +3792,42 @@ TEST_RUN(verr_execute_only_code_is_not_readable);
 TEST_RUN(verr_conforming_code_skips_privilege_check);
 TEST_RUN(verr_system_descriptor_is_never_readable);
 TEST_RUN(verr_does_not_check_present_or_accessed);
+TEST_RUN(verw_writable_data_at_same_level_is_writable);
+TEST_RUN(verw_read_only_data_is_not_writable);
+TEST_RUN(verw_data_needs_dpl_at_least_cpl_and_rpl);
+TEST_RUN(verw_code_is_never_writable);
+TEST_RUN(verw_system_descriptor_is_never_writable);
+TEST_RUN(verw_does_not_check_present_or_accessed);
+TEST_RUN(lar_segment_needs_dpl_at_least_cpl_and_rpl);
+TEST_RUN(lar_accepts_every_code_and_data_type);
+TEST_RUN(lar_conforming_code_skips_privilege_check);
+TEST_RUN(lar_system_type_table);
+TEST_RUN(lar_system_descriptor_follows_privilege);
+TEST_RUN(lar_does_not_check_present);
+TEST_RUN(lsl_segment_needs_dpl_at_least_cpl_and_rpl);
+TEST_RUN(lsl_accepts_every_code_and_data_type);
+TEST_RUN(lsl_conforming_code_skips_privilege_check);
+TEST_RUN(lsl_system_type_table);
+TEST_RUN(lsl_system_descriptor_follows_privilege);
+TEST_RUN(lsl_does_not_check_present);
+TEST_RUN(verr_sets_zf_for_readable_segment);
+TEST_RUN(verr_clears_zf_without_fault);
+TEST_RUN(verr_checks_rpl_of_selector);
+TEST_RUN(verr_memory_operand_reads_selector_word);
+TEST_RUN(verw_sets_zf_for_writable_segment);
+TEST_RUN(verw_clears_zf_without_fault);
+TEST_RUN(lar_loads_access_rights_word);
+TEST_RUN(lar_32bit_loads_masked_dword);
+TEST_RUN(lar_reads_system_descriptors);
+TEST_RUN(lar_failure_keeps_destination);
+TEST_RUN(lar_memory_operand_reads_selector_word);
+TEST_RUN(lsl_32bit_loads_byte_granular_limit);
+TEST_RUN(lsl_16bit_loads_low_word_of_limit);
+TEST_RUN(lsl_reads_tss_and_ldt_limit);
+TEST_RUN(lsl_failure_keeps_destination);
+TEST_RUN(lsl_memory_operand_reads_selector_word);
+TEST_RUN(arpl_raises_rpl_to_source);
+TEST_RUN(arpl_keeps_larger_or_equal_rpl);
+TEST_RUN(arpl_memory_operand_writes_selector_word);
+TEST_RUN(arpl_does_not_look_at_descriptors);
 TEST_MAIN_END()

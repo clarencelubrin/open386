@@ -114,9 +114,10 @@ void op_mov_tr(CPU *cpu, X86Insn *insn) {
 }
 /* Load Access Rights */
 void op_lar(CPU *cpu, X86Insn *insn) {
-    // Verify that a pointer refers to a segment of the proper prvilege level and type.
+    // Verify that a pointer refers to a segment of the proper privilege level and type.
     // The descriptor must be visible at the privilege level (maximum of CPL and RPL).
-    u32 selector = exec_read_operand(cpu, insn, &insn->ops[0]);
+    // The selector is the source operand, the destination is the register
+    u32 selector = exec_read_operand(cpu, insn, &insn->ops[1]);
 
     DescriptorRaw raw;
     SegmentDescriptor desc;
@@ -142,7 +143,8 @@ void op_lar(CPU *cpu, X86Insn *insn) {
 /* Load Segment Limit */
 void op_lsl(CPU *cpu, X86Insn *insn) {
     // Test the limit of a descriptor
-    u32 selector = exec_read_operand(cpu, insn, &insn->ops[0]);
+    // The selector is the source operand, the destination is the register
+    u32 selector = exec_read_operand(cpu, insn, &insn->ops[1]);
 
     DescriptorRaw raw;
     SegmentDescriptor desc;
@@ -161,11 +163,10 @@ void op_lsl(CPU *cpu, X86Insn *insn) {
     if(insn->opsize == SIZE_DWORD)
         exec_write_operand(cpu, insn, &insn->ops[0], value);
     else
-        exec_write_operand(cpu, insn, &insn->ops[0], value & 0xFF00);
+        exec_write_operand(cpu, insn, &insn->ops[0], value & 0xFFFF);
 
     // Set ZF=1
     flags_set(cpu, EFLAGS_ZF, true);
-    O386_STUB_TODO(M1);
 }
 /* Verify for Reading */
 void op_verr(CPU *cpu, X86Insn *insn) {
