@@ -473,14 +473,13 @@ bool prot_lsl_allowed(const CPU *cpu, const SegmentDescriptor *d, u8 rpl) {
     return prot_desc_visible(cpu, d, rpl);
 }
 bool prot_verr_allowed(const CPU *cpu, const SegmentDescriptor *d, u8 rpl) {
-    // Must denotes a code or data segment descriptor
+    // Must denote a code or data segment descriptor
     if(!d->s) return false;
-    
-    // Segment must be readable and of appropriate privilege level
-    // DPL must be greater than equal to both CPL and RPL
-    // Conforming segment isn't checked for privilege level
-    if(!desc_is_readable_code(d)) return false;
+    // Data is always readable, code only when its readable bit is set
+    if(desc_is_code(d) && !desc_is_readable_code(d)) return false;
+    // Conforming code isn't checked for privilege level
     if(desc_is_conforming_code(d)) return true;
+    // DPL must be greater than or equal to both CPL and RPL
     return prot_desc_visible(cpu, d, rpl);
 }
 bool prot_verw_allowed(const CPU *cpu, const SegmentDescriptor *d, u8 rpl) {
