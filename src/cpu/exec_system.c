@@ -112,20 +112,98 @@ void op_mov_dr(CPU *cpu, X86Insn *insn) {
 void op_mov_tr(CPU *cpu, X86Insn *insn) {
     O386_STUB_TODO(M1);
 }
+/* Load Access Rights */
 void op_lar(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
+    // Verify that a pointer refers to a segment of the proper prvilege level and type.
+    // The descriptor must be visible at the privilege level (maximum of CPL and RPL).
+    u32 selector = exec_read_operand(cpu, insn, &insn->ops[0]);
+
+    DescriptorRaw raw;
+    SegmentDescriptor desc;
+    // Once loaded, the access-rights can be tested
+    // No access-rights value is returned (and ZF cleared) if RPL or CPL > DPL, or if selector is outside table range
+    // Conforming code segment may be accessed from any privilege level
+    if(!(prot_validate_descriptor(cpu, selector, &desc, &raw) && prot_lar_allowed(cpu, &desc, SEL_RPL(selector)))) {
+        flags_set(cpu, EFLAGS_ZF, false);
+        return;
+    }
+    // If the descriptor is visible, LAR obtains masked form
+    // which is stored into the specified 32-bit destination registers
+    u32 value = raw.hi & 0x00F0FF00;
+
+    if(insn->opsize == SIZE_DWORD)
+        exec_write_operand(cpu, insn, &insn->ops[0], value);
+    else
+        exec_write_operand(cpu, insn, &insn->ops[0], value & 0xFF00);
+
+    // Set ZF=1
+    flags_set(cpu, EFLAGS_ZF, true);
 }
+/* Load Segment Limit */
 void op_lsl(CPU *cpu, X86Insn *insn) {
+    // Test the limit of a descriptor
+    u32 selector = exec_read_operand(cpu, insn, &insn->ops[0]);
+
+    DescriptorRaw raw;
+    SegmentDescriptor desc;
+    // If descriptor is visible at CPL, load the specified 32-bit register with
+    // a 32-bit, byte granular, unscrambled limit that is calculated from fragmented limit fields
+    // and the G-bit of that descriptor
+    // Can only be done for segments. Gate descriptors are inaccessible
+    // ZF is set if loading was performed, otherwise ZF is cleared
+    if(!(prot_validate_descriptor(cpu, selector, &desc, &raw) && prot_lsl_allowed(cpu, &desc, SEL_RPL(selector)))) {
+        flags_set(cpu, EFLAGS_ZF, false);
+        return;
+    }
+
+    u32 value = desc.limit;
+
+    if(insn->opsize == SIZE_DWORD)
+        exec_write_operand(cpu, insn, &insn->ops[0], value);
+    else
+        exec_write_operand(cpu, insn, &insn->ops[0], value & 0xFF00);
+
+    // Set ZF=1
+    flags_set(cpu, EFLAGS_ZF, true);
     O386_STUB_TODO(M1);
 }
+/* Verify for Reading */
 void op_verr(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
+    // Verifies a segment for reading and loads ZF with 1
+    // if that segment is readable from the CPL
+    u32 selector = exec_read_operand(cpu, insn, &insn->ops[0]);
+    DescriptorRaw raw;
+    SegmentDescriptor desc;
+    // Checks that the selector points to a descriptor with bounds of the GDT/LDT
+    // and perform protection check based on the RPL and DPL
+    bool ok = prot_validate_descriptor(cpu, selector, &desc, &raw) && prot_verr_allowed(cpu, &desc, SEL_RPL(selector));
+    flags_set(cpu, EFLAGS_ZF, ok);
 }
+/* Verify for Writing */
 void op_verw(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
+    // Verify a segment for writing and loads ZF if the result
+    // of the writability check is positive.
+    u32 selector = exec_read_operand(cpu, insn, &insn->ops[0]);
+    DescriptorRaw raw;
+    SegmentDescriptor desc;
+    // Checks that the selector points to a descriptor with bounds of the GDT/LDT
+    // and perform protection check based on the RPL and DPL
+    bool ok = prot_validate_descriptor(cpu, selector, &desc, &raw) && prot_verw_allowed(cpu, &desc, SEL_RPL(selector));
+    flags_set(cpu, EFLAGS_ZF, ok);
 }
+/* Adjust Requestor's Privilege Level */
 void op_arpl(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
+    // Adjusts the RPL field of a selector to become the larger of its
+    // original value and the value of the RPL field in a specific register.
+    u32 dest = exec_read_operand(cpu, insn, &insn->ops[0]);
+    u32 src  = exec_read_operand(cpu, insn, &insn->ops[1]);
+    if(SEL_RPL(dest) < SEL_RPL(src)) {
+        exec_write_operand(cpu, insn, &insn->ops[0], (dest & ~3) | SEL_RPL(src));
+        flags_set(cpu, EFLAGS_ZF, true);
+    }
+    else {
+        flags_set(cpu, EFLAGS_ZF, false);
+    }
 }
 void op_hlt(CPU *cpu, X86Insn *insn) {
     // Set halted state to true
