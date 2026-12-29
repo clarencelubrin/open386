@@ -179,6 +179,7 @@ u16 bios_bda_read16(BIOS *bios, u16 offset);
 void bios_bda_write8(BIOS *bios, u16 offset, u8 value);
 void bios_bda_write16(BIOS *bios, u16 offset, u16 value);
 void bios_bda_write32(BIOS *bios, u16 offset, u32 value);
+void bios_scroll_window(BIOS *bios, u8 lines, u8 attr, u8 top, u8 left, u8 bottom, u8 right, u8 dir);
 void bios_teletype(BIOS *bios, u8 ch, u8 attr);
 bool bios_kbd_buffer_push(BIOS *bios, u16 scancode_ascii);
 bool bios_kbd_buffer_pop(BIOS *bios, u16 *out, bool peek);
