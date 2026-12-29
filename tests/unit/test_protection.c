@@ -282,6 +282,11 @@ static void load_small_ldt(CPU *cpu) {
     write_table_entry(cpu, 0x9000, 0x00, 0x00000000, 0x00000000);
     write_table_entry(cpu, 0x9000, 0x08, 0x00CFF200, 0x0000FFFF);
 }
+/* a present descriptor with this type, S bit and DPL */
+static SegmentDescriptor make_descriptor(u8 type, bool s, u8 dpl) {
+    SegmentDescriptor d = {.type=type, .s=s, .dpl=dpl, .present=true, .limit=0xFFFF, .limit_raw=0xFFFF};
+    return d;
+}
 TEST_CASE(far_jump_loads_cs_and_eip) {
     fixture_init(MEM_EXTENDED_BASE);
     FarJumpArgs args;
@@ -2923,6 +2928,109 @@ TEST_CASE(validate_descriptor_without_ldt_is_missing) {
     TEST_ASSERT(descriptor_missing(0x0F, &args));
     fixture_destroy();
 }
+TEST_CASE(verr_data_at_same_level_is_readable) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_protected_gdt(&cpu);
+    cpu_set_cpl(&cpu, 3);
+    SegmentDescriptor writable = make_descriptor(0x2, true, 3);
+    SegmentDescriptor read_only = make_descriptor(0x0, true, 3);
+    SegmentDescriptor expand_down = make_descriptor(0x6, true, 3);
+
+    // Expected: every data segment is readable
+    TEST_ASSERT(prot_verr_allowed(&cpu, &writable, 3));
+    TEST_ASSERT(prot_verr_allowed(&cpu, &read_only, 3));
+    TEST_ASSERT(prot_verr_allowed(&cpu, &expand_down, 3));
+    fixture_destroy();
+}
+TEST_CASE(verr_data_needs_dpl_at_least_cpl_and_rpl) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_protected_gdt(&cpu);
+    u8 count_wrong = 0;
+
+    // Every combination of CPL, DPL and RPL
+    for(u8 cpl=0; cpl<4; cpl++) {
+        for(u8 dpl=0; dpl<4; dpl++) {
+            for(u8 rpl=0; rpl<4; rpl++) {
+                cpu_set_cpl(&cpu, cpl);
+                SegmentDescriptor d = make_descriptor(0x2, true, dpl);
+                bool expected = dpl >= cpl && dpl >= rpl;
+                if(prot_verr_allowed(&cpu, &d, rpl) != expected) count_wrong++;
+            }
+        }
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    fixture_destroy();
+}
+TEST_CASE(verr_readable_code_follows_privilege) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_protected_gdt(&cpu);
+    SegmentDescriptor ring3 = make_descriptor(0xA, true, 3);
+    SegmentDescriptor ring0 = make_descriptor(0xA, true, 0);
+
+    // Expected at CPL=3
+    cpu_set_cpl(&cpu, 3);
+    TEST_ASSERT(prot_verr_allowed(&cpu, &ring3, 3));
+    TEST_ASSERT(!prot_verr_allowed(&cpu, &ring0, 3));
+
+    // Expected at CPL=0: the RPL of the selector still counts
+    cpu_set_cpl(&cpu, 0);
+    TEST_ASSERT(prot_verr_allowed(&cpu, &ring0, 0));
+    TEST_ASSERT(!prot_verr_allowed(&cpu, &ring0, 3));
+    fixture_destroy();
+}
+TEST_CASE(verr_execute_only_code_is_not_readable) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_protected_gdt(&cpu);
+    cpu_set_cpl(&cpu, 0);
+    SegmentDescriptor execute_only = make_descriptor(0x8, true, 0);
+    SegmentDescriptor conforming = make_descriptor(0xC, true, 0);
+
+    // Expected: conforming does not make it readable
+    TEST_ASSERT(!prot_verr_allowed(&cpu, &execute_only, 0));
+    TEST_ASSERT(!prot_verr_allowed(&cpu, &conforming, 0));
+    fixture_destroy();
+}
+TEST_CASE(verr_conforming_code_skips_privilege_check) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_protected_gdt(&cpu);
+    u8 count_wrong = 0;
+
+    // Readable conforming code with DPL=0, from every CPL and RPL
+    SegmentDescriptor d = make_descriptor(0xE, true, 0);
+    for(u8 cpl=0; cpl<4; cpl++) {
+        for(u8 rpl=0; rpl<4; rpl++) {
+            cpu_set_cpl(&cpu, cpl);
+            if(!prot_verr_allowed(&cpu, &d, rpl)) count_wrong++;
+        }
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    fixture_destroy();
+}
+TEST_CASE(verr_system_descriptor_is_never_readable) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_protected_gdt(&cpu);
+    u8 count_wrong = 0;
+    cpu_set_cpl(&cpu, 0);
+
+    // TSS, LDT, gates and reserved types, all with DPL=3
+    for(u8 type=0; type<16; type++) {
+        SegmentDescriptor d = make_descriptor(type, false, 3);
+        if(prot_verr_allowed(&cpu, &d, 0)) count_wrong++;
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    fixture_destroy();
+}
+TEST_CASE(verr_does_not_check_present_or_accessed) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_protected_gdt(&cpu);
+    cpu_set_cpl(&cpu, 0);
+    SegmentDescriptor d = make_descriptor(0x3, true, 0);    // accessed data
+    d.present = false;
+
+    // Expected
+    TEST_ASSERT(prot_verr_allowed(&cpu, &d, 0));
+    fixture_destroy();
+}
 
 TEST_MAIN_BEGIN("protection")
 TEST_RUN(far_jump_loads_cs_and_eip);
@@ -3076,4 +3184,11 @@ TEST_RUN(validate_descriptor_finds_system_descriptor);
 TEST_RUN(validate_descriptor_reads_ldt_entry);
 TEST_RUN(validate_descriptor_ldt_index_zero_is_usable);
 TEST_RUN(validate_descriptor_without_ldt_is_missing);
+TEST_RUN(verr_data_at_same_level_is_readable);
+TEST_RUN(verr_data_needs_dpl_at_least_cpl_and_rpl);
+TEST_RUN(verr_readable_code_follows_privilege);
+TEST_RUN(verr_execute_only_code_is_not_readable);
+TEST_RUN(verr_conforming_code_skips_privilege_check);
+TEST_RUN(verr_system_descriptor_is_never_readable);
+TEST_RUN(verr_does_not_check_present_or_accessed);
 TEST_MAIN_END()
