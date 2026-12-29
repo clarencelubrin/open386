@@ -247,6 +247,41 @@ static bool inner_untouched(CPU *cpu, u16 pop_bytes) {
     return cpu_get_cpl(cpu) == 0 && cpu->seg[SEG_CS].selector == 0x08 && cpu->seg[SEG_SS].selector == 0x10 &&
            cpu->gpr[REG_ESP] == (u32)(0x5FF0 - pop_bytes) && cpu->eip == 0x3000;
 }
+/* arguments and result of prot_validate_descriptor */
+typedef struct {
+    u16 selector;
+    SegmentDescriptor desc;
+    DescriptorRaw raw;
+    bool found;
+} ValidateArgs;
+/* wrapper function for prot_validate_descriptor used for exception_wrapper func arg */
+static void validate_descriptor_wrapper(CPU *cpu, void *_args) {
+    ValidateArgs *args = (ValidateArgs*) _args;
+    args->found = prot_validate_descriptor(cpu, args->selector, &args->desc, &args->raw);
+}
+/* true when the lookup of this selector finds a descriptor and raises nothing */
+static bool descriptor_found(u16 selector, ValidateArgs *args) {
+    args->selector = selector;
+    args->found = false;
+    RaisedException exc = exception_wrapper(validate_descriptor_wrapper, (void *) args);
+    return !exc.raised && args->found;
+}
+/* true when the lookup of this selector finds nothing and raises nothing */
+static bool descriptor_missing(u16 selector, ValidateArgs *args) {
+    args->selector = selector;
+    args->found = true;
+    RaisedException exc = exception_wrapper(validate_descriptor_wrapper, (void *) args);
+    return !exc.raised && !args->found;
+}
+/* give LDTR a two-entry table at 0x9000, entry 0x08 is 32-bit data DPL=3 */
+static void load_small_ldt(CPU *cpu) {
+    cpu->ldtr.selector = 0x40;
+    cpu->ldtr.base = 0x9000;
+    cpu->ldtr.limit = 0x0F;
+    cpu->ldtr.valid = true;
+    write_table_entry(cpu, 0x9000, 0x00, 0x00000000, 0x00000000);
+    write_table_entry(cpu, 0x9000, 0x08, 0x00CFF200, 0x0000FFFF);
+}
 TEST_CASE(far_jump_loads_cs_and_eip) {
     fixture_init(MEM_EXTENDED_BASE);
     FarJumpArgs args;
@@ -2775,6 +2810,119 @@ TEST_CASE(outer_return_frame_outside_stack_raises_ss_0) {
     TEST_ASSERT_EQ_U32(count_wrong, 0);
     fixture_destroy();
 }
+TEST_CASE(validate_descriptor_reads_gdt_entry) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_protected_gdt(&cpu);
+    ValidateArgs args;
+
+    // Expected: 0x28 is 32-bit code DPL=3
+    TEST_ASSERT(descriptor_found(0x28, &args));
+    TEST_ASSERT_EQ_U32(args.raw.lo, 0x0000FFFF);
+    TEST_ASSERT_EQ_U32(args.raw.hi, 0x00CFFA00);
+    TEST_ASSERT(args.desc.s);
+    TEST_ASSERT_EQ_U32(args.desc.type, 0xA);
+    TEST_ASSERT_EQ_U32(args.desc.dpl, 3);
+    TEST_ASSERT_EQ_U32(args.desc.limit, 0xFFFFFFFF);
+    fixture_destroy();
+}
+TEST_CASE(validate_descriptor_ignores_rpl_bits) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_protected_gdt(&cpu);
+    ValidateArgs args;
+    u8 count_wrong = 0;
+
+    // Every RPL selects the same entry
+    for(u8 rpl=0; rpl<4; rpl++) {
+        if(!descriptor_found(0x10 | rpl, &args)) count_wrong++;
+        if(args.raw.hi != 0x00CF9200) count_wrong++;
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    fixture_destroy();
+}
+TEST_CASE(validate_descriptor_null_selector_is_missing) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_protected_gdt(&cpu);
+    ValidateArgs args;
+
+    // Expected: the RPL bits do not make a null selector valid
+    TEST_ASSERT(descriptor_missing(0x0000, &args));
+    TEST_ASSERT(descriptor_missing(0x0003, &args));
+    fixture_destroy();
+}
+TEST_CASE(validate_descriptor_beyond_gdt_limit_is_missing) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_protected_gdt(&cpu);
+    ValidateArgs args;
+
+    // The GDT limit is 0x47, 0x40 is the last entry
+    TEST_ASSERT(descriptor_found(0x40, &args));
+    TEST_ASSERT(descriptor_missing(0x48, &args));
+    TEST_ASSERT(descriptor_missing(0xFFF8, &args));
+
+    // All eight bytes of the entry must be inside
+    cpu.gdtr.limit = 0x46;
+    TEST_ASSERT(descriptor_missing(0x40, &args));
+    TEST_ASSERT(descriptor_found(0x38, &args));
+    fixture_destroy();
+}
+TEST_CASE(validate_descriptor_does_not_check_present) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_protected_gdt(&cpu);
+    ValidateArgs args;
+
+    // Expected: 0x38 is code that is not present
+    TEST_ASSERT(descriptor_found(0x38, &args));
+    TEST_ASSERT(!args.desc.present);
+    fixture_destroy();
+}
+TEST_CASE(validate_descriptor_finds_system_descriptor) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_protected_gdt(&cpu);
+    ValidateArgs args;
+
+    // Expected: 0x40 is the LDT descriptor
+    TEST_ASSERT(descriptor_found(0x40, &args));
+    TEST_ASSERT(!args.desc.s);
+    TEST_ASSERT_EQ_U32(args.desc.type, DESC_SYS_LDT);
+    TEST_ASSERT_EQ_U32(args.desc.limit, 0x67);
+    fixture_destroy();
+}
+TEST_CASE(validate_descriptor_reads_ldt_entry) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_protected_gdt(&cpu);
+    ValidateArgs args;
+    load_small_ldt(&cpu);
+
+    // Expected: the table bit selects the LDT, not GDT entry 0x08
+    TEST_ASSERT(descriptor_found(0x0F, &args));
+    TEST_ASSERT_EQ_U32(args.raw.hi, 0x00CFF200);
+    TEST_ASSERT_EQ_U32(args.desc.dpl, 3);
+    TEST_ASSERT(descriptor_missing(0x14, &args));       // beyond the LDT limit 0x0F
+    fixture_destroy();
+}
+TEST_CASE(validate_descriptor_ldt_index_zero_is_usable) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_protected_gdt(&cpu);
+    ValidateArgs args;
+    load_small_ldt(&cpu);
+    write_table_entry(&cpu, 0x9000, 0x00, 0x00CF9200, 0x0000FFFF);
+
+    // Expected: only GDT index 0 is the null selector
+    TEST_ASSERT(descriptor_found(0x04, &args));
+    TEST_ASSERT_EQ_U32(args.raw.hi, 0x00CF9200);
+    fixture_destroy();
+}
+TEST_CASE(validate_descriptor_without_ldt_is_missing) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_protected_gdt(&cpu);
+    ValidateArgs args;
+    load_small_ldt(&cpu);
+    cpu.ldtr.valid = false;
+
+    // Expected
+    TEST_ASSERT(descriptor_missing(0x0F, &args));
+    fixture_destroy();
+}
 
 TEST_MAIN_BEGIN("protection")
 TEST_RUN(far_jump_loads_cs_and_eip);
@@ -2919,4 +3067,13 @@ TEST_RUN(outer_return_bad_cs_raises_gp);
 TEST_RUN(outer_return_bad_ss_raises_gp);
 TEST_RUN(outer_return_offset_beyond_limit_raises_gp_0);
 TEST_RUN(outer_return_frame_outside_stack_raises_ss_0);
+TEST_RUN(validate_descriptor_reads_gdt_entry);
+TEST_RUN(validate_descriptor_ignores_rpl_bits);
+TEST_RUN(validate_descriptor_null_selector_is_missing);
+TEST_RUN(validate_descriptor_beyond_gdt_limit_is_missing);
+TEST_RUN(validate_descriptor_does_not_check_present);
+TEST_RUN(validate_descriptor_finds_system_descriptor);
+TEST_RUN(validate_descriptor_reads_ldt_entry);
+TEST_RUN(validate_descriptor_ldt_index_zero_is_usable);
+TEST_RUN(validate_descriptor_without_ldt_is_missing);
 TEST_MAIN_END()

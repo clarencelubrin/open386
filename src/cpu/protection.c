@@ -410,23 +410,85 @@ void prot_copy_gate_parameters(CPU *cpu, const u32 *params, u8 count, u8 size) {
     for(int i=count-1; i>=0; i--)
         cpu_push(cpu, params[i], size);
 }
+/* false for null or outside the table, never raises */
 bool prot_validate_descriptor(CPU *cpu, u16 selector, SegmentDescriptor *out, DescriptorRaw *raw) {
-    O386_STUB_TODO(M2);
+    if(SEL_IS_NULL(selector)) 
+        return false;
+
+    // Determine if the selector uses LDT or GDT
+    // A selector to the LDT needs a loaded LDTR
+    if(SEL_IS_LDT(selector) && !cpu->ldtr.valid) return false;
+    u32 base  = SEL_IS_LDT(selector) ? cpu->ldtr.base  : cpu->gdtr.base;
+    u32 limit = SEL_IS_LDT(selector) ? cpu->ldtr.limit : cpu->gdtr.limit;
+
+    // All eight bytes of the entry must be within the table limit
+    u32 entry = (u32) SEL_INDEX(selector) * 8;
+    if(entry + 7 > limit) return false;
+
+    // Read the two DWORD at base + index*8 into raw descriptor
+    raw->lo = cpu_sys_read(cpu, base + entry, SIZE_DWORD);
+    raw->hi = cpu_sys_read(cpu, base + entry + 4, SIZE_DWORD);
+    
+    descriptor_parse(raw, out);
+    return true;
+}
+/* Shared privilege rule, where descriptor is visible when DPL >= CPL and DPL >= RPL */
+static bool prot_desc_visible(const CPU *cpu, const SegmentDescriptor *d, u8 rpl) {
+    return d->dpl >= cpu_get_cpl(cpu) && d->dpl >= rpl;
+}
+/* True when the type of a system descriptor is in this list */
+static bool prot_sys_type_in(const SegmentDescriptor *d, const u8 *types, u8 count) {
+    for(u8 i=0; i<count; i++)
+        if(types[i] == d->type) return true;
     return false;
 }
 bool prot_lar_allowed(const CPU *cpu, const SegmentDescriptor *d, u8 rpl) {
-    O386_STUB_TODO(M2);
-    return false;
+    // Code and data segments
+    // Conforming code is visible from any privilege level
+    if(d->s) {
+        if(desc_is_conforming_code(d)) return true;
+        return prot_desc_visible(cpu, d, rpl);
+    }
+    // System types
+    // TSS16 (1/3), LDT (2), call gates (4/C), task gate (5), TSS32 (9/B)
+    static const u8 allowed_types[8] = {DESC_SYS_TSS16_AVAIL, DESC_SYS_TSS16_BUSY, DESC_SYS_LDT, DESC_SYS_CALLGATE16,
+                                        DESC_SYS_CALLGATE32, DESC_SYS_TASKGATE, DESC_SYS_TSS32_AVAIL, DESC_SYS_TSS32_BUSY};
+    // The type must be in the set of allowed types
+    if(!prot_sys_type_in(d, allowed_types, 8)) return false;
+    return prot_desc_visible(cpu, d, rpl);
 }
 bool prot_lsl_allowed(const CPU *cpu, const SegmentDescriptor *d, u8 rpl) {
-    O386_STUB_TODO(M2);
-    return false;
+    // Code and data segments
+    // Conforming code is visible from any privilege level
+    if(d->s) {
+        if(desc_is_conforming_code(d)) return true;
+        return prot_desc_visible(cpu, d, rpl);
+    }
+    // System types, gates have no limit
+    // TSS16 (1/3), LDT (2), TSS32 (9/B)
+    static const u8 allowed_types[5] = {DESC_SYS_TSS16_AVAIL, DESC_SYS_TSS16_BUSY, DESC_SYS_LDT,
+                                        DESC_SYS_TSS32_AVAIL, DESC_SYS_TSS32_BUSY};
+    // The type must be in the set of allowed types
+    if(!prot_sys_type_in(d, allowed_types, 5)) return false;
+    return prot_desc_visible(cpu, d, rpl);
 }
 bool prot_verr_allowed(const CPU *cpu, const SegmentDescriptor *d, u8 rpl) {
-    O386_STUB_TODO(M2);
-    return false;
+    // Must denotes a code or data segment descriptor
+    if(!d->s) return false;
+    
+    // Segment must be readable and of appropriate privilege level
+    // DPL must be greater than equal to both CPL and RPL
+    // Conforming segment isn't checked for privilege level
+    if(!desc_is_readable_code(d)) return false;
+    if(desc_is_conforming_code(d)) return true;
+    return prot_desc_visible(cpu, d, rpl);
 }
 bool prot_verw_allowed(const CPU *cpu, const SegmentDescriptor *d, u8 rpl) {
-    O386_STUB_TODO(M2);
-    return false;
+    // Must be writable data segment
+    if(!d->s || desc_is_code(d))  return false;
+    if(!desc_is_writable_data(d)) return false;
+
+    // Segment must be readable and of appropriate privilege level
+    // DPL must be greater than equal to both CPL and RPL
+    return prot_desc_visible(cpu, d, rpl);
 }
