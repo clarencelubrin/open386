@@ -167,8 +167,8 @@ void bios_scroll_window(BIOS *bios, u8 lines, u8 attr, u8 top, u8 left, u8 botto
     if(mode != 0x02 && mode != 0x03) return;
     
     // Clamp and validate the window
-    u8 rows = bios_bda_read8(bios, BDA_VIDEO_ROWS) + 1; // 25
-    u8 cols = bios_bda_read8(bios, BDA_VIDEO_COLS);     // 80
+    u16 rows = bios_bda_read8(bios, BDA_VIDEO_ROWS) + 1; // 25
+    u16 cols = bios_bda_read16(bios, BDA_VIDEO_COLS);     // 80
     if(bottom >= rows) bottom = rows - 1;
     if(right  >= cols) right  = cols - 1;
     if(top > bottom || left > right) return;
@@ -182,7 +182,7 @@ void bios_scroll_window(BIOS *bios, u8 lines, u8 attr, u8 top, u8 left, u8 botto
     // Locate the page and build the blank
     u8 page = bios_bda_read8(bios, BDA_VIDEO_PAGE);
     u16 page_size = bios_bda_read16(bios, BDA_VIDEO_PAGE_SIZE);
-    u32 base = 0xB8000 + page * page_size;
+    u32 base = 0xB8000 + (u32)page * page_size;
     u16 blank = (attr << 8) | 0x20;
 
     // Move the surviving rows
@@ -193,7 +193,7 @@ void bios_scroll_window(BIOS *bios, u8 lines, u8 attr, u8 top, u8 left, u8 botto
             src_row = dst_row + lines;
         }
         else if(dir == SCROLL_DOWN) {
-            dst_row = bottom + i;       // walk upwards
+            dst_row = bottom - i;       // walk upwards
             src_row = dst_row - lines;
         }
         for(u16 col=left; col<=right; col++) {

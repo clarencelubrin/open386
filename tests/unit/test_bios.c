@@ -859,6 +859,216 @@ TEST_CASE(int10_00_sets_mode_3_and_clears) {
     TEST_ASSERT_EQ_U32(get8(REG_BH), 0);
     TEST_ASSERT(at_caller());
 }
+/* the value fill_screen gives a cell: row in the attribute byte, column in the character byte */
+static u16 filled(u8 row, u8 col) {
+    return ((u16) row << 8) | col;
+}
+/* give every cell of page 0 its own value, so a moved or missed cell shows */
+static void fill_screen(void) {
+    for(u8 row=0; row<25; row++)
+        for(u8 col=0; col<80; col++)
+            poke_cell(row, col, filled(row, col));
+}
+/* INT 10h AH=06h or 07h on the window top,left to bottom,right */
+static bool scroll(u8 function, u8 lines, u8 attr, u8 top, u8 left, u8 bottom, u8 right) {
+    set8(REG_AH, function);
+    set8(REG_AL, lines);
+    set8(REG_BH, attr);
+    set8(REG_CH, top);
+    set8(REG_CL, left);
+    set8(REG_DH, bottom);
+    set8(REG_DL, right);
+    return call(BIOS_INT_VIDEO);
+}
+/* number of page 0 cells outside the window that no longer hold their fill_screen value */
+static u16 changed_outside(u8 top, u8 left, u8 bottom, u8 right) {
+    u16 count_wrong = 0;
+    for(u8 row=0; row<25; row++)
+        for(u8 col=0; col<80; col++) {
+            bool inside = row >= top && row <= bottom && col >= left && col <= right;
+            if(!inside && cell(row, col) != filled(row, col)) count_wrong++;
+        }
+    return count_wrong;
+}
+TEST_CASE(int10_06_al_0_clears_the_whole_window) {
+    fresh_ready();
+    fill_screen();
+    u16 count_wrong = 0;
+
+    // Initial values
+    TEST_ASSERT(scroll(0x06, 0, 0x1F, 0, 0, 24, 79));
+
+    // Expected: every cell is a space in the caller's attribute
+    for(u8 row=0; row<25; row++)
+        for(u8 col=0; col<80; col++)
+            if(cell(row, col) != 0x1F20) count_wrong++;
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    TEST_ASSERT(at_caller());
+}
+TEST_CASE(int10_06_moves_rows_up_and_blanks_the_bottom) {
+    fresh_ready();
+    fill_screen();
+    u16 count_wrong = 0;
+
+    // Initial values: rows 5-9, columns 10-20, two lines
+    TEST_ASSERT(scroll(0x06, 2, 0x1F, 5, 10, 9, 20));
+
+    // Expected: rows 5-7 hold what was two rows below, rows 8-9 are blank
+    for(u8 col=10; col<=20; col++) {
+        for(u8 row=5; row<=7; row++)
+            if(cell(row, col) != filled(row + 2, col)) count_wrong++;
+        for(u8 row=8; row<=9; row++)
+            if(cell(row, col) != 0x1F20) count_wrong++;
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+}
+TEST_CASE(int10_06_leaves_cells_outside_the_window) {
+    fresh_ready();
+    fill_screen();
+    scroll(0x06, 2, 0x1F, 5, 10, 9, 20);
+    TEST_ASSERT_EQ_U32(changed_outside(5, 10, 9, 20), 0);
+    TEST_ASSERT_EQ_U32(cell(4, 10), filled(4, 10));     // above the top-left corner
+    TEST_ASSERT_EQ_U32(cell(5, 9), filled(5, 9));       // left of it
+    TEST_ASSERT_EQ_U32(cell(10, 20), filled(10, 20));   // below the bottom-right corner
+    TEST_ASSERT_EQ_U32(cell(9, 21), filled(9, 21));     // right of it
+}
+TEST_CASE(int10_07_moves_rows_down_and_blanks_the_top) {
+    fresh_ready();
+    fill_screen();
+    u16 count_wrong = 0;
+
+    // Initial values: rows 5-9, columns 10-20, two lines
+    TEST_ASSERT(scroll(0x07, 2, 0x4E, 5, 10, 9, 20));
+
+    // Expected: rows 7-9 hold what was two rows above, rows 5-6 are blank
+    for(u8 col=10; col<=20; col++) {
+        for(u8 row=7; row<=9; row++)
+            if(cell(row, col) != filled(row - 2, col)) count_wrong++;
+        for(u8 row=5; row<=6; row++)
+            if(cell(row, col) != 0x4E20) count_wrong++;
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+}
+TEST_CASE(int10_07_leaves_cells_outside_the_window) {
+    fresh_ready();
+    fill_screen();
+    scroll(0x07, 2, 0x4E, 5, 10, 9, 20);
+    TEST_ASSERT_EQ_U32(changed_outside(5, 10, 9, 20), 0);
+    TEST_ASSERT_EQ_U32(cell(4, 10), filled(4, 10));     // above the top-left corner
+    TEST_ASSERT_EQ_U32(cell(10, 20), filled(10, 20));   // below the bottom-right corner
+}
+TEST_CASE(int10_07_full_screen_stays_on_the_page) {
+    fresh_ready();
+    fill_screen();
+    poke_cell(25, 0, 0x5A5A);                           // first cell past the last row
+
+    scroll(0x07, 1, 0x07, 0, 0, 24, 79);
+
+    // Expected: row 0 blank, row 24 holds old row 23, nothing written below the screen
+    TEST_ASSERT_EQ_U32(cell(0, 0), BLANK);
+    TEST_ASSERT_EQ_U32(cell(1, 0), filled(0, 0));
+    TEST_ASSERT_EQ_U32(cell(24, 79), filled(23, 79));
+    TEST_ASSERT_EQ_U32(cell(25, 0), 0x5A5A);
+}
+TEST_CASE(int10_06_07_count_of_the_height_or_more_clears) {
+    fresh_ready();
+    u16 count_wrong = 0;
+
+    // the window is 5 rows high
+    u8 function[4] = {0x06, 0x06, 0x07, 0x07};
+    u8 lines[4] = {5, 200, 5, 200};
+    for(u8 i=0; i<4; i++) {
+        fill_screen();
+        scroll(function[i], lines[i], 0x1F, 5, 10, 9, 20);
+        for(u8 row=5; row<=9; row++)
+            for(u8 col=10; col<=20; col++)
+                if(cell(row, col) != 0x1F20) count_wrong++;
+        count_wrong += changed_outside(5, 10, 9, 20);
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+}
+TEST_CASE(int10_06_clamps_a_corner_past_the_screen) {
+    fresh_ready();
+    fill_screen();
+    poke_cell(25, 78, 0x5A5A);                          // below the last row
+    poke_cell(25, 79, 0x5A5A);
+
+    // Initial values: bottom row and right column are both FFh
+    TEST_ASSERT(scroll(0x06, 1, 0x1F, 23, 78, 0xFF, 0xFF));
+
+    // Expected: the window is rows 23-24, columns 78-79
+    TEST_ASSERT_EQ_U32(cell(23, 78), filled(24, 78));
+    TEST_ASSERT_EQ_U32(cell(23, 79), filled(24, 79));
+    TEST_ASSERT_EQ_U32(cell(24, 78), 0x1F20);
+    TEST_ASSERT_EQ_U32(cell(24, 79), 0x1F20);
+    TEST_ASSERT_EQ_U32(changed_outside(23, 78, 24, 79), 0);
+    TEST_ASSERT_EQ_U32(cell(25, 78), 0x5A5A);
+    TEST_ASSERT_EQ_U32(cell(25, 79), 0x5A5A);
+}
+TEST_CASE(int10_06_07_empty_window_changes_nothing) {
+    fresh_ready();
+    fill_screen();
+    u16 count_wrong = 0;
+
+    // top below bottom, left right of right, top off the screen
+    u8 top[3] = {9, 5, 25};
+    u8 left[3] = {10, 20, 0};
+    u8 bottom[3] = {5, 9, 30};
+    u8 right[3] = {20, 10, 79};
+    for(u8 i=0; i<3; i++) {
+        TEST_ASSERT(scroll(0x06, 1, 0x1F, top[i], left[i], bottom[i], right[i]));
+        TEST_ASSERT(scroll(0x07, 0, 0x1F, top[i], left[i], bottom[i], right[i]));
+        count_wrong += changed_outside(1, 1, 0, 0);     // no window: every cell counts
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+}
+TEST_CASE(int10_06_07_leave_cursor_and_registers) {
+    fresh_ready();
+    place_cursor(7, 7);
+    u16 crtc_before = crtc_cursor();
+    set_flag(EFLAGS_CF, true);
+
+    scroll(0x06, 0, 0x1F, 0, 0, 24, 79);
+
+    // Expected: the cursor is where it was, in the data area and in the CRTC
+    TEST_ASSERT_EQ_U32(cursor(), 0x0707);
+    TEST_ASSERT_EQ_U32(crtc_cursor(), crtc_before);
+    TEST_ASSERT_EQ_U32(get16(REG_EAX), 0x0600);
+    TEST_ASSERT_EQ_U32(get16(REG_EBX) >> 8, 0x1F);
+    TEST_ASSERT_EQ_U32(get16(REG_ECX), 0x0000);
+    TEST_ASSERT_EQ_U32(get16(REG_EDX), 0x184F);
+
+    scroll(0x07, 3, 0x1F, 2, 2, 20, 70);
+    TEST_ASSERT_EQ_U32(cursor(), 0x0707);
+    TEST_ASSERT_EQ_U32(crtc_cursor(), crtc_before);
+    TEST_ASSERT_EQ_U32(get16(REG_EAX), 0x0703);
+    TEST_ASSERT(at_caller());
+}
+TEST_CASE(int10_06_scrolls_the_active_page) {
+    fresh_ready();
+    fill_screen();
+    u32 page1 = TEXT_BASE + 0x1000;
+    mem_write16(&m.mem, page1, 0x0741);                 // 'A' at row 0, column 0 of page 1
+    mem_write16(&m.mem, page1 + 80 * 2, 0x0742);        // 'B' at row 1, column 0
+    bios_bda_write8(&m.bios, BDA_VIDEO_PAGE, 1);
+
+    scroll(0x06, 1, 0x1F, 0, 0, 24, 79);
+
+    // Expected: page 1 moved up one row, page 0 is as it was
+    TEST_ASSERT_EQ_U32(mem_read16(&m.mem, page1), 0x0742);
+    TEST_ASSERT_EQ_U32(mem_read16(&m.mem, page1 + 24 * 80 * 2), 0x1F20);
+    TEST_ASSERT_EQ_U32(changed_outside(1, 1, 0, 0), 0);
+}
+TEST_CASE(int10_06_does_nothing_in_a_graphics_mode) {
+    fresh_ready();
+    fill_screen();
+    bios_bda_write8(&m.bios, BDA_VIDEO_MODE, 0x13);
+
+    TEST_ASSERT(scroll(0x06, 0, 0x1F, 0, 0, 24, 79));
+
+    // Expected: no character cell is written
+    TEST_ASSERT_EQ_U32(changed_outside(1, 1, 0, 0), 0);
+}
 
 /* ---------------------------------------------------------------- keyboard */
 
@@ -1390,6 +1600,18 @@ TEST_RUN(int10_02_03_cursor_position_round_trip);
 TEST_RUN(int10_01_sets_the_cursor_shape);
 TEST_RUN(int10_09_writes_character_and_attribute);
 TEST_RUN(int10_00_sets_mode_3_and_clears);
+TEST_RUN(int10_06_al_0_clears_the_whole_window);
+TEST_RUN(int10_06_moves_rows_up_and_blanks_the_bottom);
+TEST_RUN(int10_06_leaves_cells_outside_the_window);
+TEST_RUN(int10_07_moves_rows_down_and_blanks_the_top);
+TEST_RUN(int10_07_leaves_cells_outside_the_window);
+TEST_RUN(int10_07_full_screen_stays_on_the_page);
+TEST_RUN(int10_06_07_count_of_the_height_or_more_clears);
+TEST_RUN(int10_06_clamps_a_corner_past_the_screen);
+TEST_RUN(int10_06_07_empty_window_changes_nothing);
+TEST_RUN(int10_06_07_leave_cursor_and_registers);
+TEST_RUN(int10_06_scrolls_the_active_page);
+TEST_RUN(int10_06_does_nothing_in_a_graphics_mode);
 TEST_RUN(kbd_buffer_holds_15_keys_in_order);
 TEST_RUN(kbd_buffer_peek_leaves_the_key);
 TEST_RUN(irq1_queues_scan_code_and_ascii);
