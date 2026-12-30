@@ -1392,13 +1392,13 @@ TEST_CASE(irq1_extended_prefix_covers_one_code) {
     scan(0x48);                                     // up arrow
     call(BIOS_INT_KBD_IRQ1);
     TEST_ASSERT(bios_kbd_buffer_pop(&m.bios, &key, false));
-    TEST_ASSERT_EQ_U32(key >> 8, 0x48);
+    TEST_ASSERT_EQ_U32(key, 0x48E0);                // grey keys carry E0h in the low byte
     scan(0xE0);                                     // grey '/': extended, so not the '/' of the main block
     scan(0x35);
     call(BIOS_INT_KBD_IRQ1);
     call(BIOS_INT_KBD_IRQ1);
     TEST_ASSERT(bios_kbd_buffer_pop(&m.bios, &key, false));
-    TEST_ASSERT_EQ_U32(key >> 8, 0x35);
+    TEST_ASSERT_EQ_U32(key, 0xE02F);
     scan(0x35);                                     // the prefix is gone: plain '/'
     call(BIOS_INT_KBD_IRQ1);
     TEST_ASSERT(bios_kbd_buffer_pop(&m.bios, &key, false));
@@ -1473,6 +1473,370 @@ TEST_CASE(int16_02_returns_the_shift_flags) {
     TEST_ASSERT(call(BIOS_INT_KEYBOARD));
     TEST_ASSERT_EQ_U32(get8(REG_AL), 0x06);
     TEST_ASSERT(at_caller());
+}
+
+/* send one scan code through IRQ1 */
+static void press(u8 code) {
+    scan(code);
+    call(BIOS_INT_KBD_IRQ1);
+}
+/* send one scan code behind the E0 prefix */
+static void press_grey(u8 code) {
+    press(0xE0);
+    press(code);
+}
+/* oldest key word in the buffer, 0 when it is empty */
+static u16 next_key(void) {
+    u16 key = 0;
+    bios_kbd_buffer_pop(&m.bios, &key, false);
+    return key;
+}
+/* one of the three keyboard flag bytes */
+static u8 kbd_flags(u16 offset) {
+    return bios_bda_read8(&m.bios, offset);
+}
+/* INT 16h read with the function in AH, returns AX */
+static u16 read_key(u8 ah) {
+    set8(REG_AH, ah);
+    call(BIOS_INT_KEYBOARD);
+    return get16(REG_EAX);
+}
+TEST_CASE(post_reports_an_enhanced_keyboard) {
+    fresh_ready();
+    // Expected
+    TEST_ASSERT_EQ_U32(kbd_flags(BDA_KBD_FLAGS1), 0x00);
+    TEST_ASSERT_EQ_U32(kbd_flags(BDA_KBD_FLAGS2), 0x00);
+    TEST_ASSERT_EQ_U32(kbd_flags(BDA_KBD_FLAGS3), 0x10);    // bit 4 says the 101 key functions work
+}
+TEST_CASE(irq1_alt_picks_the_alt_column) {
+    fresh_ready();
+    press(0x38);                                    // Alt down
+    press(0x1E);                                    // A
+    press(0x02);                                    // 1
+    press(0x3B);                                    // F1
+    press(0x1C);                                    // Enter
+    // Expected
+    TEST_ASSERT_EQ_U32(next_key(), 0x1E00);
+    TEST_ASSERT_EQ_U32(next_key(), 0x7800);         // the scan code half changes too
+    TEST_ASSERT_EQ_U32(next_key(), 0x6800);
+    TEST_ASSERT_EQ_U32(next_key(), 0x1CF0);         // stored with the F0h marker
+    press(0xB8);                                    // Alt up
+    press(0x1E);
+    TEST_ASSERT_EQ_U32(next_key(), 0x1E61);
+}
+TEST_CASE(irq1_ctrl_picks_the_ctrl_column) {
+    fresh_ready();
+    press(0x1D);                                    // Ctrl down
+    press(0x1C);                                    // Enter
+    press(0x3B);                                    // F1
+    press(0x0E);                                    // Backspace
+    press(0x07);                                    // 6
+    // Expected
+    TEST_ASSERT_EQ_U32(next_key(), 0x1C0A);
+    TEST_ASSERT_EQ_U32(next_key(), 0x5E00);
+    TEST_ASSERT_EQ_U32(next_key(), 0x0E7F);
+    TEST_ASSERT_EQ_U32(next_key(), 0x071E);
+    press(0x02);                                    // Ctrl with 1 is no key at all
+    TEST_ASSERT_EQ_U32(next_key(), 0);
+    TEST_ASSERT_EQ_U32(eoi_count(), 6);             // still acknowledged
+}
+TEST_CASE(irq1_alt_wins_over_ctrl_and_ctrl_over_shift) {
+    fresh_ready();
+    press(0x2A);                                    // Shift down
+    press(0x1D);                                    // Ctrl down
+    press(0x1E);
+    TEST_ASSERT_EQ_U32(next_key(), 0x1E01);         // Ctrl column, Shift ignored
+    press(0x38);                                    // Alt down
+    press(0x1E);
+    TEST_ASSERT_EQ_U32(next_key(), 0x1E00);         // Alt column
+}
+TEST_CASE(irq1_shift_reaches_the_function_keys) {
+    fresh_ready();
+    press(0x3B);                                    // F1
+    press(0x57);                                    // F11
+    press(0x58);                                    // F12
+    TEST_ASSERT_EQ_U32(next_key(), 0x3B00);
+    TEST_ASSERT_EQ_U32(next_key(), 0x8500);
+    TEST_ASSERT_EQ_U32(next_key(), 0x8600);
+    press(0x36);                                    // right Shift down
+    press(0x3B);
+    press(0x57);
+    press(0x0F);                                    // Tab
+    // Expected
+    TEST_ASSERT_EQ_U32(next_key(), 0x5400);
+    TEST_ASSERT_EQ_U32(next_key(), 0x8700);
+    TEST_ASSERT_EQ_U32(next_key(), 0x0F00);         // back tab has no ASCII
+}
+TEST_CASE(irq1_num_lock_inverts_shift_on_the_keypad) {
+    fresh_ready();
+    press(0x47);                                    // keypad 7, Num Lock off
+    TEST_ASSERT_EQ_U32(next_key(), 0x4700);         // Home
+    press(0x2A);
+    press(0x47);
+    press(0xAA);
+    TEST_ASSERT_EQ_U32(next_key(), 0x4737);         // Shift gives the digit
+
+    press(0x45);                                    // Num Lock on
+    press(0xC5);
+    TEST_ASSERT_EQ_U32(kbd_flags(BDA_KBD_FLAGS1), 0x20);
+    press(0x47);
+    press(0x53);                                    // keypad period
+    TEST_ASSERT_EQ_U32(next_key(), 0x4737);
+    TEST_ASSERT_EQ_U32(next_key(), 0x532E);
+    press(0x2A);
+    press(0x47);
+    press(0x02);                                    // the top row does not follow Num Lock
+    TEST_ASSERT_EQ_U32(next_key(), 0x4700);         // Shift takes it back to Home
+    TEST_ASSERT_EQ_U32(next_key(), 0x0221);
+}
+TEST_CASE(irq1_grey_keys_queue_e0) {
+    fresh_ready();
+    press_grey(0x48);                               // grey Up
+    press_grey(0x47);                               // grey Home
+    press_grey(0x53);                               // grey Delete
+    press_grey(0x1C);                               // keypad Enter
+    press_grey(0x35);                               // keypad slash
+    // Expected
+    TEST_ASSERT_EQ_U32(next_key(), 0x48E0);
+    TEST_ASSERT_EQ_U32(next_key(), 0x47E0);
+    TEST_ASSERT_EQ_U32(next_key(), 0x53E0);
+    TEST_ASSERT_EQ_U32(next_key(), 0xE00D);
+    TEST_ASSERT_EQ_U32(next_key(), 0xE02F);
+
+    press(0x45);                                    // Num Lock makes no difference to them
+    press_grey(0x48);
+    TEST_ASSERT_EQ_U32(next_key(), 0x48E0);
+    press(0x2A);                                    // nor does Shift
+    press_grey(0x48);
+    TEST_ASSERT_EQ_U32(next_key(), 0x48E0);
+}
+TEST_CASE(irq1_grey_keys_follow_ctrl_and_alt) {
+    fresh_ready();
+    press(0x1D);                                    // Ctrl down
+    press_grey(0x48);
+    press_grey(0x1C);
+    press_grey(0x35);
+    press(0x9D);
+    TEST_ASSERT_EQ_U32(next_key(), 0x8DE0);
+    TEST_ASSERT_EQ_U32(next_key(), 0xE00A);
+    TEST_ASSERT_EQ_U32(next_key(), 0x9500);
+
+    press(0x38);                                    // Alt down
+    press_grey(0x48);
+    press_grey(0x53);
+    press_grey(0x1C);
+    TEST_ASSERT_EQ_U32(next_key(), 0x9800);         // scan code plus 50h
+    TEST_ASSERT_EQ_U32(next_key(), 0xA300);
+    TEST_ASSERT_EQ_U32(next_key(), 0xA600);
+    press(0x48);                                    // Alt with a keypad digit queues nothing
+    TEST_ASSERT_EQ_U32(next_key(), 0);
+}
+TEST_CASE(irq1_ignores_fake_shifts) {
+    fresh_ready();
+    press_grey(0x2A);                               // fake left Shift down
+    TEST_ASSERT_EQ_U32(kbd_flags(BDA_KBD_FLAGS1), 0x00);
+    press_grey(0x48);
+    press_grey(0xC8);
+    press_grey(0xAA);                               // fake left Shift up
+    TEST_ASSERT_EQ_U32(next_key(), 0x48E0);
+    TEST_ASSERT_EQ_U32(next_key(), 0);
+    TEST_ASSERT_EQ_U32(kbd_flags(BDA_KBD_FLAGS1), 0x00);
+
+    press(0x2A);                                    // a real Shift survives the fake release
+    press_grey(0xAA);
+    press_grey(0xB6);
+    TEST_ASSERT_EQ_U32(kbd_flags(BDA_KBD_FLAGS1), 0x02);
+    press_grey(0x36);                               // the prefix is used up by the fake one
+    press(0x1E);
+    TEST_ASSERT_EQ_U32(next_key(), 0x1E41);
+    TEST_ASSERT_EQ_U32(kbd_flags(BDA_KBD_FLAGS3) & 0x02, 0);
+}
+TEST_CASE(irq1_tracks_left_and_right_ctrl) {
+    fresh_ready();
+    press(0x1D);                                    // left Ctrl down
+    TEST_ASSERT_EQ_U32(kbd_flags(BDA_KBD_FLAGS1), 0x04);
+    TEST_ASSERT_EQ_U32(kbd_flags(BDA_KBD_FLAGS2), 0x01);
+    TEST_ASSERT_EQ_U32(kbd_flags(BDA_KBD_FLAGS3) & 0x0C, 0x00);
+    press_grey(0x1D);                               // right Ctrl down
+    TEST_ASSERT_EQ_U32(kbd_flags(BDA_KBD_FLAGS3) & 0x0C, 0x04);
+    press(0x9D);                                    // left Ctrl up, the right one is still held
+    TEST_ASSERT_EQ_U32(kbd_flags(BDA_KBD_FLAGS1), 0x04);
+    TEST_ASSERT_EQ_U32(kbd_flags(BDA_KBD_FLAGS2), 0x00);
+    press(0x2E);
+    TEST_ASSERT_EQ_U32(next_key(), 0x2E03);
+    press_grey(0x9D);                               // right Ctrl up
+    TEST_ASSERT_EQ_U32(kbd_flags(BDA_KBD_FLAGS1), 0x00);
+    TEST_ASSERT_EQ_U32(kbd_flags(BDA_KBD_FLAGS3) & 0x0C, 0x00);
+    TEST_ASSERT_EQ_U32(next_key(), 0);              // modifiers are never queued
+}
+TEST_CASE(irq1_tracks_left_and_right_alt) {
+    fresh_ready();
+    press_grey(0x38);                               // right Alt down
+    TEST_ASSERT_EQ_U32(kbd_flags(BDA_KBD_FLAGS1), 0x08);
+    TEST_ASSERT_EQ_U32(kbd_flags(BDA_KBD_FLAGS2), 0x00);
+    TEST_ASSERT_EQ_U32(kbd_flags(BDA_KBD_FLAGS3) & 0x0C, 0x08);
+    press(0x38);                                    // left Alt down
+    TEST_ASSERT_EQ_U32(kbd_flags(BDA_KBD_FLAGS2), 0x02);
+    press_grey(0xB8);                               // right Alt up, the left one is still held
+    TEST_ASSERT_EQ_U32(kbd_flags(BDA_KBD_FLAGS1), 0x08);
+    TEST_ASSERT_EQ_U32(kbd_flags(BDA_KBD_FLAGS3) & 0x0C, 0x00);
+    press(0xB8);                                    // left Alt up
+    TEST_ASSERT_EQ_U32(kbd_flags(BDA_KBD_FLAGS1), 0x00);
+    TEST_ASSERT_EQ_U32(kbd_flags(BDA_KBD_FLAGS2), 0x00);
+}
+TEST_CASE(irq1_lock_keys_toggle_and_report_held) {
+    fresh_ready();
+    press(0x3A);                                    // Caps Lock down
+    TEST_ASSERT_EQ_U32(kbd_flags(BDA_KBD_FLAGS1), 0x40);
+    TEST_ASSERT_EQ_U32(kbd_flags(BDA_KBD_FLAGS2), 0x40);
+    press(0xBA);                                    // up, the state stays and the held bit goes
+    TEST_ASSERT_EQ_U32(kbd_flags(BDA_KBD_FLAGS1), 0x40);
+    TEST_ASSERT_EQ_U32(kbd_flags(BDA_KBD_FLAGS2), 0x00);
+    press(0x46);                                    // Scroll Lock down
+    press(0x45);                                    // Num Lock down
+    TEST_ASSERT_EQ_U32(kbd_flags(BDA_KBD_FLAGS1), 0x70);
+    TEST_ASSERT_EQ_U32(kbd_flags(BDA_KBD_FLAGS2), 0x30);
+    press(0xC6);
+    press(0xC5);
+    TEST_ASSERT_EQ_U32(kbd_flags(BDA_KBD_FLAGS2), 0x00);
+
+    press(0x3A);                                    // a held key repeats its press
+    press(0x3A);                                    // and each repeat flips the state again
+    TEST_ASSERT_EQ_U32(kbd_flags(BDA_KBD_FLAGS1), 0x70);
+    TEST_ASSERT_EQ_U32(next_key(), 0);              // lock keys are never queued
+}
+TEST_CASE(irq1_insert_is_queued_without_a_state) {
+    fresh_ready();
+    press(0x52);                                    // keypad 0 Ins
+    press_grey(0x52);                               // grey Insert
+    // Expected
+    TEST_ASSERT_EQ_U32(next_key(), 0x5200);
+    TEST_ASSERT_EQ_U32(next_key(), 0x52E0);
+    TEST_ASSERT_EQ_U32(kbd_flags(BDA_KBD_FLAGS1), 0x00);
+}
+TEST_CASE(irq1_pause_does_not_toggle_num_lock) {
+    fresh_ready();
+    u8 pause[6] = {0xE1, 0x1D, 0x45, 0xE1, 0x9D, 0xC5};
+    for(u8 i=0; i<6; i++)
+        press(pause[i]);
+    // Expected
+    TEST_ASSERT_EQ_U32(kbd_flags(BDA_KBD_FLAGS1), 0x00);
+    TEST_ASSERT_EQ_U32(kbd_flags(BDA_KBD_FLAGS2), 0x00);
+    TEST_ASSERT_EQ_U32(kbd_flags(BDA_KBD_FLAGS3), 0x10);    // no prefix left behind
+    TEST_ASSERT_EQ_U32(next_key(), 0);
+    TEST_ASSERT_EQ_U32(eoi_count(), 6);
+    press(0x45);                                    // the real Num Lock still works
+    TEST_ASSERT_EQ_U32(kbd_flags(BDA_KBD_FLAGS1), 0x20);
+}
+TEST_CASE(irq1_drops_print_screen_and_ctrl_break) {
+    fresh_ready();
+    press_grey(0x2A);                               // Print Screen down
+    press_grey(0x37);
+    press_grey(0xB7);                               // and up
+    press_grey(0xAA);
+    press_grey(0x46);                               // Ctrl-Break down and up
+    press_grey(0xC6);
+    // Expected
+    TEST_ASSERT_EQ_U32(next_key(), 0);
+    TEST_ASSERT_EQ_U32(kbd_flags(BDA_KBD_FLAGS1), 0x00);
+    TEST_ASSERT_EQ_U32(kbd_flags(BDA_KBD_FLAGS2), 0x00);
+    press(0x37);                                    // the keypad star is still a key
+    TEST_ASSERT_EQ_U32(next_key(), 0x372A);
+}
+TEST_CASE(irq1_ignores_codes_past_the_table) {
+    fresh_ready();
+    press(0x59);
+    press(0x7F);
+    press_grey(0x5B);                               // a key newer than the table
+    // Expected
+    TEST_ASSERT_EQ_U32(next_key(), 0);
+    TEST_ASSERT_EQ_U32(eoi_count(), 4);
+    press(0x58);                                    // F12 is the last row
+    TEST_ASSERT_EQ_U32(next_key(), 0x8600);
+}
+TEST_CASE(int16_00_hides_the_grey_keys) {
+    fresh_ready();
+    u16 stored[7] = {0x48E0, 0xE00D, 0xE00A, 0xE02F, 0x1CF0, 0x00E0, 0x1E61};
+    u16 seen[7]   = {0x4800, 0x1C0D, 0x1C0A, 0x352F, 0x1C00, 0x00E0, 0x1E61};
+    for(u8 i=0; i<7; i++)
+        bios_kbd_buffer_push(&m.bios, stored[i]);
+    // Expected
+    int count_wrong = 0;
+    for(u8 i=0; i<7; i++)
+        if(read_key(0x00) != seen[i]) count_wrong++;
+    TEST_ASSERT_EQ_U32(count_wrong, 0);             // 00E0h is a typed character and stays
+    TEST_ASSERT(at_caller());
+}
+TEST_CASE(int16_10_returns_them_raw) {
+    fresh_ready();
+    u16 stored[6] = {0x48E0, 0xE00D, 0xE00A, 0xE02F, 0x1CF0, 0x00F0};
+    u16 seen[6]   = {0x48E0, 0xE00D, 0xE00A, 0xE02F, 0x1C00, 0x00F0};
+    for(u8 i=0; i<6; i++)
+        bios_kbd_buffer_push(&m.bios, stored[i]);
+    // Expected
+    int count_wrong = 0;
+    for(u8 i=0; i<6; i++)
+        if(read_key(0x10) != seen[i]) count_wrong++;
+    TEST_ASSERT_EQ_U32(count_wrong, 0);             // only the F0h marker is cleared
+}
+TEST_CASE(int16_01_and_11_peek_the_same_way) {
+    fresh_ready();
+    bios_kbd_buffer_push(&m.bios, 0x48E0);
+    set_flag(EFLAGS_ZF, true);
+    TEST_ASSERT_EQ_U32(read_key(0x01), 0x4800);
+    TEST_ASSERT(!flag(EFLAGS_ZF));
+    TEST_ASSERT_EQ_U32(read_key(0x11), 0x48E0);
+    TEST_ASSERT(!flag(EFLAGS_ZF));
+    TEST_ASSERT_EQ_U32(next_key(), 0x48E0);         // the buffer keeps the stored word
+}
+TEST_CASE(int16_05_stores_a_key) {
+    fresh_ready();
+    // Initial values
+    set16(REG_ECX, 0x1E61);
+    set8(REG_AL, 0xFF);
+    set8(REG_AH, 0x05);
+    TEST_ASSERT(call(BIOS_INT_KEYBOARD));
+    // Expected
+    TEST_ASSERT_EQ_U32(get8(REG_AL), 0x00);
+    TEST_ASSERT_EQ_U32(get16(REG_ECX), 0x1E61);
+    TEST_ASSERT_EQ_U32(read_key(0x00), 0x1E61);     // it comes back like a typed key
+    TEST_ASSERT(at_caller());
+}
+TEST_CASE(int16_05_reports_a_full_buffer) {
+    fresh_ready();
+    int count_wrong = 0;
+    for(u8 i=0; i<15; i++) {
+        set16(REG_ECX, 0x1000 + i);
+        set8(REG_AH, 0x05);
+        call(BIOS_INT_KEYBOARD);
+        if(get8(REG_AL) != 0x00) count_wrong++;
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    set16(REG_ECX, 0x2222);                         // one more than it holds
+    set8(REG_AH, 0x05);
+    call(BIOS_INT_KEYBOARD);
+    // Expected
+    TEST_ASSERT_EQ_U32(get8(REG_AL), 0x01);
+    TEST_ASSERT_EQ_U32(next_key(), 0x1000);         // the oldest key was not overwritten
+}
+TEST_CASE(int16_12_returns_both_flag_bytes) {
+    fresh_ready();
+    press_grey(0x1D);                               // right Ctrl
+    press(0x38);                                    // left Alt
+    press(0x3A);                                    // Caps Lock held
+    set8(REG_AH, 0x12);
+    TEST_ASSERT(call(BIOS_INT_KEYBOARD));
+    // Expected
+    TEST_ASSERT_EQ_U32(get8(REG_AL), 0x4C);         // Ctrl, Alt, Caps Lock active
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x46);         // left Alt, right Ctrl, Caps Lock held
+    TEST_ASSERT(at_caller());
+
+    press(0xBA);                                    // Caps Lock up
+    press(0x1D);                                    // left Ctrl joins
+    set8(REG_AH, 0x12);
+    call(BIOS_INT_KEYBOARD);
+    TEST_ASSERT_EQ_U32(get8(REG_AL), 0x4C);
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x07);         // prefix bits of 96h never leak in
 }
 
 /* ---------------------------------------------------------------- time */
@@ -2328,6 +2692,28 @@ TEST_RUN(int16_00_returns_the_oldest_key);
 TEST_RUN(int16_00_waits_on_its_stub_for_irq1);
 TEST_RUN(int16_01_reports_through_zf);
 TEST_RUN(int16_02_returns_the_shift_flags);
+TEST_RUN(post_reports_an_enhanced_keyboard);
+TEST_RUN(irq1_alt_picks_the_alt_column);
+TEST_RUN(irq1_ctrl_picks_the_ctrl_column);
+TEST_RUN(irq1_alt_wins_over_ctrl_and_ctrl_over_shift);
+TEST_RUN(irq1_shift_reaches_the_function_keys);
+TEST_RUN(irq1_num_lock_inverts_shift_on_the_keypad);
+TEST_RUN(irq1_grey_keys_queue_e0);
+TEST_RUN(irq1_grey_keys_follow_ctrl_and_alt);
+TEST_RUN(irq1_ignores_fake_shifts);
+TEST_RUN(irq1_tracks_left_and_right_ctrl);
+TEST_RUN(irq1_tracks_left_and_right_alt);
+TEST_RUN(irq1_lock_keys_toggle_and_report_held);
+TEST_RUN(irq1_insert_is_queued_without_a_state);
+TEST_RUN(irq1_pause_does_not_toggle_num_lock);
+TEST_RUN(irq1_drops_print_screen_and_ctrl_break);
+TEST_RUN(irq1_ignores_codes_past_the_table);
+TEST_RUN(int16_00_hides_the_grey_keys);
+TEST_RUN(int16_10_returns_them_raw);
+TEST_RUN(int16_01_and_11_peek_the_same_way);
+TEST_RUN(int16_05_stores_a_key);
+TEST_RUN(int16_05_reports_a_full_buffer);
+TEST_RUN(int16_12_returns_both_flag_bytes);
 TEST_RUN(irq0_counts_ticks_and_acknowledges);
 TEST_RUN(irq0_wraps_at_midnight);
 TEST_RUN(irq0_runs_the_floppy_motor_timeout);
