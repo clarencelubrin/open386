@@ -70,6 +70,15 @@ enum fdc_event {
     FDC_EVENT_TRANSFER      // READ DATA / WRITE DATA / READ ID execution
 };
 
+enum fdc_error {
+    FDC_DIRECT_OK = 0,
+    FDC_DIRECT_NO_DRIVE,    // drive number is not 0 or 1
+    FDC_DIRECT_NO_DISK,     // nothing inserted
+    FDC_DIRECT_BAD_ADDRESS, // CHS out of range, or the run passes the end of the image
+    FDC_DIRECT_PROTECTED,   // write to a protected disk
+    FDC_DIRECT_IO,          // the host seek, read or write failed
+};
+
 typedef struct fdc_drive {
     bool present;
     FILE *image;

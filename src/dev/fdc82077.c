@@ -637,53 +637,53 @@ u64 fdc_next_deadline(const FDC82077 *fdc) {
 /* Directly read sectors for HLE bios */
 int fdc_read_sectors_direct(FDC82077 *fdc, u8 drive, u8 cyl, u8 head, u8 sector, u8 count, u8 *dst) {
     // Valdiate the drive, presence, and CHS
-    if(drive >= 2) return -1;
+    if(drive >= 2) return FDC_DIRECT_NO_DRIVE;
     FDCDrive *d = &fdc->drives[drive];
 
     // Validate the CHS, cylinder and head in range, 
     // sector from 1 to the track's sector count.
-    if(!d->present || d->image == NULL)     return -1;
-    if(cyl >= d->cylinders)                 return -1;
-    if(head >= d->heads)                    return -1;
-    if(sector == 0 || sector > d->sectors)  return -1;
+    if(!d->present || d->image == NULL)     return FDC_DIRECT_NO_DISK;
+    if(cyl >= d->cylinders)                 return FDC_DIRECT_BAD_ADDRESS;
+    if(head >= d->heads)                    return FDC_DIRECT_BAD_ADDRESS;
+    if(sector == 0 || sector > d->sectors)  return FDC_DIRECT_BAD_ADDRESS;
     // Zero count succeeds without doing anything
-    if(count == 0)                          return 0;
+    if(count == 0)                          return FDC_DIRECT_OK;
 
     // Validate the range againts the image
     // Check that lba + count fits inside the image
     u32 lba = fdc_lba_from_chs(d, cyl, head, sector);
     u32 offset = lba * 512;
     u32 length = count * 512;
-    if(offset + length > d->image_size)     return -1;
+    if(offset + length > d->image_size)     return FDC_DIRECT_BAD_ADDRESS;
 
     // Seek to lba * 512 and move count * 512 bytes
-    if(fseek(d->image, offset, SEEK_SET) != 0)      return -1;
-    if(fread(dst, 1, length, d->image) != length)   return -1;
+    if(fseek(d->image, offset, SEEK_SET) != 0)      return FDC_DIRECT_IO;
+    if(fread(dst, 1, length, d->image) != length)   return FDC_DIRECT_IO;
     return 0;
 }
 /* Directly write sectors for HLE bios */
 int fdc_write_sectors_direct(FDC82077 *fdc, u8 drive, u8 cyl, u8 head, u8 sector, u8 count, const u8 *src) {
     // Valdiate the drive, presence, and CHS
     // Check that lba + count fits inside the image
-    if(drive >= 2) return -1;
+    if(drive >= 2) return FDC_DIRECT_NO_DRIVE;
     FDCDrive *d = &fdc->drives[drive];
-    if(!d->present || d->image == NULL)     return -1;
-    if(cyl >= d->cylinders)                 return -1;
-    if(head >= d->heads)                    return -1;
-    if(sector == 0 || sector > d->sectors) return -1;
-    if(count == 0)                          return 0;    // nothing to do
+    if(!d->present || d->image == NULL)     return FDC_DIRECT_NO_DISK;
+    if(cyl >= d->cylinders)                 return FDC_DIRECT_BAD_ADDRESS;
+    if(head >= d->heads)                    return FDC_DIRECT_BAD_ADDRESS;
+    if(sector == 0 || sector > d->sectors)  return FDC_DIRECT_BAD_ADDRESS;
+    if(count == 0)                          return FDC_DIRECT_OK;    // nothing to do
 
     // Validate the range againts the image
     u32 lba = fdc_lba_from_chs(d, cyl, head, sector);
     u32 offset = lba * 512;
     u32 length = count * 512;
-    if(offset + length > d->image_size)     return -1;
-    if(d->write_protected)                  return -1;
+    if(offset + length > d->image_size)     return FDC_DIRECT_BAD_ADDRESS;
+    if(d->write_protected)                  return FDC_DIRECT_PROTECTED;
 
     // Seek to lba * 512 and move count * 512 bytes
     // The write refuses a protected disk and flushes afterwards
-    if(fseek(d->image, offset, SEEK_SET) != 0)       return -1;
-    if(fwrite(src, 1, length, d->image) != length)   return -1;
+    if(fseek(d->image, offset, SEEK_SET) != 0)       return FDC_DIRECT_IO;
+    if(fwrite(src, 1, length, d->image) != length)   return FDC_DIRECT_IO;
     fflush(d->image);
     return 0;
 }
