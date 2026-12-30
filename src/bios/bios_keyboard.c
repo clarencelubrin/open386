@@ -10,13 +10,13 @@
 // scan code set 1 -> ASCII, index = make code 00h..39h; 0 = no ASCII
 static const u8 ascii_normal[0x3A] = {
     0,   0x1B,'1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '=', 0x08,0x09,   // 00-0F
-    'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p', '[', ']', 0x0D,0,   'a', 's',    // 10-1F
+    'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p', '[', ']', 0x0D, 0, 'a', 's',     // 10-1F
     'd', 'f', 'g', 'h', 'j', 'k', 'l', ';', '\'','`', 0,   '\\','z', 'x', 'c', 'v',    // 20-2F
     'b', 'n', 'm', ',', '.', '/', 0,   '*', 0,   ' '                                   // 30-39
 };
 static const u8 ascii_shifted[0x3A] = {
     0,   0x1B,'!', '@', '#', '$', '%', '^', '&', '*', '(', ')', '_', '+', 0x08,0x09,
-    'Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P', '{', '}', 0x0D,0,   'A', 'S',
+    'Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P', '{', '}', 0x0D, 0, 'A', 'S',
     'D', 'F', 'G', 'H', 'J', 'K', 'L', ':', '"', '~', 0,   '|', 'Z', 'X', 'C', 'V',
     'B', 'N', 'M', '<', '>', '?', 0,   '*', 0,   ' '
 };
@@ -70,7 +70,7 @@ void bios_int16_keyboard(BIOS *bios, CPU *cpu) {
         // Read a key, waiting if there is none
         case 0x00:
         case 0x10:
-            if(bios_kbd_buffer_pop(bios, &key, false))     // false = remove it from the buffer
+            if(bios_kbd_buffer_pop(bios, &key, false))      // false = remove it from the buffer
                 cpu_set_reg(cpu, REG_EAX, SIZE_WORD, key);  // AH = scan code, AL = ASCII
             else {
                 // nothing yet: stay on this stub and let IRQ1 deliver a key
@@ -142,7 +142,7 @@ void bios_irq1_keyboard(BIOS *bios, CPU *cpu) {
         bios_bda_write8(bios, BDA_KBD_FLAGS1, flags);
         goto done;
     }
-    if( make == 0x3A ) {                // Caps Lock: flips on each press
+    if(make == 0x3A) {                // Caps Lock: flips on each press
         if(!released)
             bios_bda_write8(bios, BDA_KBD_FLAGS1, flags ^ 0x40);
         goto done;

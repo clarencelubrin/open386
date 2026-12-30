@@ -36,9 +36,15 @@ enum log_category {
     LOGC_ALL     = 0x7FFFFFFF
 };
 
+#define LOG_HOOK_TEXT_MAX 256   // longest message a hook is handed, the rest is cut
+
+/* Receives one formatted message, without the level label or a newline */
+typedef void (*log_hook_fn)(enum log_level level, const char *text, void *ctx);
+
 void log_init(enum log_level max_level, u32 categories, FILE *sink);
 void log_set_level(enum log_level max_level);
 void log_set_categories(u32 categories);
+void log_set_hook(log_hook_fn fn, void *ctx);
 bool log_enabled(enum log_level level, u32 category);
 void log_msg(enum log_level level, u32 category, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
 const char *log_level_name(enum log_level level);
