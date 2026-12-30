@@ -111,6 +111,7 @@ void bios_post(BIOS *bios) {
     bios_bda_write16(bios, BDA_MEMORY_KB, bios->base_mem_kb);
     bios_bda_write16(bios, BDA_KBD_BUF_HEAD, BDA_KBD_BUFFER);
     bios_bda_write16(bios, BDA_KBD_BUF_TAIL, BDA_KBD_BUFFER);
+    bios_bda_write8(bios, BDA_KBD_FLAGS3, 0x10);          // enhanced keyboard installed
 
     bios_bda_write8(bios, BDA_VIDEO_MODE, 0x03);
     bios_bda_write16(bios, BDA_VIDEO_COLS, 80);
