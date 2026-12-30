@@ -46,12 +46,12 @@ means comparing two logs instead of guessing.
 
 ## Requirements
 
-| Package | Needed for | Required? |
-|---|---|---|
-| GCC (or Clang) with C11, GNU make 4.0+ | building anything | yes |
-| ncurses, wide-character build (`ncursesw`) | the terminal display, `-display term` (the default) | optional |
-| SDL2 | the window display, `-display sdl` | optional |
-| NASM | the assembly tests, `make test-asm` | only for those tests |
+| Package | Needed for |
+|---|---|
+| GCC (or Clang) with C11, GNU make 4.0+ | building anything |
+| ncurses, wide-character build (`ncursesw`) | the terminal display, `-display term` (the default) |
+| SDL2 | the window display, `-display sdl` |
+| NASM | the assembly tests, `make test-asm` |
 
 The Makefile finds the display libraries through their config scripts, `ncursesw6-config`
 and `sdl2-config`. Both ship in the development packages, so the runtime library alone is
