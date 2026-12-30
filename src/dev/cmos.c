@@ -77,6 +77,11 @@ static u64 guess_seconds(CMOSRtc *cmos, u64 now) {
 static u32 encode(CMOSRtc *cmos, u32 v) {
     return (cmos->ram[CMOS_STATUS_B] & CMOS_STATUS_B_BINARY) ? v : cmos_to_bcd(v);
 }
+static u8 decode(CMOSRtc *cmos, u8 v) {
+    if(cmos->ram[CMOS_STATUS_B] & CMOS_STATUS_B_BINARY)
+        return v;
+    return cmos_from_bcd(v);
+}
 static bool check_uip(CMOSRtc *cmos, u64 now) {
     u64 frac = (now - cmos->base_cycle) % cmos->core_hz;
     return frac >= cmos->core_hz - cmos->core_hz / 4096;        // ~244 microsec window before the boundary
@@ -114,6 +119,55 @@ static void refresh_clock(CMOSRtc *cmos, u64 now) {
     cmos->ram[CMOS_MONTH] = encode(cmos, tm_ptr->tm_mon + 1);           // tm_mon is 0-11
     cmos->ram[CMOS_YEAR] = encode(cmos, tm_ptr->tm_year % 100);         // cap to 99 yrs
     cmos->ram[CMOS_CENTURY] = encode(cmos, (tm_ptr->tm_year + 1900) / 100); // century
+}
+static bool is_leap(u32 year) {
+    return (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+}
+/* Seconds from 1970-01-01 00:00:00 to the given date and time. month is 1-12, day is 1-31. */
+static u64 to_epoch(u32 year, u8 month, u8 day, u8 hour, u8 min, u8 sec) {
+    static const u16 before_month[12] = {0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334};
+    
+    // whole years before this one
+    u32 y = year - 1;                                      
+    u64 days = (u64) y * 365 + y / 4 - y / 100 + y / 400;
+    days = days - 719162;
+
+    // whole months before this one
+    days = days + before_month[month - 1];
+    if(month > 2 && is_leap(year))
+        days = days + 1;
+
+    // whole days before this one
+    days = days + (day - 1);                 
+
+    return days * 86400 + (u64) hour * 3600 + (u64) min * 60 + sec;
+}
+/* The guest changed the clock registers, make the time in the RAM the new starting point. */
+static void rebase_clock(CMOSRtc *cmos, u64 now) {
+    // Decode the fields the guest left in the RAM
+    u8 raw_hour = cmos->ram[CMOS_HOURS];
+    u8 sec   = decode(cmos, cmos->ram[CMOS_SECONDS]);
+    u8 min   = decode(cmos, cmos->ram[CMOS_MINUTES]);
+    u8 day   = decode(cmos, cmos->ram[CMOS_DAY_OF_MONTH]);
+    u8 month = decode(cmos, cmos->ram[CMOS_MONTH]);
+    u32 year = (u32) decode(cmos, cmos->ram[CMOS_CENTURY]) * 100 + decode(cmos, cmos->ram[CMOS_YEAR]);
+    u8 hour;
+    if(cmos->ram[CMOS_STATUS_B] & CMOS_STATUS_B_24H)
+        hour = decode(cmos, raw_hour);
+    else {
+        hour = decode(cmos, raw_hour & 0x7F) % 12;      // 12 AM is hour 0
+        if(raw_hour & 0x80) hour = hour + 12;           // bit 7 is the PM flag
+    }
+
+    // Refuse a date that cannot be converted, the old time keeps running
+    if(sec > 59 || min > 59 || hour > 23)        return;
+    if(day < 1 || day > 31 || month < 1 || month > 12 || year < 1970) return;
+    if(month == 2 && day > 28 && !is_leap(year)) return;
+    
+    // The clock now counts from this moment
+    cmos->base_time = (time_t) to_epoch(year, month, day, hour, min, sec);
+    cmos->base_cycle = now;
+    cmos->next_update_cycle = now + cmos->core_hz;
 }
 /* Store core_hz, copy the IRQ line, call reset */
 void cmos_init(CMOSRtc *cmos, u32 core_hz, const IRQLine *irq8) {
@@ -183,7 +237,8 @@ u32 cmos_io_read(void *ctx, u16 port, u8 size) {
     // Port 0x71 read
     // Case 0x00..0x09, 0x32
     if(idx <= 0x09 || idx == 0x32) {
-        if(!(cmos->ram[CMOS_STATUS_B] & CMOS_STATUS_B_SET)) refresh_clock(cmos, *cmos->clock);
+        if(!(cmos->ram[CMOS_STATUS_B] & CMOS_STATUS_B_SET)) 
+            refresh_clock(cmos, *cmos->clock);
         return cmos->ram[idx];
     } 
     // Case CMOS_STATUS_A
@@ -224,11 +279,25 @@ void cmos_io_write(void *ctx, u16 port, u8 size, u32 value) {
             cmos->ram[CMOS_STATUS_A] = (cmos->ram[CMOS_STATUS_A] & 0x80) | (v & 0x7F);
             reprogram_periodic(cmos, now);
             break;
-        case CMOS_STATUS_B:
+        case CMOS_STATUS_B: {
+            u8 old = cmos->ram[CMOS_STATUS_B];
+            bool set_on  = !(old & CMOS_STATUS_B_SET) &&  (v & CMOS_STATUS_B_SET);
+            bool set_off =  (old & CMOS_STATUS_B_SET) && !(v & CMOS_STATUS_B_SET);
+
+            // SET turns on
+            // bring the registers up to date, they stay frozen from here
+            if(set_on) refresh_clock(cmos, now);
+
             cmos->ram[CMOS_STATUS_B] = v;
+
+            // SET turns off
+            // the registers hold the time the guest wants, count from it
+            if(set_off) rebase_clock(cmos, now);
+
             reprogram_periodic(cmos, now);
             update_irq(cmos);
             break;
+        }
         default:
             cmos->ram[cmos->index] = v;
     }

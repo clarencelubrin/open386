@@ -2,18 +2,23 @@
 /********************************************* BIOS Time Services *********************************************
  * @file bios_time.c
  * @author Lubrin, Clarence, U.
- * @details INT 1Ah time services (00h ticks, 02h RTC time) and the IRQ0 tick handler (stub, M0).
+ * @details INT 1Ah time services and the IRQ0 tick handler.
  */
 #include "bios/bios.h"
 #include "machine/machine.h"
 
-/* helper: read one CMOS register through the index/data ports */
+/* Read one CMOS register through the index/data ports */
 static u8 cmos_read(BIOS *bios, u8 reg) {
     Machine *m = bios->m;
     io_write(&m->io, 0x70, 1, reg);     // select the register
     return io_read(&m->io, 0x71, 1);    // read its value
 }
-
+/* Write one CMOS register through the index/data ports */
+static void cmos_write(BIOS *bios, u8 reg, u8 value) {
+    Machine *m = bios->m;
+    io_write(&m->io, 0x70, 1, reg);     // select the register
+    io_write(&m->io, 0x71, 1, value);   // store its value
+}
 /* INT 1Ah: tick count since midnight and the real-time clock's time of day. */
 void bios_int1a_time(BIOS *bios, CPU *cpu) {
     // AH selects the function, as in every BIOS service.
@@ -60,6 +65,66 @@ void bios_int1a_time(BIOS *bios, CPU *cpu) {
             cpu_set_reg(cpu, REG_CL, SIZE_BYTE, minutes);
             cpu_set_reg(cpu, REG_DH, SIZE_BYTE, seconds);
             cpu_set_reg(cpu, REG_DL, SIZE_BYTE, 0);     // no daylight saving
+            bios_set_carry(cpu, false);
+            break;
+        }
+
+        // Set the real-time clock's time
+        // CH, CL and DH are hours, minutes and seconds in BCD, DL bit 0 is daylight saving
+        // SET freezes the clock while the three registers change
+        // Clearing it makes the device count from the new time
+        case 0x03: {
+            u8 hours    = cpu_get_reg(cpu, REG_CH, SIZE_BYTE);
+            u8 minutes  = cpu_get_reg(cpu, REG_CL, SIZE_BYTE);
+            u8 seconds  = cpu_get_reg(cpu, REG_DH, SIZE_BYTE);
+            u8 dst      = cpu_get_reg(cpu, REG_DL, SIZE_BYTE) & 0x01;
+            u8 status_b = cmos_read(bios, 0x0B);
+
+            cmos_write(bios, 0x0B, status_b | 0x80);        // SET on
+            cmos_write(bios, 0x00, seconds);
+            cmos_write(bios, 0x02, minutes);
+            cmos_write(bios, 0x04, hours);
+
+            // keep the periodic and alarm enables, 24-hour, BCD, SET off
+            status_b = (status_b & 0x60) | 0x02 | dst;
+            cmos_write(bios, 0x0B, status_b);
+            bios_set_carry(cpu, false);
+            break;
+        }
+
+        // Read the real-time clock's date
+        // Registers 32h, 09h, 08h and 07h are century, year, month and day
+        // They are stored in BCD, which is also the format the caller expects
+        case 0x04: {
+            u8 century = cmos_read(bios, 0x32);             // already BCD
+            u8 year    = cmos_read(bios, 0x09);
+            u8 month   = cmos_read(bios, 0x08);
+            u8 day     = cmos_read(bios, 0x07);
+
+            cpu_set_reg(cpu, REG_CH, SIZE_BYTE, century);
+            cpu_set_reg(cpu, REG_CL, SIZE_BYTE, year);
+            cpu_set_reg(cpu, REG_DH, SIZE_BYTE, month);
+            cpu_set_reg(cpu, REG_DL, SIZE_BYTE, day);
+            bios_set_carry(cpu, false);
+            break;
+        }
+
+        // Set the real-time clock's date
+        // CH, CL, DH and DL are century, year, month and day in BCD
+        // The other bits of status B stay as they were
+        case 0x05: {
+            u8 century  = cpu_get_reg(cpu, REG_CH, SIZE_BYTE);
+            u8 year     = cpu_get_reg(cpu, REG_CL, SIZE_BYTE);
+            u8 month    = cpu_get_reg(cpu, REG_DH, SIZE_BYTE);
+            u8 day      = cpu_get_reg(cpu, REG_DL, SIZE_BYTE);
+            u8 status_b = cmos_read(bios, 0x0B);
+
+            cmos_write(bios, 0x0B, status_b | 0x80);        // SET on
+            cmos_write(bios, 0x32, century);
+            cmos_write(bios, 0x09, year);
+            cmos_write(bios, 0x08, month);
+            cmos_write(bios, 0x07, day);
+            cmos_write(bios, 0x0B, status_b & 0x7F);        // SET off
             bios_set_carry(cpu, false);
             break;
         }

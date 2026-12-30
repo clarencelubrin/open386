@@ -167,7 +167,7 @@ void bios_scroll_window(BIOS *bios, u8 lines, u8 attr, u8 top, u8 left, u8 botto
     if(mode != 0x02 && mode != 0x03) return;
     
     // Clamp and validate the window
-    u16 rows = bios_bda_read8(bios, BDA_VIDEO_ROWS) + 1; // 25
+    u16 rows = bios_bda_read8(bios, BDA_VIDEO_ROWS) + 1;  // 25
     u16 cols = bios_bda_read16(bios, BDA_VIDEO_COLS);     // 80
     if(bottom >= rows) bottom = rows - 1;
     if(right  >= cols) right  = cols - 1;
