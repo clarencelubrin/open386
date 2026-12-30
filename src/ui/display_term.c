@@ -2,8 +2,9 @@
 /********************************************* Terminal Display *********************************************
  * @file display_term.c
  * @author Lubrin, Clarence, U.
- * @details Curses terminal front end for VGA text mode: the 80x25 screen drawn in the host terminal with its
- *          colours and CP437 glyphs, typed characters turned into scan code set 1 for the 8042.
+ * @details Curses terminal front end for VGA text mode: the 80x25 screen drawn in the middle of the host terminal
+ *          with its colours and CP437 glyphs, typed characters turned into scan code set 1 for the 8042.
+ *          Log messages would scribble over the screen, so the newest one is shown on the status line instead.
  *          Compile-time optional: on when ncursesw is installed (-Dopen386_WITH_CURSES), otherwise init fails cleanly.
  */
 #ifdef open386_WITH_CURSES
@@ -16,6 +17,7 @@
 
 #ifdef open386_WITH_CURSES
 #include <locale.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
 #include <wchar.h>
@@ -29,7 +31,7 @@
 typedef struct term_state {
     bool colors;            // terminal can show colour at all
     bool wide_pairs;        // 16 colours and 256 pairs: bright colours are real, not faked with bold
-    bool graphics_shown;    // the graphics-mode notice is already on screen
+    char log_line[LOG_HOOK_TEXT_MAX + 16];  // newest log message with its level label, for the status line
     u8   cells[VGA_TEXT_MAX_COLS * VGA_TEXT_MAX_ROWS * 2];  // (character, attribute) pairs from vga_render_text
 } TermState;
 
@@ -69,6 +71,37 @@ static void restore_terminal(void) {
     if(curses_active && !isendwin())
         endwin();
     curses_active = false;
+}
+/* helper: log hook, keeps the newest message for the status line instead of printing over the screen */
+static void keep_log_line(enum log_level level, const char *text, void *ctx) {
+    TermState *s = ctx;
+    // Once the terminal is given back there is no screen to protect
+    if(!curses_active || isendwin()) {
+        fprintf(stderr, "[%s] %s\n", log_level_name(level), text);
+        return;
+    }
+    snprintf(s->log_line, sizeof(s->log_line), "[%s] %s", log_level_name(level), text);
+}
+/* helper: where a block of rows x cols starts so that it sits in the middle of the terminal, 0 when it does not fit */
+static void center_of(int rows, int cols, int *out_row, int *out_col) {
+    int term_rows, term_cols;
+    getmaxyx(stdscr, term_rows, term_cols);
+    *out_row = term_rows > rows ? (term_rows - rows) / 2 : 0;
+    *out_col = term_cols > cols ? (term_cols - cols) / 2 : 0;
+}
+/* helper: the status line at (row, col), at most width cells: the quit hint, then the newest log message */
+static void draw_status(const TermState *s, int row, int col, int width) {
+    int term_rows, term_cols;
+    getmaxyx(stdscr, term_rows, term_cols);
+    if(row >= term_rows) return;                // no spare row under the guest screen
+    if(width > term_cols - col) width = term_cols - col;
+
+    int hint = (int) sizeof(TERM_STATUS_TEXT) - 1;
+    attrset(A_REVERSE);
+    mvaddnstr(row, col, TERM_STATUS_TEXT, width);
+    attrset(A_NORMAL);
+    if(s->log_line[0] != '\0' && width > hint + 2)
+        mvaddnstr(row, col + hint + 2, s->log_line, width - hint - 2);
 }
 /* helper: the curses attributes and colour pair that show one VGA attribute byte */
 static void attr_of(const TermState *s, u8 attr, bool blink_mode, attr_t *out_attrs, short *out_pair) {
@@ -160,6 +193,10 @@ static int term_init(Display *d, const Config *cfg) {
     erase();
     refresh();
 
+    // Logs on the terminal would land in the middle of the picture, a redirected stderr is left alone
+    if(isatty(STDERR_FILENO))
+        log_set_hook(keep_log_line, s);
+
     d->priv     = s;
     d->headless = false;
     d->frames   = 0;
@@ -173,34 +210,34 @@ static void term_shutdown(Display *d) {
     // Without endwin the shell is left with echo off and no line editing
     curs_set(1);                    // a frame may have hidden it
     restore_terminal();
+    log_set_hook(NULL, NULL);       // the state it writes to is about to go
     free(s);
     d->priv = NULL;
 }
-/* Draw the VGA text screen: every cell with its colours, then the hardware cursor. */
+/* Draw the VGA text screen in the middle of the terminal: every cell with its colours, then the hardware cursor. */
 static void term_render_text(Display *d, const VGA *vga) {
     TermState *s = d->priv;
     if(s == NULL) return;
-
-    // Leaving a graphics mode: wipe the notice
-    if(s->graphics_shown) {
-        erase();
-        s->graphics_shown = false;
-    }
 
     // Ask the VGA for the cells
     // cursor is a cell index, FFFFh when the cursor is off or outside the screen
     u16 cols = 0, rows = 0, cursor = 0xFFFF;
     vga_render_text(vga, s->cells, &cols, &rows, &cursor);
 
+    // Start from a blank terminal every frame, so nothing is left around the guest screen
+    // after a resize, a mode change or a stray write. curses still only sends the cells that changed
+    erase();
+
     // The terminal may be smaller than the guest screen, never draw outside it
-    int term_rows, term_cols;
+    // The status line counts as one more row, so the two are centred together
+    int term_rows, term_cols, top, left;
     getmaxyx(stdscr, term_rows, term_cols);
+    center_of(rows + 1, cols, &top, &left);
     int show_rows = rows < term_rows ? rows : term_rows;
     int show_cols = cols < term_cols ? cols : term_cols;
     bool blink_mode = (vga->ac[VGA_AC_MODE] & 0x08) != 0;   // bit 3: attribute bit 7 blinks
 
     // Cells
-    // curses compares with what is already on screen and only sends the cells that changed
     for(int row = 0; row < show_rows; row++)
         for(int col = 0; col < show_cols; col++) {
             const u8 *cell = &s->cells[2 * (row * cols + col)];
@@ -210,15 +247,11 @@ static void term_render_text(Display *d, const VGA *vga) {
             cchar_t out;
             attr_of(s, cell[1], blink_mode, &attrs, &pair);
             setcchar(&out, text, attrs, pair, NULL);
-            mvadd_wch(row, col, &out);                      // ERR on the bottom-right cell is expected
+            mvadd_wch(top + row, left + col, &out);         // ERR on the bottom-right cell is expected
         }
 
-    // Status line, only when the terminal has a spare row under the guest screen
-    if(rows < term_rows) {
-        attrset(A_REVERSE);
-        mvaddnstr(rows, 0, TERM_STATUS_TEXT, term_cols);
-        attrset(A_NORMAL);
-    }
+    // Status line, under the guest screen and as wide as it
+    draw_status(s, top + rows, left, cols);
 
     // Cursor
     int cur_row = cols ? cursor / cols : 0;
@@ -227,25 +260,27 @@ static void term_render_text(Display *d, const VGA *vga) {
         curs_set(0);                // hidden by the guest, or outside the terminal
     else {
         curs_set(1);
-        move(cur_row, cur_col);
+        move(top + cur_row, left + cur_col);
     }
     refresh();
     d->frames++;
 }
-/* Graphics modes cannot be drawn with characters: show a one-line notice instead. */
+/* Graphics modes cannot be drawn with characters: show a notice in the middle of the terminal instead. */
 static void term_render_graphics(Display *d, const VGA *vga) {
     TermState *s = d->priv;
     if(s == NULL) return;
 
-    // Written once, not every frame
-    if(!s->graphics_shown) {
-        erase();
-        mvprintw(0, 0, "[graphics %ux%u: a terminal shows text modes only, use -display sdl]", vga->width, vga->height);
-        mvaddstr(1, 0, TERM_STATUS_TEXT);
-        curs_set(0);
-        refresh();
-        s->graphics_shown = true;
-    }
+    char notice[80];
+    int len = snprintf(notice, sizeof(notice), "[graphics %ux%u: a terminal shows text modes only, use -display sdl]",
+                       vga->width, vga->height);
+    int top, left;
+    center_of(2, len, &top, &left);
+
+    erase();
+    mvaddnstr(top, left, notice, COLS - left);
+    draw_status(s, top + 1, left, len);
+    curs_set(0);
+    refresh();
     d->frames++;
 }
 /* Drain the typed keys into the 8042 as scan codes. False when the quit key was pressed. */
