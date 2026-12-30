@@ -30,6 +30,7 @@
 #define BIOS_STUB_BASE          0xE100
 #define BIOS_STUB_COUNT         11
 #define BIOS_DISKETTE_TABLE     0xEFC7
+#define BIOS_FONT_8X16          0xD000
 #define RESET_TARGET            0xE05B
 
 #define KBD_BUF_START  BDA_KBD_BUFFER            // 1Eh: first word of the buffer

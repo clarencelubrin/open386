@@ -1069,6 +1069,192 @@ TEST_CASE(int10_06_does_nothing_in_a_graphics_mode) {
     // Expected: no character cell is written
     TEST_ASSERT_EQ_U32(changed_outside(1, 1, 0, 0), 0);
 }
+/* how many of the 4096 font bytes in plane 2 at base differ from the ROM font */
+static u32 font_wrong(u32 base) {
+    u32 count_wrong = 0;
+    for(u32 c=0; c<256; c++)
+        for(u32 r=0; r<VGA_FONT_HEIGHT; r++)
+            if(m.vga.vram[2][base + c * VGA_FONT_STRIDE + r] != vga_font_8x16[c * VGA_FONT_HEIGHT + r])
+                count_wrong++;
+    return count_wrong;
+}
+/* INT 10h AH=11h subfunction al with BH and BL loaded */
+static bool chargen(u8 al, u8 bh, u8 bl) {
+    set16(REG_EAX, 0x1100 | al);
+    set16(REG_EBX, ((u16) bh << 8) | bl);
+    return call(BIOS_INT_VIDEO);
+}
+TEST_CASE(int10_1104_reloads_the_font_over_guest_glyphs) {
+    // Initial values
+    fresh_ready();
+    memset(m.vga.vram[2], 0xAA, VGA_PLANE_SIZE);    // the guest drew its own glyphs
+    m.vga.dirty = false;
+
+    TEST_ASSERT(chargen(0x04, 0x00, 0x00));
+
+    // Expected
+    TEST_ASSERT_EQ_U32(font_wrong(0), 0);
+    TEST_ASSERT(m.vga.dirty);                       // the screen is drawn again
+    TEST_ASSERT(at_caller());
+}
+TEST_CASE(int10_1104_loads_the_block_in_bl) {
+    // Initial values
+    fresh_ready();
+    u32 bases[8] = {0x0000, 0x4000, 0x8000, 0xC000, 0x2000, 0x6000, 0xA000, 0xE000};
+
+    u32 count_wrong = 0;
+    for(u8 block=0; block<8; block++) {
+        memset(m.vga.vram[2], 0xAA, VGA_PLANE_SIZE);
+        chargen(0x04, 0x00, block);
+        count_wrong += font_wrong(bases[block]);
+        // the other seven blocks keep what they held
+        for(u8 other=0; other<8; other++)
+            if(other != block && m.vga.vram[2][bases[other] + 'A' * VGA_FONT_STRIDE + 7] != 0xAA)
+                count_wrong++;
+    }
+
+    // Expected
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+}
+TEST_CASE(int10_1104_uses_three_bits_of_bl) {
+    // Initial values
+    fresh_ready();
+    memset(m.vga.vram[2], 0xAA, VGA_PLANE_SIZE);
+
+    TEST_ASSERT(chargen(0x04, 0x00, 0xF9));         // block 1 with the high bits set
+
+    // Expected
+    TEST_ASSERT_EQ_U32(font_wrong(0x4000), 0);
+    TEST_ASSERT_EQ_U32(m.vga.vram[2]['A' * VGA_FONT_STRIDE + 7], 0xAA);     // block 0 untouched
+}
+TEST_CASE(int10_1104_leaves_registers_screen_and_bda) {
+    // Initial values
+    fresh_ready();
+    fill_screen();
+    place_cursor(5, 9);
+    set_flag(EFLAGS_CF, true);
+    set16(REG_ECX, 0x1234);
+    set16(REG_EDX, 0x5678);
+    set32(REG_EBP, 0xCAFE4321);
+
+    TEST_ASSERT(chargen(0x04, 0x00, 0x00));
+
+    // Expected
+    TEST_ASSERT_EQ_U32(get16(REG_EAX), 0x1104);
+    TEST_ASSERT_EQ_U32(get16(REG_EBX), 0x0000);
+    TEST_ASSERT_EQ_U32(get16(REG_ECX), 0x1234);
+    TEST_ASSERT_EQ_U32(get16(REG_EDX), 0x5678);
+    TEST_ASSERT_EQ_U32(get32(REG_EBP), 0xCAFE4321);
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(cursor(), 0x0509);
+    TEST_ASSERT_EQ_U32(changed_outside(1, 1, 0, 0), 0);                     // no cell is written
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_VIDEO_ROWS), 24);        // loading does not resize the screen
+    TEST_ASSERT_EQ_U32(bios_bda_read16(&m.bios, BDA_CHAR_HEIGHT), 16);
+    TEST_ASSERT_EQ_U32(bios_bda_read16(&m.bios, BDA_CURSOR_SHAPE), 0x0607);
+}
+TEST_CASE(rom_holds_the_font_beside_its_tables) {
+    // Initial values
+    fresh();
+
+    u32 count_wrong = 0;
+    for(u32 i=0; i<256 * VGA_FONT_HEIGHT; i++)
+        if(mem_read8(&m.mem, BIOS_ROM_BASE + BIOS_FONT_8X16 + i) != vga_font_8x16[i])
+            count_wrong++;
+
+    // Expected
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    TEST_ASSERT_EQ_U32(mem_read8(&m.mem, BIOS_ROM_BASE + BIOS_FONT_8X16 - 1), 0xFF);       // nothing before it
+    TEST_ASSERT_EQ_U32(mem_read8(&m.mem, BIOS_ROM_BASE + BIOS_FONT_8X16 + 4096), 0xFF);    // nothing after it
+    TEST_ASSERT_EQ_U32(mem_read8(&m.mem, BIOS_ROM_BASE + RESET_TARGET), 0xF4);             // reset pad intact
+    TEST_ASSERT_EQ_U32(mem_read8(&m.mem, BIOS_ROM_BASE + BIOS_STUB_BASE), 0xCF);           // first stub intact
+    TEST_ASSERT_EQ_U32(mem_read8(&m.mem, BIOS_ROM_BASE + BIOS_DISKETTE_TABLE), 0xAF);      // diskette table intact
+}
+TEST_CASE(int10_1130_points_at_the_rom_font) {
+    // Initial values
+    fresh_ready();
+    set_flag(EFLAGS_CF, true);
+    set16(REG_ECX, 0xFFFF);
+    set16(REG_EDX, 0x77FF);
+    set32(REG_EBP, 0xCAFE0000);
+
+    TEST_ASSERT(chargen(0x30, 0x06, 0x00));
+
+    // Expected
+    TEST_ASSERT_EQ_U32(m.cpu.seg[SEG_ES].selector, BIOS_ROM_SEGMENT);
+    TEST_ASSERT_EQ_U32(m.cpu.seg[SEG_ES].base, BIOS_ROM_BASE);
+    TEST_ASSERT_EQ_U32(get32(REG_EBP), 0xCAFE0000 | BIOS_FONT_8X16);        // only BP is written
+    TEST_ASSERT_EQ_U32(get16(REG_ECX), 16);                                 // bytes per character
+    TEST_ASSERT_EQ_U32(get8(REG_DL), 24);                                   // rows minus one
+    TEST_ASSERT_EQ_U32(get8(REG_DH), 0x77);
+    TEST_ASSERT_EQ_U32(get16(REG_EAX), 0x1130);
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT(at_caller());
+
+    // the guest finds the glyphs through ES and BP
+    u32 font = m.cpu.seg[SEG_ES].base + get16(REG_EBP);
+    u32 count_wrong = 0;
+    for(u32 i=0; i<256 * VGA_FONT_HEIGHT; i++)
+        if(mem_read8(&m.mem, font + i) != vga_font_8x16[i])
+            count_wrong++;
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+}
+TEST_CASE(int10_1130_reports_the_bda_height_and_rows) {
+    // Initial values
+    fresh_ready();
+    bios_bda_write16(&m.bios, BDA_CHAR_HEIGHT, 8);
+    bios_bda_write8(&m.bios, BDA_VIDEO_ROWS, 49);
+
+    TEST_ASSERT(chargen(0x30, 0x06, 0x00));
+
+    // Expected
+    TEST_ASSERT_EQ_U32(get16(REG_ECX), 8);
+    TEST_ASSERT_EQ_U32(get8(REG_DL), 49);
+}
+TEST_CASE(int10_1130_unknown_pointer_changes_nothing) {
+    // Initial values
+    fresh_ready();
+    segment_load_real_mode(&m.cpu, SEG_ES, 0x1234);
+    u8 pointers[7] = {0x00, 0x01, 0x02, 0x03, 0x05, 0x07, 0xFF};
+
+    u32 count_wrong = 0;
+    for(u8 i=0; i<7; i++) {
+        set16(REG_ECX, 0xAAAA);
+        set16(REG_EDX, 0xBBBB);
+        set32(REG_EBP, 0xCCCCDDDD);
+        chargen(0x30, pointers[i], 0x00);
+        if(m.cpu.seg[SEG_ES].selector != 0x1234 || get32(REG_EBP) != 0xCCCCDDDD)
+            count_wrong++;
+        if(get16(REG_ECX) != 0xAAAA || get16(REG_EDX) != 0xBBBB)
+            count_wrong++;
+    }
+
+    // Expected
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    TEST_ASSERT(at_caller());
+}
+TEST_CASE(int10_11_unknown_subfunction_changes_nothing) {
+    // Initial values
+    fresh_ready();
+    fill_screen();
+    place_cursor(5, 9);
+    memset(m.vga.vram[2], 0xAA, VGA_PLANE_SIZE);
+    u8 subfunctions[6] = {0x00, 0x03, 0x14, 0x20, 0x31, 0xFF};
+
+    u32 count_wrong = 0;
+    for(u8 i=0; i<6; i++) {
+        set16(REG_ECX, 0x1234);
+        set16(REG_EDX, 0x5678);
+        chargen(subfunctions[i], 0x06, 0x00);
+        if(get16(REG_ECX) != 0x1234 || get16(REG_EDX) != 0x5678 || cursor() != 0x0509)
+            count_wrong++;
+    }
+
+    // Expected
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    TEST_ASSERT_EQ_U32(changed_outside(1, 1, 0, 0), 0);
+    TEST_ASSERT_EQ_U32(m.vga.vram[2]['A' * VGA_FONT_STRIDE + 7], 0xAA);     // plane 2 keeps the guest bytes
+    TEST_ASSERT(at_caller());
+}
 
 /* ---------------------------------------------------------------- keyboard */
 
@@ -1900,6 +2086,15 @@ TEST_RUN(int10_06_07_empty_window_changes_nothing);
 TEST_RUN(int10_06_07_leave_cursor_and_registers);
 TEST_RUN(int10_06_scrolls_the_active_page);
 TEST_RUN(int10_06_does_nothing_in_a_graphics_mode);
+TEST_RUN(int10_1104_reloads_the_font_over_guest_glyphs);
+TEST_RUN(int10_1104_loads_the_block_in_bl);
+TEST_RUN(int10_1104_uses_three_bits_of_bl);
+TEST_RUN(int10_1104_leaves_registers_screen_and_bda);
+TEST_RUN(rom_holds_the_font_beside_its_tables);
+TEST_RUN(int10_1130_points_at_the_rom_font);
+TEST_RUN(int10_1130_reports_the_bda_height_and_rows);
+TEST_RUN(int10_1130_unknown_pointer_changes_nothing);
+TEST_RUN(int10_11_unknown_subfunction_changes_nothing);
 TEST_RUN(kbd_buffer_holds_15_keys_in_order);
 TEST_RUN(kbd_buffer_peek_leaves_the_key);
 TEST_RUN(irq1_queues_scan_code_and_ascii);
