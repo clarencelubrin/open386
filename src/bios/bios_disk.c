@@ -9,6 +9,108 @@
 #include "dev/cmos.h"
 #include <string.h>
 
+/* The INT 13h status for a result of the direct read and write functions of the floppy device */
+static u8 disk_status(int code) {
+    switch(code) {
+        case FDC_DIRECT_OK:           return 0;
+        case FDC_DIRECT_NO_DISK:      return 0x80;  // not ready
+        case FDC_DIRECT_BAD_ADDRESS:  return 0x04;  // sector not found
+        case FDC_DIRECT_PROTECTED:    return 0x03;  // write protected
+        case FDC_DIRECT_NO_DRIVE:     return 0x01;  // invalid parameter
+        case FDC_DIRECT_IO:           return 0x20;  // controller failure
+    }
+    return 0xFF;
+}
+/* Read, write or verify AL sectors at the CHS in the registers, sets AL to the sectors moved and returns the status */
+static u32 disk_transfer(BIOS *bios, CPU *cpu, u8 op) {
+    u8 al = cpu_get_reg(cpu, REG_AL, SIZE_BYTE);
+    u8 ch = cpu_get_reg(cpu, REG_CH, SIZE_BYTE);       
+    u8 cl = cpu_get_reg(cpu, REG_CL, SIZE_BYTE);
+    u8 dh = cpu_get_reg(cpu, REG_DH, SIZE_BYTE);      
+    u8 dl = cpu_get_reg(cpu, REG_DL, SIZE_BYTE);
+    u16 bx = cpu_get_reg(cpu, REG_EBX, SIZE_WORD);
+    
+    Machine *m = bios->m;
+    // Find the drive DL refers to
+    FDCDrive *disk = NULL;
+    if(dl < 2 && m->fdc.drives[dl].present)
+        disk = &m->fdc.drives[dl];
+    u32 status = 0x00;
+
+    // op is the AH value, 02h read, 03h write, 04h verify
+    u8 count = al;
+    u8 head  = dh;
+    u8 sector = cl & 0x3F;                      // 1-based
+    u16 cylinder = ch | ((cl & 0xC0) << 2);     // CL bits 7-6 are cylinder bits 9-8
+
+    u8 done = 0;
+    if(dl < 2 && !m->fdc.drives[dl].present)
+        status = 0x80;      // no disk in the drive
+    else if(disk == NULL)
+        status = 0x01;
+    else if(count == 0)
+        status = 0x01;
+    else if(cylinder >= disk->cylinders || head >= disk->heads ||
+            sector == 0 || sector > disk->sectors)
+        status = 0x04;      // sector not found
+    else if (bx + count * 512 > 0x10000)
+        status = 0x09;      // would run past the segment end
+    else {
+        // Perform the direct read, write or verify of the sectors
+        // using the cylinder, head, sector parameters from the registers
+        // one sector at a time until the desired count is done.
+        while(done < count) {
+            u8 buffer[512];
+            u32 addr = cpu->seg[SEG_ES].base + ((bx + done * 512) & 0xFFFF);
+            int code = FDC_DIRECT_OK;
+
+            switch(op) {
+                // Read disk sector
+                case 0x02: {
+                    code = fdc_read_sectors_direct(&m->fdc, dl, cylinder, head, sector, 1, buffer);
+                    if(code == FDC_DIRECT_OK)
+                        mem_write_block(&m->mem, addr, buffer, 512);
+                    break;
+                }
+                // Write disk sector
+                case 0x03: {
+                    mem_read_block(&m->mem, addr, buffer, 512);
+                    code = fdc_write_sectors_direct(&m->fdc, dl, cylinder, head, sector, 1, buffer);
+                    break;
+                }
+                // Verify disk sector
+                case 0x04: {
+                    // nothing moves
+                    break;
+                }
+            }
+
+            if(code != FDC_DIRECT_OK) {
+                status = disk_status(code);
+                break;
+            }
+            done++;
+
+            // step to the next sector on the disk
+            // iterate the sector, head, and cylinder geometry of the floppy
+            sector++;
+            if(sector > disk->sectors) { 
+                sector = 1;
+                head++;
+            }
+            if(head >= disk->heads) {
+                head = 0;
+                cylinder++;
+            }
+            if(cylinder >= disk->cylinders && done < count) {
+                status = 0x04;
+                break;
+            }
+        }
+    }
+    cpu_set_reg(cpu, REG_AL, SIZE_BYTE, done);   // sectors actually transferred
+    return status;
+}
 /* INT 13h: diskette reset, status, CHS read, parameters, extensions check. */
 void bios_int13_disk(BIOS *bios, CPU *cpu) {
     // BIOS Interrupt 13h: Diskette
@@ -17,12 +119,7 @@ void bios_int13_disk(BIOS *bios, CPU *cpu) {
 
     // Unpack the registers
     u8 ah = cpu_get_reg(cpu, REG_AH, SIZE_BYTE);    // diskette function operation
-    u8 al = cpu_get_reg(cpu, REG_AL, SIZE_BYTE);
-    u8 ch = cpu_get_reg(cpu, REG_CH, SIZE_BYTE);       
-    u8 cl = cpu_get_reg(cpu, REG_CL, SIZE_BYTE);
-    u8 dh = cpu_get_reg(cpu, REG_DH, SIZE_BYTE);      
     u8 dl = cpu_get_reg(cpu, REG_DL, SIZE_BYTE);
-    u16 bx = cpu_get_reg(cpu, REG_EBX, SIZE_WORD);
 
     // Find the drive DL refers to
     FDCDrive *disk = NULL;
@@ -51,61 +148,10 @@ void bios_int13_disk(BIOS *bios, CPU *cpu) {
             status = bios_bda_read8(bios, BDA_FLOPPY_STATUS);
             break;
 
-        // Read desired sectors into memory
-        case 0x02: {
-            u8 count = al;
-            u8 head  = dh;
-            u8 sector = cl & 0x3F;                      // 1-based
-            u16 cylinder = ch | ((cl & 0xC0) << 2);     // CL bits 7-6 are cylinder bits 9-8
-            
-            u8 done = 0;
-            if(dl < 2 && !m->fdc.drives[dl].present)
-                status = 0x80;      // no disk in the drive
-            else if(disk == NULL)
-                status = 0x01;
-            else if(count == 0)
-                status = 0x01;
-            else if(cylinder >= disk->cylinders || head >= disk->heads ||
-                    sector == 0 || sector > disk->sectors)
-                status = 0x04;      // sector not found
-            else if (bx + count * 512 > 0x10000)
-                status = 0x09;      // would run past the segment end
-            else {
-                // Perform the direct read from sectors
-                // using the cylinder, head, sector parameters from the registers
-                // read one sector at a time until the desired count is written.
-                while(done < count) {
-                    u8 buffer[512];
-                    if(fdc_read_sectors_direct(&m->fdc, dl, cylinder, head, sector, 1, buffer) != 0) {
-                        status = 0x04;
-                        break;
-                    }
-                    // transfer the read sector to the memory
-                    // one block and sector at a time
-                    u32 dest = cpu->seg[SEG_ES].base + ((bx + done * 512) & 0xFFFF);
-                    mem_write_block(&m->mem, dest, buffer, 512);
-                    done++;
-
-                    // step to the next sector on the disk
-                    // iterate the sector, head, and cylinder geometry of the floppy
-                    sector++;
-                    if(sector > disk->sectors) { 
-                        sector = 1;
-                        head++;
-                    }
-                    if(head >= disk->heads) {
-                        head = 0;
-                        cylinder++;
-                    }
-                    if(cylinder >= disk->cylinders && done < count) {
-                        status = 0x04;
-                        break;
-                    }
-                }
-            }
-            cpu_set_reg(cpu, REG_AL, SIZE_BYTE, done);   // sectors actually transferred
+        // Read, write, verify desired sectors into memory
+        case 0x02: case 0x03: case 0x04:
+            status = disk_transfer(bios, cpu, ah);
             break;
-        }
         // Read drive parameters
         case 0x08:
             if(disk == NULL) {

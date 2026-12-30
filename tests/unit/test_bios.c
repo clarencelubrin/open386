@@ -2038,9 +2038,233 @@ TEST_CASE(int19_from_a_guest_boots_without_returning) {
     TEST_ASSERT(!m.cpu.halted);
     eject_disk();
 }
-TEST_CASE(int13_03_writes_sectors) {
-    // AH=03h write: memory at ES:BX -> image, AH=03h on a write protected disk. Not needed to boot GRUB.
-    TEST_SKIP(M4_int13_write);
+/* INT 13h function ah on count sectors at C/H/S of drive A with the buffer at ES and BX */
+static bool chs_call(u8 ah, u16 cyl, u8 head, u8 sector, u8 count, u16 es, u16 bx) {
+    segment_load_real_mode(&m.cpu, SEG_ES, es);
+    set16(REG_EBX, bx);
+    set8(REG_AH, ah);
+    set8(REG_AL, count);
+    set8(REG_CH, cyl & 0xFF);
+    set8(REG_CL, (u8) (sector | ((cyl >> 8) << 6)));
+    set8(REG_DH, head);
+    set8(REG_DL, 0x00);
+    return call(BIOS_INT_DISK);
+}
+/* fill one sector of guest memory at addr with value */
+static void fill_memory(u32 addr, u8 value) {
+    for(u32 i=0; i<512; i++)
+        mem_write8(&m.mem, addr + i, value);
+}
+/* true if sector lba of the host image file holds value in every byte */
+static bool image_holds(u32 lba, u8 value) {
+    u8 sector[512];
+    FILE *f = fopen(image_path, "rb");
+    fseek(f, (long) lba * 512, SEEK_SET);
+    size_t n = fread(sector, 1, 512, f);
+    fclose(f);
+    for(u32 i=0; i<512; i++)
+        if(n != 512 || sector[i] != value) return false;
+    return true;
+}
+/* true if sector lba of the host image file still holds what insert_disk wrote */
+static bool image_untouched(u32 lba) {
+    u8 sector[512];
+    FILE *f = fopen(image_path, "rb");
+    fseek(f, (long) lba * 512, SEEK_SET);
+    size_t n = fread(sector, 1, 512, f);
+    fclose(f);
+    for(u32 i=0; i<512; i++)
+        if(n != 512 || sector[i] != pattern(lba, i)) return false;
+    return true;
+}
+/* put the same image back in drive A as a write protected disk */
+static void protect_disk(void) {
+    fdc_attach_image(&m.fdc, 0, image_path, true);
+}
+TEST_CASE(int13_03_writes_one_sector) {
+    // Initial values
+    fresh_ready();
+    insert_disk(SIZE_144M, false);
+    fill_memory(0x10200, 0xE5);
+    set_flag(EFLAGS_CF, true);
+
+    TEST_ASSERT(chs_call(0x03, 0, 0, 3, 1, 0x1000, 0x0200));    // LBA 2 from 1000h 0200h
+
+    // Expected
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x00);
+    TEST_ASSERT_EQ_U32(get8(REG_AL), 1);            // sectors transferred
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_FLOPPY_STATUS), 0x00);
+    TEST_ASSERT(image_holds(2, 0xE5));
+    TEST_ASSERT(image_untouched(1));                // nothing before the sector
+    TEST_ASSERT(image_untouched(3));                // nothing after it
+    TEST_ASSERT(at_caller());
+    eject_disk();
+}
+TEST_CASE(int13_03_runs_across_heads_and_cylinders) {
+    // Initial values
+    fresh_ready();
+    insert_disk(SIZE_144M, false);
+    fill_memory(0x10000, 0x11);
+    fill_memory(0x10200, 0x22);
+    fill_memory(0x10400, 0x33);
+
+    // last sector of head 0 then two sectors of head 1
+    chs_call(0x03, 0, 0, 18, 3, 0x1000, 0x0000);
+
+    // Expected
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x00);
+    TEST_ASSERT_EQ_U32(get8(REG_AL), 3);
+    TEST_ASSERT(image_holds(17, 0x11));
+    TEST_ASSERT(image_holds(18, 0x22));
+    TEST_ASSERT(image_holds(19, 0x33));
+    TEST_ASSERT(image_untouched(16));
+    TEST_ASSERT(image_untouched(20));
+
+    // last sector of cylinder 0 then the first of cylinder 1
+    chs_call(0x03, 0, 1, 18, 2, 0x1000, 0x0200);
+    TEST_ASSERT_EQ_U32(get8(REG_AL), 2);
+    TEST_ASSERT(image_holds(35, 0x22));
+    TEST_ASSERT(image_holds(36, 0x33));
+    eject_disk();
+}
+TEST_CASE(int13_03_then_02_reads_back_what_was_written) {
+    // Initial values
+    fresh_ready();
+    insert_disk(SIZE_144M, false);
+    fill_memory(0x10000, 0x5A);
+    chs_call(0x03, 40, 1, 9, 1, 0x1000, 0x0000);
+
+    read_sectors(40, 1, 9, 1, 0x2000, 0x0000);
+
+    // Expected
+    u32 count_wrong = 0;
+    for(u32 i=0; i<512; i++)
+        if(mem_read8(&m.mem, 0x20000 + i) != 0x5A) count_wrong++;
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x00);
+    eject_disk();
+}
+TEST_CASE(int13_03_refuses_a_protected_disk) {
+    // Initial values
+    fresh_ready();
+    insert_disk(SIZE_144M, false);
+    protect_disk();
+    fill_memory(0x10000, 0xE5);
+
+    TEST_ASSERT(chs_call(0x03, 0, 0, 2, 1, 0x1000, 0x0000));
+
+    // Expected
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x03);         // write protected
+    TEST_ASSERT_EQ_U32(get8(REG_AL), 0);            // no sector was moved
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_FLOPPY_STATUS), 0x03);
+    TEST_ASSERT(image_untouched(1));
+    TEST_ASSERT(at_caller());
+
+    // the disk can still be read and verified
+    read_sectors(0, 0, 2, 1, 0x2000, 0x0000);
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT(memory_holds_sector(0x20000, 1));
+    chs_call(0x04, 0, 0, 2, 1, 0x1000, 0x0000);
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    eject_disk();
+}
+TEST_CASE(int13_03_reports_errors) {
+    // Initial values
+    fresh_ready();
+    fill_memory(0x10000, 0xE5);
+    fill_memory(0x10200, 0xE5);
+
+    // empty drive
+    chs_call(0x03, 0, 0, 1, 1, 0x1000, 0x0000);
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x80);
+
+    insert_disk(SIZE_144M, false);
+    chs_call(0x03, 0, 0, 0, 1, 0x1000, 0x0000);     // sectors are numbered from 1
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x04);
+    TEST_ASSERT_EQ_U32(get8(REG_AL), 0);
+    chs_call(0x03, 0, 0, 19, 1, 0x1000, 0x0000);    // 18 per track
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x04);
+    chs_call(0x03, 0, 2, 1, 1, 0x1000, 0x0000);     // 2 heads
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x04);
+    chs_call(0x03, 256, 0, 2, 1, 0x1000, 0x0000);   // cylinder bits 9 and 8 from CL are not dropped
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x04);
+    TEST_ASSERT(image_untouched(1));
+    chs_call(0x03, 0, 0, 1, 0, 0x1000, 0x0000);     // zero sectors
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x01);
+    chs_call(0x03, 0, 0, 2, 2, 0x1000, 0xFE00);     // would run past the end of the segment
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x09);
+    TEST_ASSERT_EQ_U32(get8(REG_AL), 0);
+    TEST_ASSERT(image_untouched(1));
+
+    // running off the end of the disk writes what fits and reports it
+    chs_call(0x03, 79, 1, 18, 2, 0x1000, 0x0000);
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x04);
+    TEST_ASSERT_EQ_U32(get8(REG_AL), 1);
+    TEST_ASSERT(image_holds(2879, 0xE5));
+
+    // a good write afterwards clears the status again
+    chs_call(0x03, 0, 0, 1, 1, 0x1000, 0x0000);
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_FLOPPY_STATUS), 0x00);
+    eject_disk();
+}
+TEST_CASE(int13_04_verifies_without_moving_data) {
+    // Initial values
+    fresh_ready();
+    insert_disk(SIZE_144M, false);
+    fill_memory(0x10000, 0xE5);
+    set_flag(EFLAGS_CF, true);
+
+    TEST_ASSERT(chs_call(0x04, 0, 0, 18, 3, 0x1000, 0x0000));
+
+    // Expected
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x00);
+    TEST_ASSERT_EQ_U32(get8(REG_AL), 3);            // sectors verified
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_FLOPPY_STATUS), 0x00);
+    TEST_ASSERT(image_untouched(17));               // the disk is not written
+    TEST_ASSERT(image_untouched(18));
+    TEST_ASSERT_EQ_U32(mem_read8(&m.mem, 0x10000), 0xE5);       // the buffer is not written
+    TEST_ASSERT_EQ_U32(mem_read8(&m.mem, 0x101FF), 0xE5);
+    TEST_ASSERT_EQ_U32(mem_read8(&m.mem, 0x10200), 0x00);
+    TEST_ASSERT(at_caller());
+    eject_disk();
+}
+TEST_CASE(int13_04_reports_errors) {
+    // Initial values
+    fresh_ready();
+
+    // empty drive
+    chs_call(0x04, 0, 0, 1, 1, 0x1000, 0x0000);
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x80);
+
+    insert_disk(SIZE_144M, false);
+    chs_call(0x04, 0, 0, 0, 1, 0x1000, 0x0000);     // sectors are numbered from 1
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x04);
+    TEST_ASSERT_EQ_U32(get8(REG_AL), 0);
+    chs_call(0x04, 80, 0, 1, 1, 0x1000, 0x0000);    // 80 cylinders
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x04);
+    chs_call(0x04, 0, 0, 1, 0, 0x1000, 0x0000);     // zero sectors
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x01);
+    chs_call(0x04, 0, 0, 1, 2, 0x1000, 0xFE00);     // the segment check applies though no data moves
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x09);
+
+    // running off the end of the disk reports what was verified
+    chs_call(0x04, 79, 1, 18, 2, 0x1000, 0x0000);
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x04);
+    TEST_ASSERT_EQ_U32(get8(REG_AL), 1);
+    eject_disk();
 }
 
 TEST_MAIN_BEGIN("bios")
@@ -2136,6 +2360,12 @@ TEST_RUN(int13_16_reports_a_swap_after_reset);
 TEST_RUN(int13_00_reset_clears_only_the_drive_in_dl);
 TEST_RUN(irq6_marks_the_interrupt_and_acknowledges);
 TEST_RUN(int19_from_a_guest_boots_without_returning);
-TEST_RUN(int13_03_writes_sectors);
+TEST_RUN(int13_03_writes_one_sector);
+TEST_RUN(int13_03_runs_across_heads_and_cylinders);
+TEST_RUN(int13_03_then_02_reads_back_what_was_written);
+TEST_RUN(int13_03_refuses_a_protected_disk);
+TEST_RUN(int13_03_reports_errors);
+TEST_RUN(int13_04_verifies_without_moving_data);
+TEST_RUN(int13_04_reports_errors);
 if(m.mem.ram) mem_destroy(&m.mem);
 TEST_MAIN_END()
