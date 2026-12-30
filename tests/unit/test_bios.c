@@ -1382,6 +1382,119 @@ TEST_CASE(int1a_02_reads_the_rtc) {
     TEST_ASSERT(flag(EFLAGS_CF));
     TEST_ASSERT(at_caller());
 }
+TEST_CASE(int1a_04_reads_the_date) {
+    fresh_ready();
+    rtc[0x32] = 0x20;                               // century, BCD
+    rtc[0x09] = 0x26;                               // year
+    rtc[0x08] = 0x12;                               // month
+    rtc[0x07] = 0x30;                               // day
+    set_flag(EFLAGS_CF, true);
+    set16(REG_EAX, 0x0400);
+    TEST_ASSERT(call(BIOS_INT_TIME));
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_CH), 0x20);
+    TEST_ASSERT_EQ_U32(get8(REG_CL), 0x26);
+    TEST_ASSERT_EQ_U32(get8(REG_DH), 0x12);
+    TEST_ASSERT_EQ_U32(get8(REG_DL), 0x30);
+    TEST_ASSERT_EQ_U32(writes_to(0x71), 0);         // a read changes nothing in the chip
+    TEST_ASSERT(at_caller());
+}
+TEST_CASE(int1a_02_04_ignore_update_in_progress) {
+    fresh_ready();
+    rtc[0x0A] = 0x80;                               // status A: update in progress
+    rtc[0x04] = 0x23;
+    rtc[0x07] = 0x30;
+
+    set_flag(EFLAGS_CF, true);
+    set16(REG_EAX, 0x0200);
+    call(BIOS_INT_TIME);
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_CH), 0x23);
+
+    set_flag(EFLAGS_CF, true);
+    set16(REG_EAX, 0x0400);
+    call(BIOS_INT_TIME);
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_DL), 0x30);
+}
+TEST_CASE(int1a_03_sets_the_time) {
+    fresh_ready();
+    rtc[0x0B] = 0x02;                               // status B: 24-hour, BCD
+
+    // Initial values: 23:59:07, daylight saving on
+    set_flag(EFLAGS_CF, true);
+    set16(REG_EAX, 0x0300);
+    set16(REG_ECX, 0x2359);                         // CH = hours, CL = minutes
+    set16(REG_EDX, 0x0701);                         // DH = seconds, DL = daylight saving
+    TEST_ASSERT(call(BIOS_INT_TIME));
+
+    // Expected: SET on, seconds, minutes, hours, SET off
+    TEST_ASSERT_EQ_U32(writes_to(0x71), 5);
+    TEST_ASSERT_EQ_U32(nth_write(0x71, 0), 0x82);
+    TEST_ASSERT_EQ_U32(nth_write(0x71, 1), 0x07);
+    TEST_ASSERT_EQ_U32(nth_write(0x71, 2), 0x59);
+    TEST_ASSERT_EQ_U32(nth_write(0x71, 3), 0x23);
+    TEST_ASSERT_EQ_U32(nth_write(0x71, 4), 0x03);   // 24-hour, daylight saving, SET off
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT(at_caller());
+}
+TEST_CASE(int1a_03_selects_the_registers_in_order) {
+    fresh_ready();
+    u8 count_wrong = 0;
+    set16(REG_EAX, 0x0300);
+    call(BIOS_INT_TIME);
+
+    // Expected: status B read, then status B, seconds, minutes, hours, status B written
+    u8 index[6] = {0x0B, 0x0B, 0x00, 0x02, 0x04, 0x0B};
+    for(u8 i=0; i<6; i++)
+        if(nth_write(0x70, i) != index[i]) count_wrong++;
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    TEST_ASSERT_EQ_U32(writes_to(0x70), 6);
+}
+TEST_CASE(int1a_03_keeps_only_the_interrupt_enables) {
+    fresh_ready();
+    rtc[0x0B] = 0x7D;                               // every bit but SET and 24-hour
+    set16(REG_EAX, 0x0300);
+    set16(REG_EDX, 0x0000);                         // DL = 0: no daylight saving
+    call(BIOS_INT_TIME);
+    TEST_ASSERT_EQ_U32(nth_write(0x71, 0), 0xFD);   // SET on, the rest as it was
+    TEST_ASSERT_EQ_U32(nth_write(0x71, 4), 0x62);   // periodic and alarm enables, 24-hour
+}
+TEST_CASE(int1a_05_sets_the_date) {
+    fresh_ready();
+    rtc[0x0B] = 0x42;                               // status B: periodic enable, 24-hour
+
+    // Initial values: 2026-12-30
+    set_flag(EFLAGS_CF, true);
+    set16(REG_EAX, 0x0500);
+    set16(REG_ECX, 0x2026);                         // CH = century, CL = year
+    set16(REG_EDX, 0x1230);                         // DH = month, DL = day
+    TEST_ASSERT(call(BIOS_INT_TIME));
+
+    // Expected: SET on, century, year, month, day, SET off
+    TEST_ASSERT_EQ_U32(writes_to(0x71), 6);
+    TEST_ASSERT_EQ_U32(nth_write(0x71, 0), 0xC2);
+    TEST_ASSERT_EQ_U32(nth_write(0x71, 1), 0x20);
+    TEST_ASSERT_EQ_U32(nth_write(0x71, 2), 0x26);
+    TEST_ASSERT_EQ_U32(nth_write(0x71, 3), 0x12);
+    TEST_ASSERT_EQ_U32(nth_write(0x71, 4), 0x30);
+    TEST_ASSERT_EQ_U32(nth_write(0x71, 5), 0x42);   // status B as it was
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT(at_caller());
+}
+TEST_CASE(int1a_05_selects_the_registers_in_order) {
+    fresh_ready();
+    u8 count_wrong = 0;
+    set16(REG_EAX, 0x0500);
+    call(BIOS_INT_TIME);
+
+    // Expected: status B read, then status B, century, year, month, day, status B written
+    u8 index[7] = {0x0B, 0x0B, 0x32, 0x09, 0x08, 0x07, 0x0B};
+    for(u8 i=0; i<7; i++)
+        if(nth_write(0x70, i) != index[i]) count_wrong++;
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    TEST_ASSERT_EQ_U32(writes_to(0x70), 7);
+}
 
 /* ---------------------------------------------------------------- INT 13h, IRQ6, INT 19h */
 
@@ -1627,6 +1740,13 @@ TEST_RUN(irq0_runs_the_floppy_motor_timeout);
 TEST_RUN(int1a_00_reads_ticks_and_clears_midnight);
 TEST_RUN(int1a_01_sets_the_tick_count);
 TEST_RUN(int1a_02_reads_the_rtc);
+TEST_RUN(int1a_04_reads_the_date);
+TEST_RUN(int1a_02_04_ignore_update_in_progress);
+TEST_RUN(int1a_03_sets_the_time);
+TEST_RUN(int1a_03_selects_the_registers_in_order);
+TEST_RUN(int1a_03_keeps_only_the_interrupt_enables);
+TEST_RUN(int1a_05_sets_the_date);
+TEST_RUN(int1a_05_selects_the_registers_in_order);
 TEST_RUN(int13_00_01_reset_and_last_status);
 TEST_RUN(int13_02_reads_one_sector);
 TEST_RUN(int13_02_decodes_cylinder_head_sector);

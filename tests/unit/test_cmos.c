@@ -251,6 +251,181 @@ TEST_CASE(uip_is_set_just_before_the_second) {
     TEST_ASSERT(!(rd(CMOS_STATUS_A) & CMOS_STATUS_A_UIP));
 }
 
+/* setting the clock */
+
+#define T_JAN_31     1769853600     // 2026-01-31 10:00:00 UTC, a Saturday
+
+/* SET on: the guest owns the clock registers until release() */
+static void freeze(void)  { wr(CMOS_STATUS_B, B_DEFAULT | CMOS_STATUS_B_SET); }
+/* SET off: the clock counts from what the registers hold */
+static void release(void) { wr(CMOS_STATUS_B, B_DEFAULT); }
+
+TEST_CASE(time_set_under_set_is_read_back) {
+    fresh();
+
+    // Initial values: 08:15:30
+    freeze();
+    wr(CMOS_SECONDS, 0x30);
+    wr(CMOS_MINUTES, 0x15);
+    wr(CMOS_HOURS, 0x08);
+    release();
+
+    // Expected: the new time, and it keeps counting
+    TEST_ASSERT_EQ_U32(rd(CMOS_HOURS), 0x08);
+    TEST_ASSERT_EQ_U32(rd(CMOS_MINUTES), 0x15);
+    TEST_ASSERT_EQ_U32(rd(CMOS_SECONDS), 0x30);
+    at(5 * HZ);
+    TEST_ASSERT_EQ_U32(rd(CMOS_SECONDS), 0x35);
+}
+TEST_CASE(time_set_keeps_the_date) {
+    fresh();
+    freeze();
+    wr(CMOS_HOURS, 0x08);
+    release();
+    TEST_ASSERT_EQ_U32(rd(CMOS_DAY_OF_MONTH), 0x07);
+    TEST_ASSERT_EQ_U32(rd(CMOS_MONTH), 0x03);
+    TEST_ASSERT_EQ_U32(rd(CMOS_YEAR), 0x26);
+    TEST_ASSERT_EQ_U32(rd(CMOS_CENTURY), 0x20);
+}
+TEST_CASE(date_set_survives_a_half_written_date) {
+    fresh_at(HZ, T_JAN_31);
+
+    // Initial values: month first, so the registers say 31 February for a while
+    freeze();
+    wr(CMOS_MONTH, 0x02);
+    tick(HZ);                                       // a tick and a read in between change nothing
+    TEST_ASSERT_EQ_U32(rd(CMOS_DAY_OF_MONTH), 0x31);
+    wr(CMOS_DAY_OF_MONTH, 0x28);
+    release();
+
+    // Expected: 28 February, not a date in March
+    TEST_ASSERT_EQ_U32(rd(CMOS_MONTH), 0x02);
+    TEST_ASSERT_EQ_U32(rd(CMOS_DAY_OF_MONTH), 0x28);
+    TEST_ASSERT_EQ_U32(rd(CMOS_DAY_OF_WEEK), 0x07); // 2026-02-28 is a Saturday
+}
+TEST_CASE(write_without_set_is_overwritten) {
+    fresh();
+    wr(CMOS_HOURS, 0x12);
+    TEST_ASSERT_EQ_U32(rd(CMOS_HOURS), 0x21);       // the clock's hour, not the guest's
+}
+TEST_CASE(set_on_brings_the_registers_up_to_date) {
+    fresh();
+    TEST_ASSERT_EQ_U32(rd(CMOS_SECONDS), 0x09);
+    at(5 * HZ);                                     // no tick and no read: the RAM still says :09
+
+    freeze();
+    wr(CMOS_HOURS, 0x08);
+    release();
+
+    // Expected: the seconds are the ones at the moment of the freeze
+    TEST_ASSERT_EQ_U32(rd(CMOS_SECONDS), 0x14);
+    TEST_ASSERT_EQ_U32(rd(CMOS_HOURS), 0x08);
+}
+TEST_CASE(set_off_without_a_write_restarts_from_the_frozen_time) {
+    fresh();
+    at(5 * HZ);
+    freeze();                                       // frozen at :14
+    at(10 * HZ);
+    release();
+    TEST_ASSERT_EQ_U32(rd(CMOS_SECONDS), 0x14);     // the 5 seconds under SET are lost
+    at(12 * HZ);
+    TEST_ASSERT_EQ_U32(rd(CMOS_SECONDS), 0x16);
+}
+TEST_CASE(set_bit_written_twice_rebases_once) {
+    fresh();
+    freeze();
+    wr(CMOS_SECONDS, 0x30);
+    release();
+    at(5 * HZ);
+    release();                                      // SET was already off: nothing happens
+    TEST_ASSERT_EQ_U32(rd(CMOS_SECONDS), 0x35);
+}
+TEST_CASE(date_set_rolls_into_2000) {
+    fresh();
+
+    // Initial values: 1999-12-31 23:59:58
+    freeze();
+    wr(CMOS_CENTURY, 0x19);
+    wr(CMOS_YEAR, 0x99);
+    wr(CMOS_MONTH, 0x12);
+    wr(CMOS_DAY_OF_MONTH, 0x31);
+    wr(CMOS_HOURS, 0x23);
+    wr(CMOS_MINUTES, 0x59);
+    wr(CMOS_SECONDS, 0x58);
+    release();
+    at(3 * HZ);
+
+    // Expected: 2000-01-01 00:00:01, a Saturday
+    TEST_ASSERT_EQ_U32(rd(CMOS_CENTURY), 0x20);
+    TEST_ASSERT_EQ_U32(rd(CMOS_YEAR), 0x00);
+    TEST_ASSERT_EQ_U32(rd(CMOS_MONTH), 0x01);
+    TEST_ASSERT_EQ_U32(rd(CMOS_DAY_OF_MONTH), 0x01);
+    TEST_ASSERT_EQ_U32(rd(CMOS_SECONDS), 0x01);
+    TEST_ASSERT_EQ_U32(rd(CMOS_DAY_OF_WEEK), 0x07);
+}
+TEST_CASE(date_set_accepts_a_leap_day) {
+    fresh();
+    freeze();
+    wr(CMOS_YEAR, 0x28);
+    wr(CMOS_MONTH, 0x02);
+    wr(CMOS_DAY_OF_MONTH, 0x29);
+    release();
+    TEST_ASSERT_EQ_U32(rd(CMOS_MONTH), 0x02);
+    TEST_ASSERT_EQ_U32(rd(CMOS_DAY_OF_MONTH), 0x29);
+    at((u64) 86400 * HZ);
+    TEST_ASSERT_EQ_U32(rd(CMOS_MONTH), 0x03);       // the next day is 1 March
+    TEST_ASSERT_EQ_U32(rd(CMOS_DAY_OF_MONTH), 0x01);
+}
+TEST_CASE(unconvertible_time_is_refused) {
+    u8 count_wrong = 0;
+
+    // second 60, minute 60, hour 24, day 0, day 32, month 0, month 13, year 1969
+    u8 reg[8]   = {CMOS_SECONDS, CMOS_MINUTES, CMOS_HOURS, CMOS_DAY_OF_MONTH, CMOS_DAY_OF_MONTH,
+                   CMOS_MONTH, CMOS_MONTH, CMOS_CENTURY};
+    u8 value[8] = {0x60, 0x60, 0x24, 0x00, 0x32, 0x00, 0x13, 0x19};
+    u8 old[8]   = {0x09, 0x05, 0x21, 0x07, 0x07, 0x03, 0x03, 0x20};
+    for(u8 i=0; i<8; i++) {
+        fresh();
+        freeze();
+        wr(reg[i], value[i]);
+        if(reg[i] == CMOS_CENTURY) wr(CMOS_YEAR, 0x69);
+        release();
+        if(rd(reg[i]) != old[i]) count_wrong++;     // the old time keeps running
+        at(2 * HZ);
+        if(rd(CMOS_SECONDS) != 0x11) count_wrong++;
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+}
+TEST_CASE(time_set_in_12_hour_mode) {
+    fresh();
+    wr(CMOS_STATUS_B, CMOS_STATUS_B_SET);           // 12-hour, BCD, frozen
+    wr(CMOS_HOURS, 0x83);                           // 3 PM
+    wr(CMOS_STATUS_B, 0x00);
+    TEST_ASSERT_EQ_U32(rd(CMOS_HOURS), 0x83);
+    wr(CMOS_STATUS_B, B_DEFAULT);                   // the same moment on a 24-hour clock
+    TEST_ASSERT_EQ_U32(rd(CMOS_HOURS), 0x15);
+}
+TEST_CASE(set_off_decodes_in_the_mode_it_selects) {
+    fresh();
+    wr(CMOS_STATUS_B, B_DEFAULT | CMOS_STATUS_B_BINARY | CMOS_STATUS_B_SET);
+    wr(CMOS_HOURS, 17);                             // 11h, written while the mode is binary
+    wr(CMOS_STATUS_B, B_DEFAULT);                   // SET off and back to BCD in one write
+    TEST_ASSERT_EQ_U32(rd(CMOS_HOURS), 0x11);       // the byte is read as BCD: 11 o'clock
+}
+TEST_CASE(update_interrupt_follows_the_new_second) {
+    fresh();
+    at(HZ / 2);
+    freeze();
+    wr(CMOS_SECONDS, 0x30);
+    wr(CMOS_STATUS_B, B_DEFAULT | CMOS_STATUS_B_UIE);
+
+    // Expected: the next update is one whole second after the set
+    TEST_ASSERT_EQ_U32(cmos_next_deadline(&cmos), HZ / 2 + HZ);
+    tick(HZ / 2 + HZ);
+    TEST_ASSERT(irq_level);
+    TEST_ASSERT_EQ_U32(rd(CMOS_SECONDS), 0x31);
+}
+
 /* the update-ended interrupt and status C */
 
 TEST_CASE(update_sets_uf_even_without_uie) {
@@ -443,6 +618,19 @@ TEST_MAIN_BEGIN("cmos")
     TEST_RUN(clock_rolls_into_2000);
     TEST_RUN(set_bit_freezes_the_clock);
     TEST_RUN(uip_is_set_just_before_the_second);
+    TEST_RUN(time_set_under_set_is_read_back);
+    TEST_RUN(time_set_keeps_the_date);
+    TEST_RUN(date_set_survives_a_half_written_date);
+    TEST_RUN(write_without_set_is_overwritten);
+    TEST_RUN(set_on_brings_the_registers_up_to_date);
+    TEST_RUN(set_off_without_a_write_restarts_from_the_frozen_time);
+    TEST_RUN(set_bit_written_twice_rebases_once);
+    TEST_RUN(date_set_rolls_into_2000);
+    TEST_RUN(date_set_accepts_a_leap_day);
+    TEST_RUN(unconvertible_time_is_refused);
+    TEST_RUN(time_set_in_12_hour_mode);
+    TEST_RUN(set_off_decodes_in_the_mode_it_selects);
+    TEST_RUN(update_interrupt_follows_the_new_second);
     TEST_RUN(update_sets_uf_even_without_uie);
     TEST_RUN(uie_raises_irq8_each_second);
     TEST_RUN(reading_c_acknowledges);
