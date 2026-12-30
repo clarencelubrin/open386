@@ -2,7 +2,7 @@
 /********************************************* BIOS Disk Services *********************************************
  * @file bios_disk.c
  * @author Lubrin, Clarence, U.
- * @details INT 13h diskette services, 00h reset, 01h status, 02h CHS read, 08h parameters, 41h EDD check.
+ * @details INT 13h diskette services.
  */
 #include "bios/bios.h"
 #include "machine/machine.h"
@@ -31,13 +31,19 @@ void bios_int13_disk(BIOS *bios, CPU *cpu) {
 
     u32 status = 0x00;
 
+    u8 types = cmos_get_floppy_type(&m->cmos);  // A in high nibble, B in low nibble
+    u8 type = (dl == 0) ? types >> 4 : types & 0x0F;
+    // Check if the drive is fitted
+    bool exists = dl < 2 && type != 0;
+
     // Execute according to diskette functions
     switch(ah) {
         // Reset disk system
         case 0x00:
             if(disk == NULL && dl >= 0x80)
-                status = 0x01;  // no hard disks here
-            // floppies: nothing to do, status stays 0
+                status = 0x01;              // no hard disks here
+            else if(disk != NULL)
+                disk->disk_changed = false; // only when a disk is in the drive
             break;
 
         // Read the status of the last operation
@@ -107,9 +113,6 @@ void bios_int13_disk(BIOS *bios, CPU *cpu) {
                 break;
             }
             u16 max_cyl = disk->cylinders - 1;
-            // CMOS packs both drives in one byte: drive A high nibble, drive B low nibble
-            u8 types = cmos_get_floppy_type(&m->cmos);
-            u8 type  = (dl == 0) ? (types >> 4) : (types & 0x0F);
             cpu_set_reg(cpu, REG_AL, SIZE_BYTE, 0);
             // BH = 0, BL = type (4 = 1.44 MB)
             cpu_set_reg(cpu, REG_EBX, SIZE_WORD, type);
@@ -122,6 +125,23 @@ void bios_int13_disk(BIOS *bios, CPU *cpu) {
             segment_load_real_mode(cpu, SEG_ES, BIOS_ROM_SEGMENT);
             cpu_set_reg(cpu, REG_EDI, SIZE_WORD, BIOS_DISKETTE_TABLE);
             break;
+        // Get drive type
+        case 0x15: {
+            u8 kind = exists ? 0x02 : 0x00;  // 0x02 floppy with change line, 0x00 no such drive
+            // For success, AH represents the type code
+            bios_bda_write8(bios, BDA_FLOPPY_STATUS, 0x00);
+            cpu_set_reg(cpu, REG_AH, SIZE_BYTE, kind);
+            bios_set_carry(cpu, 0);
+            return;
+        }
+        // Detect disk change
+        case 0x16: {
+            if(!exists)
+                status = 0x80;  // drive not ready or not present
+            else if(disk == NULL || disk->disk_changed)
+                status = 0x06;  // change line active
+            break;
+        }
         // Extensions installation check
         case 0x41:
             status = 0x01;  // "not supported", caller falls back to CHS
