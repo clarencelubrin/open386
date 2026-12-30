@@ -82,14 +82,14 @@ static void fake_set_irq(void *ctx, u8 irq, bool level) {
 }
 static const IRQLine line6 = { fake_set_irq, NULL, 6 };
 
-/* how many times `port` was written */
+/* how many times port was written */
 static int writes_to(u16 port) {
     int n = 0;
     for(int i = 0; i < port_log_n; i++)
         if(port_log[i].port == port) n++;
     return n;
 }
-/* the n-th value written to `port` (0-based), -1 if there were fewer */
+/* the n-th value written to port (0-based), -1 if there were fewer */
 static int nth_write(u16 port, int n) {
     for(int i = 0; i < port_log_n; i++)
         if(port_log[i].port == port && n-- == 0) return port_log[i].value;
@@ -160,7 +160,7 @@ static u16 cursor(void) {
 static u16 crtc_cursor(void) {
     return ((u16) crtc[0x0E] << 8) | crtc[0x0F];
 }
-/* true if the characters of `s` are on screen starting at row, col */
+/* true if the characters of s are on screen starting at row, col */
 static bool screen_shows(u8 row, u8 col, const char *s) {
     for(size_t i = 0; s[i]; i++)
         if((cell(row, (u8) (col + i)) & 0xFF) != (u8) s[i]) return false;
@@ -175,7 +175,7 @@ static u32 ticks(void) {
     return bios_bda_read16(&m.bios, BDA_TIMER_TICKS) | ((u32) bios_bda_read16(&m.bios, BDA_TIMER_TICKS + 2) << 16);
 }
 
-/* every byte of sector `lba` is a function of the lba and its offset, so any mix-up shows */
+/* every byte of sector lba is a function of the lba and its offset, so any mix-up shows */
 static u8 pattern(u32 lba, u32 i) {
     return (u8) (lba * 7 + i);
 }
@@ -202,13 +202,13 @@ static void eject_disk(void) {
     if(image_path[0]) remove(image_path);
     image_path[0] = '\0';
 }
-/* true if the 512 bytes of guest memory at `addr` are sector `lba` of the image */
+/* true if the 512 bytes of guest memory at addr are sector lba of the image */
 static bool memory_holds_sector(u32 addr, u32 lba) {
     for(u32 i = 0; i < 512; i++)
         if(mem_read8(&m.mem, addr + i) != pattern(lba, i)) return false;
     return true;
 }
-/* INT 13h AH=02h: read `count` sectors at C/H/S of drive A to ES:BX */
+/* INT 13h AH=02h: read count sectors at C/H/S of drive A to ES:BX */
 static void read_sectors(u16 cyl, u8 head, u8 sector, u8 count, u16 es, u16 bx) {
     segment_load_real_mode(&m.cpu, SEG_ES, es);
     set16(REG_EBX, bx);
@@ -1654,6 +1654,181 @@ TEST_CASE(int13_41_extensions_are_absent) {
     TEST_ASSERT_EQ_U32(get8(REG_AH), 0x01);
     eject_disk();
 }
+/* INT 13h function ah on drive dl */
+static bool disk_call(u8 ah, u8 dl) {
+    set8(REG_AH, ah);
+    set8(REG_DL, dl);
+    return call(BIOS_INT_DISK);
+}
+TEST_CASE(int13_15_reports_a_floppy_with_change_line) {
+    // Initial values
+    fresh_ready();
+    insert_disk(SIZE_144M, false);
+    set_flag(EFLAGS_CF, true);
+    set8(REG_AL, 0x5A);
+    set16(REG_ECX, 0x1234);
+    set16(REG_EDX, 0x5600);
+
+    // Expected
+    TEST_ASSERT(disk_call(0x15, 0x00));
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x02);         // floppy with change line
+    TEST_ASSERT_EQ_U32(get8(REG_AL), 0x5A);
+    TEST_ASSERT_EQ_U32(get16(REG_ECX), 0x1234);     // no sector count for a floppy
+    TEST_ASSERT_EQ_U32(get16(REG_EDX), 0x5600);
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_FLOPPY_STATUS), 0x00);
+    TEST_ASSERT(at_caller());
+    eject_disk();
+}
+TEST_CASE(int13_15_an_empty_drive_still_exists) {
+    // Initial values
+    fresh_ready();
+    set_flag(EFLAGS_CF, true);
+
+    // Expected
+    TEST_ASSERT(disk_call(0x15, 0x00));
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x02);         // the drive is fitted, with or without a disk
+}
+TEST_CASE(int13_15_reports_no_such_drive) {
+    // Initial values
+    fresh_ready();
+    insert_disk(SIZE_144M, false);
+    u8 dl_values[6] = {0x01, 0x02, 0x7F, 0x80, 0x81, 0xFF};
+
+    int count_wrong = 0;
+    for(u8 i=0; i<6; i++) {
+        set_flag(EFLAGS_CF, true);
+        disk_call(0x15, dl_values[i]);
+        if(get8(REG_AH) != 0x00 || flag(EFLAGS_CF))
+            count_wrong++;
+    }
+
+    // Expected
+    TEST_ASSERT_EQ_U32(count_wrong, 0);             // AH=00h with CF clear is "no such drive"
+    eject_disk();
+}
+TEST_CASE(int13_15_follows_the_cmos_drive_types) {
+    // Initial values
+    fresh_ready();
+    cmos_set_floppy_types(&m.cmos, 0, 4);           // no drive A, drive B is 1.44 MB
+
+    // Expected
+    TEST_ASSERT(disk_call(0x15, 0x01));
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x02);
+    TEST_ASSERT(disk_call(0x15, 0x00));
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x00);
+}
+TEST_CASE(int13_15_leaves_success_as_the_last_status) {
+    // Initial values
+    fresh_ready();
+    disk_call(0x00, 0x80);                          // no hard disk: leaves status 01h
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_FLOPPY_STATUS), 0x01);
+    disk_call(0x15, 0x00);
+
+    // Expected
+    TEST_ASSERT(disk_call(0x01, 0x00));
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x00);         // not the old error, not the type code
+}
+TEST_CASE(int13_16_reports_a_change_until_reset) {
+    // Initial values
+    fresh_ready();
+    insert_disk(SIZE_144M, false);
+
+    // Expected
+    TEST_ASSERT(disk_call(0x16, 0x00));
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x06);         // changed since the insert
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_FLOPPY_STATUS), 0x06);
+    TEST_ASSERT(at_caller());
+
+    // asking again, or reading a sector, does not clear it
+    disk_call(0x16, 0x00);
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x06);
+    read_sectors(0, 0, 1, 1, 0x1000, 0x0000);
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x00);
+    disk_call(0x16, 0x00);
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x06);
+
+    // a reset of the drive does
+    disk_call(0x00, 0x00);
+    disk_call(0x16, 0x00);
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x00);
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_FLOPPY_STATUS), 0x00);
+    eject_disk();
+}
+TEST_CASE(int13_16_an_empty_drive_reports_a_change) {
+    // Initial values
+    fresh_ready();
+
+    // Expected
+    disk_call(0x16, 0x00);
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x06);
+
+    // a reset cannot clear it while the drive is empty
+    disk_call(0x00, 0x00);
+    disk_call(0x16, 0x00);
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x06);
+}
+TEST_CASE(int13_16_reports_a_missing_drive) {
+    // Initial values
+    fresh_ready();
+    insert_disk(SIZE_144M, false);
+    u8 dl_values[4] = {0x01, 0x02, 0x80, 0xFF};
+
+    int count_wrong = 0;
+    for(u8 i=0; i<4; i++) {
+        set_flag(EFLAGS_CF, false);
+        disk_call(0x16, dl_values[i]);
+        if(get8(REG_AH) != 0x80 || !flag(EFLAGS_CF))
+            count_wrong++;
+    }
+
+    // Expected
+    TEST_ASSERT_EQ_U32(count_wrong, 0);             // 80h is "drive not ready or not present"
+    eject_disk();
+}
+TEST_CASE(int13_16_reports_a_swap_after_reset) {
+    // Initial values
+    fresh_ready();
+    insert_disk(SIZE_144M, false);
+    disk_call(0x00, 0x00);
+    disk_call(0x16, 0x00);
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x00);
+
+    // Expected
+    eject_disk();
+    disk_call(0x16, 0x00);
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x06);         // the disk was taken out
+    insert_disk(SIZE_144M, false);
+    disk_call(0x16, 0x00);
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x06);         // another one was put in
+    eject_disk();
+}
+TEST_CASE(int13_00_reset_clears_only_the_drive_in_dl) {
+    // Initial values
+    fresh_ready();
+    insert_disk(SIZE_144M, false);
+
+    // Expected
+    disk_call(0x00, 0x01);
+    disk_call(0x16, 0x00);
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x06);         // drive B was reset, not drive A
+    disk_call(0x00, 0x80);
+    disk_call(0x16, 0x00);
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x06);
+    disk_call(0x00, 0x00);
+    disk_call(0x16, 0x00);
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x00);
+    eject_disk();
+}
 TEST_CASE(irq6_marks_the_interrupt_and_acknowledges) {
     fresh_ready();
     bios_bda_write8(&m.bios, BDA_FLOPPY_RECAL, 0x01);
@@ -1754,6 +1929,16 @@ TEST_RUN(int13_02_runs_across_heads_and_cylinders);
 TEST_RUN(int13_02_reports_errors);
 TEST_RUN(int13_08_reports_1440k_geometry);
 TEST_RUN(int13_41_extensions_are_absent);
+TEST_RUN(int13_15_reports_a_floppy_with_change_line);
+TEST_RUN(int13_15_an_empty_drive_still_exists);
+TEST_RUN(int13_15_reports_no_such_drive);
+TEST_RUN(int13_15_follows_the_cmos_drive_types);
+TEST_RUN(int13_15_leaves_success_as_the_last_status);
+TEST_RUN(int13_16_reports_a_change_until_reset);
+TEST_RUN(int13_16_an_empty_drive_reports_a_change);
+TEST_RUN(int13_16_reports_a_missing_drive);
+TEST_RUN(int13_16_reports_a_swap_after_reset);
+TEST_RUN(int13_00_reset_clears_only_the_drive_in_dl);
 TEST_RUN(irq6_marks_the_interrupt_and_acknowledges);
 TEST_RUN(int19_from_a_guest_boots_without_returning);
 TEST_RUN(int13_03_writes_sectors);
