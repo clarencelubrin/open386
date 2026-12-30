@@ -61,7 +61,8 @@ void bios_build_rom(BIOS *bios) {
         0xAF, 0x02, 0x25, 0x02, 0x12, 0x1B, 0xFF, 0x6C, 0xF6, 0x0F, 0x08
     };
     memcpy(&bios->rom[BIOS_DISKETTE_TABLE], diskette_table, sizeof(diskette_table));
-    
+    memcpy(&bios->rom[BIOS_FONT_8X16], vga_font_8x16, sizeof(vga_font_8x16));
+
     // Reset landing pad: a place for the reset jump to go
     bios->rom[RESET_TARGET]     = 0xF4;     // HLT
     bios->rom[RESET_TARGET + 1] = 0xEB;     // JMP short

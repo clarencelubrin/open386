@@ -2,7 +2,7 @@
 /********************************************* BIOS Video Services *********************************************
  * @file bios_video.c
  * @author Lubrin, Clarence, U.
- * @details INT 10h video services used by GRUB stage2: teletype 0Eh, cursor 01h/02h/03h, mode 00h, 09h.
+ * @details INT 10h video services.
  */
 #include "bios/bios.h"
 #include "machine/machine.h"
@@ -143,7 +143,40 @@ void bios_int10_video(BIOS *bios, CPU *cpu) {
             // the cursor does not move
             break;
         }
+        // AX=0x11xx family
+        case 0x11: {
+            // dispatch based on the AL
+            switch(al) {
+                // Text mode char generation
+                // Load ROM 8x16 character set
+                case 0x04: {
+                    u8 block = bl & 0x07;   // font block 0 to 7
+                    vga_load_font(&m->vga, block);
+                    break;
+                }
+                // Get font information
+                case 0x30: {
+                    // only the 8x16 ROM font has a pointer to hand back
+                    if(bh != 0x06) {
+                        LOG(LOG_WARN, LOGC_BIOS, "INT 10h: unsupported function AX=1130h BH=%02Xh", bh);
+                        break;
+                    }
+                    // ES:BP points at the font in the ROM
+                    segment_load_real_mode(cpu, SEG_ES, BIOS_ROM_SEGMENT);
+                    cpu_set_reg(cpu, REG_EBP, SIZE_WORD, BIOS_FONT_8X16);
 
+                    u16 height = bios_bda_read16(bios, BDA_CHAR_HEIGHT);
+                    u8  rows   = bios_bda_read8(bios, BDA_VIDEO_ROWS);
+                    cpu_set_reg(cpu, REG_ECX, SIZE_WORD, height);   // bytes per character
+                    cpu_set_reg(cpu, REG_DL, SIZE_BYTE, rows);      // rows - 1
+                    break;
+                }
+                default: 
+                    LOG(LOG_WARN, LOGC_BIOS, "INT 10h: unsupported function AX=11%02Xh", al);
+                    break;
+            }
+            break;
+        }
         // teletype output
         case 0x0E:
             bios_teletype(bios, al, bl);

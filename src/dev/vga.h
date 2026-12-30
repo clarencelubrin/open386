@@ -198,6 +198,7 @@ extern const u8 vga_font_8x16[256 * VGA_FONT_HEIGHT];   // CP437 8x16 glyphs, de
 
 void vga_init(VGA *vga);
 void vga_reset(VGA *vga);
+void vga_load_font(VGA *vga, u8 block);
 int vga_set_mode(VGA *vga, u8 bios_mode, bool clear);
 u32 vga_io_read(void *ctx, u16 port, u8 size);
 void vga_io_write(void *ctx, u16 port, u8 size, u32 value);

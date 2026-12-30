@@ -294,14 +294,6 @@ static void crtc_sync(VGA *vga) {
     vga->cursor_pos    = (vga->crtc[VGA_CRTC_CURSOR_HI] << 8) | vga->crtc[VGA_CRTC_CURSOR_LO];
     vga->dirty = true;
 }
-/* Load the font to VRAM from the vga_font_8x16 */
-static void load_font(VGA *vga) {
-    // Font bitmap is loaded in plane 2
-    // for mode 3 (text mode)
-    for(int c=0; c<256; c++)
-        for(int r=0; r<VGA_FONT_HEIGHT; r++)
-            vga->vram[2][c * VGA_FONT_STRIDE + r] = vga_font_8x16[c * VGA_FONT_HEIGHT + r];
-}
 /* Calculates the ramp level based on the behavior */
 static u8 ramp_level(const u8 L[5], u8 behavior, int k) {
     switch(behavior) {
@@ -424,6 +416,17 @@ static u32 crtc_address(const VGA *vga, const VGAGeometry *g, u32 ma, u8 row_sca
             ((row_scan & 2) << 13);   
     return a & (VGA_PLANE_SIZE - 1);
 }
+/* Load the font to VRAM from the vga_font_8x16 into one of the eight font blocks */
+void vga_load_font(VGA *vga, u8 block) {
+    // Font bitmap is loaded in plane 2
+    // the block offset is the same one the renderer uses to pick a font
+    u32 base = ((u32)(block & 3) << 14) | ((u32)(block & 4) << 11);  // 0K, 16K, 32K, 48K, 8K, 24K, 40K, 56K
+    for(int c=0; c<256; c++)
+        for(int r=0; r<VGA_FONT_HEIGHT; r++)
+            vga->vram[2][base + c * VGA_FONT_STRIDE + r] = vga_font_8x16[c * VGA_FONT_HEIGHT + r];
+    // Mark the display dirty
+    vga->dirty = true;
+}
 /* Set VGA mode and its default values */
 int vga_set_mode(VGA *vga, u8 mode, bool clear) {
     const VGAModeRegs *t = (mode == 0x03) ? &MODE_03 : 
@@ -441,7 +444,7 @@ int vga_set_mode(VGA *vga, u8 mode, bool clear) {
     vga->ac_palette_enabled = true;
     load_default_dac(vga,mode);
     if(!(vga->gc[VGA_GC_MISC] & 0x01)) {
-        load_font(vga);
+        vga_load_font(vga, 0);     // block 0 for mode 3 (text mode)
         // Clear the characters if clear flag is set
         if(clear) {
             for(u32 i=0; i<VGA_PLANE_SIZE/2; i++) {
