@@ -64,6 +64,14 @@ static void geometry_default(u64 image_sectors, u8 *heads, u8 *sectors) {
         }
     }
 }
+/* Move the host file to a byte offset from its start */
+static bool host_seek(FILE *f, u64 offset) {
+#ifdef _WIN32
+    return _fseeki64(f, (__int64) offset, SEEK_SET) == 0;
+#else
+    return fseeko(f, (off_t) offset, SEEK_SET) == 0;
+#endif
+}
 /* Attach hard disk drive based from path */
 int hd_attach(HDImage *hd, const char *path) {
     hd_detach(hd);
@@ -134,4 +142,39 @@ void hd_detach(HDImage *hd) {
     fclose(hd->image);
     hd->image = NULL;
     hd->present = false;
+}
+/* Read hard disk sector at lba */
+int hd_read_sectors(HDImage *hd, u32 lba, u32 count, u8 *dst) {
+    // validate hard drive and the lba given
+    if(!hd->present || hd->image == NULL) return HD_NO_DISK;
+    if(count == 0) return HD_OK;
+    if(lba >= hd->total_sectors || count > hd->total_sectors - lba)
+        return HD_BAD_ADDRESS;
+    
+    // Seek and read the block at lba
+    u64 offset = (u64) lba * HD_SECTOR_SIZE;
+    u32 length = count * HD_SECTOR_SIZE;
+    if(!host_seek(hd->image, offset))              return HD_IO;
+    if(fread(dst, 1, length, hd->image) != length) return HD_IO;
+
+    return HD_OK;
+}
+/* Write hard disk sector at lba */
+int hd_write_sectors(HDImage *hd, u32 lba, u32 count, const u8 *src) {
+    // validate hard drive and the lba given
+    if(!hd->present || hd->image == NULL) return HD_NO_DISK;
+    if(count == 0) return HD_OK;
+    if(lba >= hd->total_sectors || count > hd->total_sectors - lba)
+        return HD_BAD_ADDRESS;
+
+    if(hd->write_protected) return HD_PROTECTED;
+
+    // Seek, writem and fflush the block at lba
+    u64 offset = (u64) lba * HD_SECTOR_SIZE;
+    u32 length = count * HD_SECTOR_SIZE;
+    if(!host_seek(hd->image, offset))               return HD_IO;
+    if(fwrite(src, 1, length, hd->image) != length) return HD_IO;
+    if(!fflush(hd->image))                          return HD_IO;
+
+    return HD_OK;
 }
