@@ -1728,14 +1728,12 @@ TEST_CASE(irq1_pause_does_not_toggle_num_lock) {
     press(0x45);                                    // the real Num Lock still works
     TEST_ASSERT_EQ_U32(kbd_flags(BDA_KBD_FLAGS1), 0x20);
 }
-TEST_CASE(irq1_drops_print_screen_and_ctrl_break) {
+TEST_CASE(irq1_drops_print_screen) {
     fresh_ready();
     press_grey(0x2A);                               // Print Screen down
     press_grey(0x37);
     press_grey(0xB7);                               // and up
     press_grey(0xAA);
-    press_grey(0x46);                               // Ctrl-Break down and up
-    press_grey(0xC6);
     // Expected
     TEST_ASSERT_EQ_U32(next_key(), 0);
     TEST_ASSERT_EQ_U32(kbd_flags(BDA_KBD_FLAGS1), 0x00);
@@ -2044,6 +2042,285 @@ TEST_CASE(int1a_05_selects_the_registers_in_order) {
         if(nth_write(0x70, i) != index[i]) count_wrong++;
     TEST_ASSERT_EQ_U32(count_wrong, 0);
     TEST_ASSERT_EQ_U32(writes_to(0x70), 7);
+}
+
+/* ---------------------------------------------------------------- nested interrupts */
+
+#define HOOK_COUNT  0x05F0                          // a byte the counting hook increments
+#define HOOK_AX     0x05F2                          // a word the recording hook stores AX in
+
+/* linear address of the guest code a vector is hooked to */
+static u32 hook_at(u8 vector) {
+    return 0x0600 + (u32) vector * 16;
+}
+/* point a vector at a few bytes of guest code low in segment 0 */
+static void hook(u8 vector, const u8 *code, u8 n) {
+    for(u8 i=0; i<n; i++)
+        mem_write8(&m.mem, hook_at(vector) + i, code[i]);
+    mem_write16(&m.mem, vector * 4, hook_at(vector));
+    mem_write16(&m.mem, vector * 4 + 2, 0x0000);
+}
+/* hook that counts its calls and returns */
+static void hook_counter(u8 vector) {
+    u8 code[5] = {0xFE, 0x06, 0xF0, 0x05, 0xCF};    // INC BYTE [05F0h], IRET
+    hook(vector, code, 5);
+}
+/* hook that stores AX and returns */
+static void hook_recorder(u8 vector) {
+    u8 code[4] = {0xA3, 0xF2, 0x05, 0xCF};          // MOV [05F2h],AX, IRET
+    hook(vector, code, 4);
+}
+/* hook that counts its calls and jumps on to the BIOS entry of the vector */
+static void hook_chain(u8 vector) {
+    u16 old = m.bios.entry_points[vector] - BIOS_ROM_BASE;
+    u8 code[9] = {0xFE, 0x06, 0xF0, 0x05, 0xEA, old & 0xFF, old >> 8, 0x00, 0xF0};  // INC, JMP F000h and old
+    hook(vector, code, 9);
+}
+static u8 hook_calls(void) {
+    return mem_read8(&m.mem, HOOK_COUNT);
+}
+/* let the guest run, trapping each stub it reaches, until it is back in the program */
+static bool run_to_caller(void) {
+    for(u8 i=0; i<64 && !at_caller(); i++) {
+        if(bios_is_entry_point(&m.bios, pc())) bios_trap(&m.bios, pc());
+        else                                   cpu_step(&m.cpu);
+    }
+    return at_caller();
+}
+/* send one scan code through IRQ1 and let any hook run to its end */
+static void press_hooked(u8 code) {
+    scan(code);
+    cpu_deliver_real_mode(&m.cpu, BIOS_INT_KBD_IRQ1);
+    run_to_caller();
+}
+TEST_CASE(int_1b_and_1c_defaults_return_quietly) {
+    fresh_ready();
+    set32(REG_EAX, 0x12345678);
+    TEST_ASSERT(call(BIOS_INT_USER_TICK));
+    TEST_ASSERT(at_caller());
+    TEST_ASSERT(call(BIOS_INT_CTRL_BREAK));
+    TEST_ASSERT(at_caller());
+    // Expected
+    TEST_ASSERT_EQ_U32(get32(REG_EAX), 0x12345678);
+    TEST_ASSERT_EQ_U32(m.bios.services_unhandled, 0);       // their own stubs, not the catch-all
+    TEST_ASSERT(!bios_vector_hooked(&m.bios, BIOS_INT_USER_TICK));
+    TEST_ASSERT(!bios_vector_hooked(&m.bios, BIOS_INT_CTRL_BREAK));
+}
+TEST_CASE(resume_stubs_are_not_vectors) {
+    fresh_ready();
+    u16 catch_all = m.bios.entry_points[BIOS_INT_UNHANDLED] - BIOS_ROM_BASE;
+    int count_wrong = 0;
+    for(u16 v=BIOS_RESUME_FIRST; v<=BIOS_RESUME_IRQ1_BRK; v++) {
+        if(m.bios.entry_points[v] == 0) count_wrong++;                  // the stub exists
+        if(mem_read16(&m.mem, v * 4) != catch_all) count_wrong++;       // but INT n does not reach it
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+}
+TEST_CASE(vector_hooked_sees_a_changed_entry) {
+    fresh_ready();
+    TEST_ASSERT(!bios_vector_hooked(&m.bios, BIOS_INT_SYSTEM));
+    hook_counter(BIOS_INT_SYSTEM);
+    TEST_ASSERT(bios_vector_hooked(&m.bios, BIOS_INT_SYSTEM));
+    mem_write16(&m.mem, BIOS_INT_SYSTEM * 4, m.bios.entry_points[BIOS_INT_SYSTEM] - BIOS_ROM_BASE);
+    TEST_ASSERT(bios_vector_hooked(&m.bios, BIOS_INT_SYSTEM));          // right offset, wrong segment
+    mem_write16(&m.mem, BIOS_INT_SYSTEM * 4 + 2, BIOS_ROM_SEGMENT);
+    TEST_ASSERT(!bios_vector_hooked(&m.bios, BIOS_INT_SYSTEM));         // put back
+}
+TEST_CASE(irq0_calls_a_hooked_int_1c_once_per_tick) {
+    fresh_ready();
+    hook_counter(BIOS_INT_USER_TICK);
+    set32(REG_EAX, 0x12345678);
+    for(u8 i=0; i<3; i++) {
+        call(BIOS_INT_TIMER_IRQ0);
+        TEST_ASSERT(run_to_caller());
+    }
+    // Expected
+    TEST_ASSERT_EQ_U32(hook_calls(), 3);
+    TEST_ASSERT_EQ_U32(ticks(), 3);
+    TEST_ASSERT_EQ_U32(eoi_count(), 3);
+    TEST_ASSERT_EQ_U32(get32(REG_EAX), 0x12345678);
+}
+TEST_CASE(irq0_sends_eoi_after_the_hook_returns) {
+    fresh_ready();
+    hook_counter(BIOS_INT_USER_TICK);
+    set_flag(EFLAGS_IF, true);
+    cpu_deliver_real_mode(&m.cpu, BIOS_INT_TIMER_IRQ0);
+    bios_trap(&m.bios, pc());
+    // Expected
+    TEST_ASSERT_EQ_U32(pc(), hook_at(BIOS_INT_USER_TICK));  // parked at the first byte of the hook
+    TEST_ASSERT_EQ_U32(ticks(), 1);                         // the tick is counted before the hook
+    TEST_ASSERT_EQ_U32(eoi_count(), 0);                     // IRQ0 is still in service
+    TEST_ASSERT_EQ_U32(get16(REG_ESP), CALLER_SP - 12);     // two frames, the program's and the hook's
+    TEST_ASSERT(!flag(EFLAGS_IF));
+    TEST_ASSERT(run_to_caller());
+    TEST_ASSERT_EQ_U32(eoi_count(), 1);
+    TEST_ASSERT(flag(EFLAGS_IF));                           // the program's own flags are back
+}
+TEST_CASE(irq0_hook_may_chain_to_the_old_vector) {
+    fresh_ready();
+    hook_chain(BIOS_INT_USER_TICK);
+    call(BIOS_INT_TIMER_IRQ0);
+    TEST_ASSERT(run_to_caller());
+    // Expected
+    TEST_ASSERT_EQ_U32(hook_calls(), 1);
+    TEST_ASSERT_EQ_U32(eoi_count(), 1);
+    TEST_ASSERT_EQ_U32(m.bios.services_unhandled, 0);
+}
+TEST_CASE(irq0_behind_a_hooked_int_08_ticks_once) {
+    fresh_ready();
+    hook_chain(BIOS_INT_TIMER_IRQ0);                // the guest took INT 08h and jumps on to the BIOS
+    u8 code[5] = {0xFE, 0x06, 0xF1, 0x05, 0xCF};    // INC BYTE [05F1h], IRET
+    hook(BIOS_INT_USER_TICK, code, 5);
+    cpu_deliver_real_mode(&m.cpu, BIOS_INT_TIMER_IRQ0);
+    TEST_ASSERT(run_to_caller());
+    // Expected
+    TEST_ASSERT_EQ_U32(hook_calls(), 1);                        // the INT 08h hook ran
+    TEST_ASSERT_EQ_U32(mem_read8(&m.mem, HOOK_COUNT + 1), 1);   // and one user tick
+    TEST_ASSERT_EQ_U32(ticks(), 1);
+    TEST_ASSERT_EQ_U32(eoi_count(), 1);
+}
+TEST_CASE(int15_4f_says_process_the_key) {
+    fresh_ready();
+    set16(REG_EAX, 0x4F1E);
+    set_flag(EFLAGS_CF, false);
+    TEST_ASSERT(call(BIOS_INT_SYSTEM));
+    // Expected
+    TEST_ASSERT(flag(EFLAGS_CF));                   // CF set means go on with this code
+    TEST_ASSERT_EQ_U32(get16(REG_EAX), 0x4F1E);     // AX untouched
+    TEST_ASSERT(at_caller());
+}
+TEST_CASE(irq1_asks_a_hooked_int_15_about_each_code) {
+    fresh_ready();
+    hook_recorder(BIOS_INT_SYSTEM);
+    set32(REG_EAX, 0xCAFE1234);
+    press_hooked(0x1E);                             // A pressed
+    // Expected
+    TEST_ASSERT_EQ_U32(mem_read16(&m.mem, HOOK_AX), 0x4F1E);
+    TEST_ASSERT_EQ_U32(next_key(), 0x1E61);
+    press_hooked(0x9E);                             // releases are asked about too
+    TEST_ASSERT_EQ_U32(mem_read16(&m.mem, HOOK_AX), 0x4F9E);
+    press_hooked(0xE0);                             // and prefixes
+    TEST_ASSERT_EQ_U32(mem_read16(&m.mem, HOOK_AX), 0x4FE0);
+    TEST_ASSERT_EQ_U32(eoi_count(), 3);
+    TEST_ASSERT_EQ_U32(get32(REG_EAX), 0xCAFE1234); // the interrupted program keeps its AX
+    TEST_ASSERT(at_caller());
+}
+TEST_CASE(irq1_hook_that_only_returns_keeps_the_key) {
+    fresh_ready();
+    u8 code[1] = {0xCF};                            // IRET
+    hook(BIOS_INT_SYSTEM, code, 1);
+    set_flag(EFLAGS_CF, false);
+    press_hooked(0x1E);
+    // Expected
+    TEST_ASSERT_EQ_U32(next_key(), 0x1E61);
+    TEST_ASSERT(!flag(EFLAGS_CF));                  // the question's CF never reaches the program
+}
+TEST_CASE(irq1_drops_a_key_the_hook_swallows) {
+    fresh_ready();
+    u8 code[4] = {0xF8, 0xCA, 0x02, 0x00};          // CLC, RETF 2
+    hook(BIOS_INT_SYSTEM, code, 4);
+    press_hooked(0x2A);                             // Shift
+    press_hooked(0x1E);                             // A
+    // Expected
+    TEST_ASSERT_EQ_U32(next_key(), 0);
+    TEST_ASSERT_EQ_U32(kbd_flags(BDA_KBD_FLAGS1), 0x00);    // not even the modifier got through
+    TEST_ASSERT_EQ_U32(eoi_count(), 2);                     // still acknowledged
+    TEST_ASSERT(at_caller());
+}
+TEST_CASE(irq1_uses_the_code_the_hook_returns) {
+    fresh_ready();
+    u8 code[6] = {0xB0, 0x1E, 0xF9, 0xCA, 0x02, 0x00};      // MOV AL,1Eh, STC, RETF 2
+    hook(BIOS_INT_SYSTEM, code, 6);
+    set32(REG_EAX, 0xCAFE1234);
+    press_hooked(0x30);                             // B goes in
+    // Expected
+    TEST_ASSERT_EQ_U32(next_key(), 0x1E61);         // A comes out
+    TEST_ASSERT_EQ_U32(get32(REG_EAX), 0xCAFE1234);
+}
+TEST_CASE(irq1_hook_may_chain_to_the_bios) {
+    fresh_ready();
+    hook_chain(BIOS_INT_SYSTEM);
+    set32(REG_EAX, 0xCAFE1234);
+    press_hooked(0x1E);
+    // Expected
+    TEST_ASSERT_EQ_U32(hook_calls(), 1);
+    TEST_ASSERT_EQ_U32(next_key(), 0x1E61);
+    TEST_ASSERT_EQ_U32(get32(REG_EAX), 0xCAFE1234);
+    TEST_ASSERT_EQ_U32(eoi_count(), 1);
+}
+TEST_CASE(irq1_ctrl_break_flags_and_empties_the_buffer) {
+    fresh_ready();
+    u16 key = 0xFFFF;
+    press(0x1E);                                    // two keys nobody has read yet
+    press(0x30);
+    press(0x1D);                                    // Ctrl down
+    press_grey(0x46);                               // Break
+    // Expected
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_BREAK_FLAG), 0x80);
+    TEST_ASSERT_EQ_U32(bios_bda_read16(&m.bios, BDA_KBD_BUF_HEAD), BDA_KBD_BUFFER);
+    TEST_ASSERT(bios_kbd_buffer_pop(&m.bios, &key, false));
+    TEST_ASSERT_EQ_U32(key, 0x0000);                // the empty word is all that is left
+    TEST_ASSERT(!bios_kbd_buffer_pop(&m.bios, &key, false));
+    TEST_ASSERT_EQ_U32(eoi_count(), 5);
+    TEST_ASSERT(at_caller());
+
+    press_grey(0xC6);                               // the release does nothing
+    TEST_ASSERT(!bios_kbd_buffer_pop(&m.bios, &key, false));
+    TEST_ASSERT_EQ_U32(kbd_flags(BDA_KBD_FLAGS1), 0x04);
+}
+TEST_CASE(irq1_ctrl_scroll_lock_is_a_break_too) {
+    fresh_ready();
+    press(0x46);                                    // without Ctrl it is only Scroll Lock
+    press(0xC6);
+    TEST_ASSERT_EQ_U32(kbd_flags(BDA_KBD_FLAGS1), 0x10);
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_BREAK_FLAG), 0x00);
+
+    press(0x1D);                                    // Ctrl down
+    press(0x46);
+    press(0xC6);
+    // Expected
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_BREAK_FLAG), 0x80);
+    TEST_ASSERT_EQ_U32(kbd_flags(BDA_KBD_FLAGS1), 0x14);    // the lock state did not flip again
+    TEST_ASSERT_EQ_U32(kbd_flags(BDA_KBD_FLAGS2), 0x01);    // only left Ctrl is held
+    u16 key = 0xFFFF;
+    TEST_ASSERT(bios_kbd_buffer_pop(&m.bios, &key, false));
+    TEST_ASSERT_EQ_U32(key, 0x0000);
+}
+TEST_CASE(irq1_ctrl_break_calls_a_hooked_int_1b) {
+    fresh_ready();
+    u16 key = 0xFFFF;
+    hook_counter(BIOS_INT_CTRL_BREAK);
+    press(0x1E);
+    press(0xE0);
+    press(0x46);                                    // stops at the first byte of the hook
+    // Expected
+    TEST_ASSERT_EQ_U32(pc(), hook_at(BIOS_INT_CTRL_BREAK));
+    TEST_ASSERT_EQ_U32(eoi_count(), 3);             // acknowledged before the hook runs
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_BREAK_FLAG), 0x80);
+    TEST_ASSERT(!bios_kbd_buffer_pop(&m.bios, &key, true));     // emptied, the word comes after
+    TEST_ASSERT(run_to_caller());
+    TEST_ASSERT_EQ_U32(hook_calls(), 1);
+    TEST_ASSERT(bios_kbd_buffer_pop(&m.bios, &key, false));
+    TEST_ASSERT_EQ_U32(key, 0x0000);
+    TEST_ASSERT_EQ_U32(eoi_count(), 3);             // and not a second time
+}
+TEST_CASE(irq1_break_behind_a_hooked_int_15_nests_twice) {
+    fresh_ready();
+    u16 key = 0xFFFF;
+    hook_recorder(BIOS_INT_SYSTEM);
+    hook_counter(BIOS_INT_CTRL_BREAK);
+    set32(REG_EAX, 0xCAFE1234);
+    press_hooked(0xE0);
+    press_hooked(0x46);
+    // Expected
+    TEST_ASSERT(at_caller());
+    TEST_ASSERT_EQ_U32(mem_read16(&m.mem, HOOK_AX), 0x4F46);
+    TEST_ASSERT_EQ_U32(hook_calls(), 1);
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_BREAK_FLAG), 0x80);
+    TEST_ASSERT(bios_kbd_buffer_pop(&m.bios, &key, false));
+    TEST_ASSERT_EQ_U32(key, 0x0000);
+    TEST_ASSERT_EQ_U32(get32(REG_EAX), 0xCAFE1234);
+    TEST_ASSERT_EQ_U32(eoi_count(), 2);
 }
 
 /* ---------------------------------------------------------------- INT 13h, IRQ6, INT 19h */
@@ -2706,7 +2983,7 @@ TEST_RUN(irq1_tracks_left_and_right_alt);
 TEST_RUN(irq1_lock_keys_toggle_and_report_held);
 TEST_RUN(irq1_insert_is_queued_without_a_state);
 TEST_RUN(irq1_pause_does_not_toggle_num_lock);
-TEST_RUN(irq1_drops_print_screen_and_ctrl_break);
+TEST_RUN(irq1_drops_print_screen);
 TEST_RUN(irq1_ignores_codes_past_the_table);
 TEST_RUN(int16_00_hides_the_grey_keys);
 TEST_RUN(int16_10_returns_them_raw);
@@ -2717,6 +2994,23 @@ TEST_RUN(int16_12_returns_both_flag_bytes);
 TEST_RUN(irq0_counts_ticks_and_acknowledges);
 TEST_RUN(irq0_wraps_at_midnight);
 TEST_RUN(irq0_runs_the_floppy_motor_timeout);
+TEST_RUN(int_1b_and_1c_defaults_return_quietly);
+TEST_RUN(resume_stubs_are_not_vectors);
+TEST_RUN(vector_hooked_sees_a_changed_entry);
+TEST_RUN(irq0_calls_a_hooked_int_1c_once_per_tick);
+TEST_RUN(irq0_sends_eoi_after_the_hook_returns);
+TEST_RUN(irq0_hook_may_chain_to_the_old_vector);
+TEST_RUN(irq0_behind_a_hooked_int_08_ticks_once);
+TEST_RUN(int15_4f_says_process_the_key);
+TEST_RUN(irq1_asks_a_hooked_int_15_about_each_code);
+TEST_RUN(irq1_hook_that_only_returns_keeps_the_key);
+TEST_RUN(irq1_drops_a_key_the_hook_swallows);
+TEST_RUN(irq1_uses_the_code_the_hook_returns);
+TEST_RUN(irq1_hook_may_chain_to_the_bios);
+TEST_RUN(irq1_ctrl_break_flags_and_empties_the_buffer);
+TEST_RUN(irq1_ctrl_scroll_lock_is_a_break_too);
+TEST_RUN(irq1_ctrl_break_calls_a_hooked_int_1b);
+TEST_RUN(irq1_break_behind_a_hooked_int_15_nests_twice);
 TEST_RUN(int1a_00_reads_ticks_and_clears_midnight);
 TEST_RUN(int1a_01_sets_the_tick_count);
 TEST_RUN(int1a_02_reads_the_rtc);
