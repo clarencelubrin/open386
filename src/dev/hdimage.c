@@ -174,7 +174,7 @@ int hd_write_sectors(HDImage *hd, u32 lba, u32 count, const u8 *src) {
     u32 length = count * HD_SECTOR_SIZE;
     if(!host_seek(hd->image, offset))               return HD_IO;
     if(fwrite(src, 1, length, hd->image) != length) return HD_IO;
-    if(!fflush(hd->image))                          return HD_IO;
+    if(fflush(hd->image) != 0)                      return HD_IO;
 
     return HD_OK;
 }
