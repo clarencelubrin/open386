@@ -16,8 +16,8 @@ static void set_cursor(BIOS *bios, u8 page, u8 row, u8 col) {
     Machine *m = bios->m;
     bios_bda_write16(bios, BDA_CURSOR_POS + page * 2, (row << 8) | col);   // column low byte, row high byte
     if(page == bios_bda_read8(bios, BDA_VIDEO_PAGE)) {
-        u16 start = bios_bda_read16(bios, BDA_VIDEO_PAGE_OFF / 2);  // bytes to cell
-        u32 pos = row * 80 + col;
+        u16 start = bios_bda_read16(bios, BDA_VIDEO_PAGE_OFF) / 2;  // bytes to cells
+        u32 pos = start + row * 80 + col;                           // the CRTC counts from the start of video memory
         io_write(&m->io, 0x3D4, 1, 0x0E);  
         io_write(&m->io, 0x3D5, 1, pos >> 8);
         io_write(&m->io, 0x3D4, 1, 0x0F);  
@@ -128,6 +128,7 @@ void bios_int10_video(BIOS *bios, CPU *cpu) {
 
             u16 pos = bios_bda_read16(bios, BDA_CURSOR_POS + page * 2);
             set_cursor(bios, page, pos >> 8, pos & 0xFF);
+            break;
         }
         // Scroll Up
         case 0x06: {
@@ -206,6 +207,7 @@ void bios_int10_video(BIOS *bios, CPU *cpu) {
 
             for(u16 i=0; i<cx && cell < 80*25; i++, cell++) 
                 mem_write8(cpu->mem, base + cell * 2, al);    // attribute byte untouched
+            break;
         }
         // teletype output
         case 0x0E:
@@ -277,8 +279,9 @@ void bios_scroll_window(BIOS *bios, u8 lines, u8 attr, u8 top, u8 left, u8 botto
         }
     }
 }
-/* Print one character at the cursor, advancing and scrolling like a terminal. */
-void bios_teletype(BIOS *bios, u8 ch, u8 attr) {
+/* Print one character at the cursor, advancing and scrolling like a terminal */
+/* With use_attr the attribute byte of the cell is written too */
+static void teletype_put(BIOS *bios, u8 ch, u8 attr, bool use_attr) {
     Machine *m = bios->m;
 
     // Read the cursor from the BDA.
@@ -310,8 +313,10 @@ void bios_teletype(BIOS *bios, u8 ch, u8 attr) {
         // printable: draw it and advance
         default: {  
             u32 addr = base + ((u32)row * 80 + col) * 2;
-            // character byte only, attribute byte stays
-            mem_write8(&m->mem, addr, ch);  
+            // character byte, the attribute byte stays unless the caller supplies one
+            mem_write8(&m->mem, addr, ch);
+            if(use_attr)
+                mem_write8(&m->mem, addr + 1, attr);
             col = col + 1;
             if(col >= 80) { // past the right edge: wrap
                 col = 0;
@@ -336,10 +341,9 @@ void bios_teletype(BIOS *bios, u8 ch, u8 attr) {
     }
     // Past row 24: move rows 1–24 up one, blank the last row with attribute 07h, and stay on row 24.
     // Store the cursor in both places.
-    bios_bda_write16(bios, BDA_CURSOR_POS + page * 2, ((u16)row << 8) | col);
-    u16 index = (u16)row * 80 + col;
-    io_write(&m->io, 0x3D4, 1, 0x0E);  
-    io_write(&m->io, 0x3D5, 1, index >> 8);
-    io_write(&m->io, 0x3D4, 1, 0x0F);  
-    io_write(&m->io, 0x3D5, 1, index & 0xFF);
+    set_cursor(bios, page, row, col);
+}
+/* Print one character at the cursor, advancing and scrolling like a terminal. */
+void bios_teletype(BIOS *bios, u8 ch, u8 attr) {
+    teletype_put(bios, ch, attr, false);    // AH=0Eh leaves the attribute byte alone
 }
