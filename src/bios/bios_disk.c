@@ -111,6 +111,7 @@ static u32 disk_transfer(BIOS *bios, CPU *cpu, u8 op) {
     cpu_set_reg(cpu, REG_AL, SIZE_BYTE, done);   // sectors actually transferred
     return status;
 }
+/* Fill the track at CH, DH with the fill byte after checking the AL address fields at ES:BX, returns the status */
 static u32 disk_format(BIOS *bios, CPU *cpu, FDCDrive *disk) {
     Machine *m = bios->m;
 
@@ -129,7 +130,7 @@ static u32 disk_format(BIOS *bios, CPU *cpu, FDCDrive *disk) {
     if(count != disk->sectors)   return 0x04;   // the image has a fixed track length
     if(bx + count * 4 > 0x10000) return 0x09;   // field buffer runs past the segment
 
-    // Write the geometry to the ES:BX address field buffer
+    // Check every address field at ES:BX before anything is written
     for(u8 i=0; i<count; i++) {
         u32 addr = es_base + ((bx + i * 4) & 0xFFFF);
         u8 c = mem_read8(cpu->mem, addr + 0); // cylinder
@@ -198,7 +199,7 @@ void bios_int13_disk(BIOS *bios, CPU *cpu) {
             break;
         // Format disk
         case 0x05:
-            disk_format(bios, cpu, disk);
+            status = disk_format(bios, cpu, disk);
             break;
         // Read drive parameters
         case 0x08:
@@ -249,7 +250,7 @@ void bios_int13_disk(BIOS *bios, CPU *cpu) {
         }
         // Set media type
         case 0x18: {
-            u8 max_cyl = ch | ((cl & 0xC0) << 2);   // highest cylinder number
+            u16 max_cyl = ch | ((cl & 0xC0) << 2);  // highest cylinder number
             u8 sectors = cl & 0x3F;                 // sectors per track
 
             if(!exists)
