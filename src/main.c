@@ -19,6 +19,7 @@
 #define WEB_MAX_FRAME_NS    50000000ull     // most guest time one frame may ask for, 50 ms
 #define WEB_WORK_MS         10.0            // host time one frame may spend running the guest, out of 16.7 at 60 Hz
 #define WEB_CHUNK_CYCLES    20000u          // guest cycles between two looks at the host clock
+#define WEB_MAX_MHZ         10000           // the same limit -mhz has
 
 /* Implemented by the page (web/library.js) */
 extern void open386_web_started(void);              // the machine is built and about to run
@@ -73,6 +74,16 @@ static void web_start_loop(bool unwind) {
     machine_start(web_machine);
     emscripten_set_main_loop(web_frame, 0, unwind);
 }
+/* Power-on reset of the page's machine, which then runs again even when it had stopped. */
+static void web_restart(void) {
+    Machine *m = web_machine;
+    // Called by the page between two frames, so no instruction is cut in half
+    machine_reset(m);
+    m->shutdown_requested = false;
+    m->exit_code = MACHINE_EXIT_OK;
+    if(web_looping) machine_start(m);
+    else            web_start_loop(false);
+}
 /*
  * Called by the page: put another disk image in drive A. Returns 0 when it is in.
  * With `restart` the machine is then reset and boots from the new disk, also when it had stopped.
@@ -82,14 +93,18 @@ EMSCRIPTEN_KEEPALIVE int open386_web_mount(const char *path, int restart) {
     if(!m) return -1;
     // The drive is left empty when the image is refused, the page then puts the previous one back
     if(machine_attach_floppy(m, 0, path) != 0) return -1;
-    if(!restart) return 0;
-
-    // Power-on reset, between two frames so no instruction is cut in half
-    machine_reset(m);
-    m->shutdown_requested = false;
-    m->exit_code = MACHINE_EXIT_OK;
-    if(web_looping) machine_start(m);
-    else            web_start_loop(false);
+    if(restart) web_restart();
+    return 0;
+}
+/*
+ * Called by the page: change the virtual core clock, the -mhz of a machine that is already built.
+ * Returns 0 when it is set. The machine restarts from the disk in drive A, also when it had stopped.
+ */
+EMSCRIPTEN_KEEPALIVE int open386_web_set_mhz(int mhz) {
+    Machine *m = web_machine;
+    if(!m || mhz < 1 || mhz > WEB_MAX_MHZ) return -1;
+    machine_set_core_mhz(m, (u32) mhz);
+    web_restart();
     return 0;
 }
 #endif /* open386_WEB_SUPPORT */

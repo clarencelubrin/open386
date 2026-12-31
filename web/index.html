@@ -30,6 +30,17 @@
     <button class="icon-button" id="download" type="button" data-tip="Download the floppy image" aria-label="Download the floppy image" disabled>
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h11l4 4v11a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1z"/><path d="M8 4v5h7V4"/><path d="M7.5 20v-6h9v6"/></svg>
     </button>
+    <div class="menu-anchor">
+      <button class="icon-button text" id="speed" type="button" data-tip="Clock speed" aria-label="Clock speed" aria-expanded="false" aria-controls="speed-menu"></button>
+      <div id="speed-menu" role="group" aria-label="Clock speed" hidden>
+        <button type="button" data-mhz="2">2 MHz</button>
+        <button type="button" data-mhz="4">4 MHz</button>
+        <button type="button" data-mhz="8">8 MHz</button>
+        <button type="button" data-mhz="16">16 MHz</button>
+        <button type="button" data-mhz="33">33 MHz</button>
+        <p>If a game runs in slow motion, choose a lower speed. Changing it restarts the machine.</p>
+      </div>
+    </div>
     <button class="icon-button" id="log-toggle" type="button" data-tip="Show the emulator log" aria-label="Show the emulator log" aria-pressed="false" aria-controls="log-panel">
       <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="2"/><path d="m7.5 9.5 3 2.5-3 2.5"/><path d="M12.5 14.5h4"/></svg>
     </button>

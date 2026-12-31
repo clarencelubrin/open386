@@ -99,6 +99,8 @@ enum machine_exit {
 int machine_create(Machine *m, const Config *cfg);
 void machine_destroy(Machine *m);
 void machine_reset(Machine *m);                  /* power-on: CPU reset + devices + BIOS POST */
+/* Change the virtual core clock of a machine that exists. Follow it with machine_reset. */
+void machine_set_core_mhz(Machine *m, u32 mhz);
 int machine_run(Machine *m);                    /* until shutdown; returns exit code */
 /* For a host that owns the loop and calls back once per frame (a browser), instead of machine_run. */
 void machine_start(Machine *m);                     /* once, before the first frame */

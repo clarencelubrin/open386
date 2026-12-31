@@ -4,12 +4,18 @@
 'use strict';
 const LOG_MAX_LINES = 1000;           // emulator messages kept for the log panel
 const ALERT_LOG_LINES = 6;            // how many of the latest ones an alert quotes
+// The emulator's own default is 33 MHz, which asks for 33 million guest instructions every second.
+// A browser runs a few million, and a guest that waits on its timer then runs in slow motion.
+const DEFAULT_MHZ = 4;                // clock speed of a first visit
+const MHZ_KEY = 'open386.mhz';        // where the browser keeps the visitor's choice
 
 const canvas    = document.getElementById('canvas');
 const dropzone  = document.getElementById('dropzone');
 const dropTitle = document.getElementById('drop-title');
 const picker    = document.getElementById('picker');
 const download  = document.getElementById('download');
+const speed     = document.getElementById('speed');
+const speedMenu = document.getElementById('speed-menu');
 const logToggle = document.getElementById('log-toggle');
 const logPanel  = document.getElementById('log-panel');
 const logBox    = document.getElementById('log');
@@ -22,6 +28,7 @@ let imageName = null;                 // name of the mounted file, reused for th
 let imagePath = null;                 // where that image is in the emulator's in-memory file system
 let imageSerial = 0;                  // every mounted image gets a path of its own
 let waitingFile = null;               // a file given before the emulator finished loading
+let mhz = DEFAULT_MHZ;                // clock speed of the machine, or of the next one
 const logLines = [];
 let logTotal = 0;                     // lines logged since the page loaded
 let logMark = 0;                      // value of logTotal when the current action began
@@ -121,7 +128,7 @@ async function mount(file) {
 
   if (!machineStarted) {
     // main either reports a running machine through onMachineStarted, or gives up and says why in the log
-    Module.callMain(['-fda', path, '-display', 'sdl']);
+    Module.callMain(['-fda', path, '-display', 'sdl', '-mhz', String(mhz)]);
     if (!machineStarted) {
       Module.FS.unlink(path);
       setDropTitle('Drop a floppy image here, or click to choose one', false);
@@ -185,6 +192,58 @@ download.addEventListener('click', () => {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 });
 
+// Clock speed: the -mhz of the machine. It is kept for the next visit, and a machine that is running
+// restarts with it, because its timer and clock chips cannot change speed half way.
+const speedChoices = Array.from(speedMenu.querySelectorAll('button'));
+function showSpeed() {
+  speed.textContent = mhz + ' MHz';
+  for (const choice of speedChoices) choice.setAttribute('aria-pressed', String(Number(choice.dataset.mhz) === mhz));
+}
+function setSpeedMenuOpen(open) {
+  speedMenu.hidden = !open;
+  speed.setAttribute('aria-expanded', String(open));
+  if (open) speedChoices.find(choice => Number(choice.dataset.mhz) === mhz).focus();
+  else if (document.activeElement) document.activeElement.blur();   // or keys typed for the guest would press it again
+}
+function setSpeed(value) {
+  if (value === mhz) return;
+  if (machineStarted && !crashed) {
+    logMark = logTotal;
+    if (Module.ccall('open386_web_set_mhz', 'number', ['number'], [value]) !== 0) {
+      showAlert('Could not change the speed', 'The emulator did not accept ' + value + ' MHz.', false);
+      return;
+    }
+  }
+  mhz = value;
+  showSpeed();
+  try {
+    localStorage.setItem(MHZ_KEY, String(mhz));
+  } catch (error) {
+    // storage is switched off in this browser: the choice lasts until the page closes
+  }
+}
+try {
+  const stored = Number(localStorage.getItem(MHZ_KEY));
+  if (speedChoices.some(choice => Number(choice.dataset.mhz) === stored)) mhz = stored;
+} catch (error) {
+  // no storage, the default stays
+}
+showSpeed();
+speed.addEventListener('click', () => setSpeedMenuOpen(speedMenu.hidden));
+for (const choice of speedChoices) {
+  choice.addEventListener('click', () => {
+    setSpeedMenuOpen(false);
+    setSpeed(Number(choice.dataset.mhz));
+  });
+}
+// A click anywhere else, or Esc, closes the menu without a choice
+document.addEventListener('pointerdown', event => {
+  if (!speedMenu.hidden && !event.target.closest('.menu-anchor')) setSpeedMenuOpen(false);
+});
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && !speedMenu.hidden) setSpeedMenuOpen(false);
+});
+
 // Log panel. The monitor's box changes with it, and the emulator only re-measures on a window resize.
 function setLogOpen(open) {
   logPanel.hidden = !open;
@@ -205,6 +264,7 @@ document.getElementById('log-close').addEventListener('click', () => setLogOpen(
 // Navbar: always there, except while the guest holds the pointer (a click on the monitor gives it, Esc takes it back)
 document.addEventListener('pointerlockchange', () => {
   document.body.classList.toggle('captured', document.pointerLockElement !== null);
+  if (document.pointerLockElement && !speedMenu.hidden) setSpeedMenuOpen(false);
 });
 
 document.getElementById('alert-reload').addEventListener('click', () => location.reload());

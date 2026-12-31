@@ -2,7 +2,7 @@
  * @file test_machine.c
  * @author Lubrin, Clarence, U.
  * @details Run loop tests: the cycle-limited run a frame-driven host uses, a halted guest inside it,
- *          the ways the machine stops, and the cached deadline of the timer queue.
+ *          the ways the machine stops, the cached deadline of the timer queue, and a changed core clock.
  */
 #include "test.h"
 #include "machine/machine.h"
@@ -12,6 +12,16 @@
 
 static Machine m;
 
+/* put `code` at 0000:1000 and point the CPU at it */
+static void place_code(const u8 *code, u32 length) {
+    for(u32 i = 0; i < length; i++)
+        mem_write8(&m.mem, CODE_BASE + i, code[i]);
+    m.cpu.seg[SEG_CS].selector = 0;
+    m.cpu.seg[SEG_CS].base = 0;
+    m.cpu.eip = CODE_BASE;
+    m.cpu.halted = false;
+    machine_start(&m);
+}
 /* a headless machine after POST, in real mode, about to execute `code` at 0000:1000 */
 static void machine_with_code(const u8 *code, u32 length) {
     Config cfg;
@@ -24,13 +34,19 @@ static void machine_with_code(const u8 *code, u32 length) {
         exit(1);
     }
     machine_reset(&m);
-    for(u32 i = 0; i < length; i++)
-        mem_write8(&m.mem, CODE_BASE + i, code[i]);
-    m.cpu.seg[SEG_CS].selector = 0;
-    m.cpu.seg[SEG_CS].base = 0;
-    m.cpu.eip = CODE_BASE;
-    m.cpu.halted = false;
-    machine_start(&m);
+    place_code(code, length);
+}
+/* the same machine reset at another core clock, about to execute `code` again */
+static void machine_restart_at_mhz(u32 mhz, const u8 *code, u32 length) {
+    machine_set_core_mhz(&m, mhz);
+    machine_reset(&m);
+    place_code(code, length);
+}
+/* BIOS timer ticks the guest counted while it ran for one guest second */
+static u32 bios_ticks_in_a_second(void) {
+    u32 before = mem_read32(&m.mem, 0x46C);
+    machine_run_cycles(&m, m.core_hz);
+    return mem_read32(&m.mem, 0x46C) - before;
 }
 
 TEST_CASE(run_cycles_returns_at_the_limit) {
@@ -329,6 +345,77 @@ TEST_CASE(device_timers_keep_the_deadline_current) {
     TEST_ASSERT(machine_next_deadline(&m) > first);
     machine_destroy(&m);
 }
+TEST_CASE(core_mhz_sets_the_cycles_in_a_second) {
+    // jmp $
+    static const u8 code[] = { 0xEB, 0xFE };
+    machine_with_code(code, sizeof code);
+    TEST_ASSERT(machine_cycles_from_ns(&m, 1000000000ull) == 33000000);
+
+    machine_restart_at_mhz(4, code, sizeof code);
+
+    TEST_ASSERT_EQ_U32(m.core_hz, 4000000);
+    TEST_ASSERT(machine_cycles_from_ns(&m, 1000000000ull) == 4000000);
+    TEST_ASSERT(machine_cycles_from_pit_ticks(&m, 1193182) == 4000000);
+    machine_destroy(&m);
+}
+TEST_CASE(core_mhz_reaches_the_timed_devices) {
+    // jmp $
+    static const u8 code[] = { 0xEB, 0xFE };
+    machine_with_code(code, sizeof code);
+
+    machine_restart_at_mhz(4, code, sizeof code);
+
+    TEST_ASSERT_EQ_U32(m.pit.core_hz, 4000000);
+    TEST_ASSERT_EQ_U32(m.cmos.core_hz, 4000000);
+    TEST_ASSERT_EQ_U32(m.vga.core_hz, 4000000);
+    machine_destroy(&m);
+}
+TEST_CASE(lower_core_mhz_brings_the_timer_sooner) {
+    // jmp $
+    static const u8 code[] = { 0xEB, 0xFE };
+    machine_with_code(code, sizeof code);
+    u64 at_33 = m.timers[m.pit_timer].deadline - m.clock;
+
+    machine_restart_at_mhz(4, code, sizeof code);
+    u64 at_4 = m.timers[m.pit_timer].deadline - m.clock;
+
+    // the same guest time, in cycles of a clock 4/33 as fast
+    TEST_ASSERT(m.timers[m.pit_timer].active);
+    TEST_ASSERT(at_4 < at_33);
+    TEST_ASSERT(at_4 >= at_33 * 4 / 33 - 1 && at_4 <= at_33 * 4 / 33 + 1);
+    TEST_ASSERT(machine_next_deadline(&m) == searched_deadline());
+    machine_destroy(&m);
+}
+TEST_CASE(guest_second_has_the_same_ticks_at_any_core_mhz) {
+    // sti ; jmp $
+    static const u8 code[] = { 0xFB, 0xEB, 0xFE };
+    machine_with_code(code, sizeof code);
+
+    // 18.2 timer interrupts a second, whatever the clock
+    TEST_ASSERT_EQ_U32(bios_ticks_in_a_second(), 18);
+
+    machine_restart_at_mhz(4, code, sizeof code);
+    TEST_ASSERT_EQ_U32(bios_ticks_in_a_second(), 18);
+
+    machine_restart_at_mhz(66, code, sizeof code);
+    TEST_ASSERT_EQ_U32(bios_ticks_in_a_second(), 18);
+    machine_destroy(&m);
+}
+TEST_CASE(clock_runs_on_after_a_core_mhz_change) {
+    // inc ax ; jmp $-1
+    static const u8 code[] = { 0x40, 0xEB, 0xFD };
+    machine_with_code(code, sizeof code);
+    machine_run_cycles(&m, 1000);
+    u64 clock_before = m.clock;
+
+    machine_restart_at_mhz(4, code, sizeof code);
+
+    // the clock goes on, it never runs backwards under the devices
+    TEST_ASSERT(m.clock == clock_before);
+    TEST_ASSERT(machine_run_cycles(&m, 1000));
+    TEST_ASSERT(m.clock == clock_before + 1000);
+    machine_destroy(&m);
+}
 
 TEST_MAIN_BEGIN("machine")
 TEST_RUN(run_cycles_returns_at_the_limit);
@@ -348,4 +435,9 @@ TEST_RUN(no_active_timer_means_no_deadline);
 TEST_RUN(timer_that_fires_once_leaves_the_deadline);
 TEST_RUN(timer_that_rearms_itself_keeps_firing);
 TEST_RUN(device_timers_keep_the_deadline_current);
+TEST_RUN(core_mhz_sets_the_cycles_in_a_second);
+TEST_RUN(core_mhz_reaches_the_timed_devices);
+TEST_RUN(lower_core_mhz_brings_the_timer_sooner);
+TEST_RUN(guest_second_has_the_same_ticks_at_any_core_mhz);
+TEST_RUN(clock_runs_on_after_a_core_mhz_change);
 TEST_MAIN_END()

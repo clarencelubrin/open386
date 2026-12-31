@@ -215,6 +215,18 @@ void machine_reset(Machine *m) {
     bios_post(&m->bios);
     m->reset_requested = false;
 }
+/*
+ * Change how many cycles make one guest second, for the machine and for the devices that keep their own copy.
+ * The devices remember moments as cycle counts taken at the old speed, a running guest would see its
+ * timer and its clock jump. So the caller resets the machine next, which starts all of them again.
+ */
+void machine_set_core_mhz(Machine *m, u32 mhz) {
+    m->cfg.core_mhz = mhz;
+    m->core_hz      = mhz * 1000000;
+    m->pit.core_hz  = m->core_hz;
+    m->cmos.core_hz = m->core_hz;
+    m->vga.core_hz  = m->core_hz;
+}
 /* Host side of the loop: take input, move it into the 8042, show the frame. Clears running on quit. */
 static void machine_ui_poll(Machine *m) {
     m->next_ui_poll = m->clock + MACHINE_UI_POLL_CYCLES;
