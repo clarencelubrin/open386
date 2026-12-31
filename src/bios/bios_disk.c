@@ -111,7 +111,7 @@ static u32 disk_transfer(BIOS *bios, CPU *cpu, u8 op) {
     cpu_set_reg(cpu, REG_AL, SIZE_BYTE, done);   // sectors actually transferred
     return status;
 }
-static u32 disk_format(BIOS *bios, CPU *cpu) {
+static u32 disk_format(BIOS *bios, CPU *cpu, FDCDrive *disk) {
     Machine *m = bios->m;
 
     u8 count    = cpu_get_reg(cpu, REG_AL, SIZE_BYTE);
@@ -120,11 +120,6 @@ static u32 disk_format(BIOS *bios, CPU *cpu) {
     u8 dl       = cpu_get_reg(cpu, REG_DL, SIZE_BYTE);
     u16 bx      = cpu_get_reg(cpu, REG_EBX, SIZE_WORD);
     u32 es_base = cpu->seg[SEG_ES].base;
-
-    // Set disk if dl<2 and drive is present
-    FDCDrive *disk = NULL;
-    if(dl < 2 && m->fdc.drives[dl].present)
-        disk = &m->fdc.drives[dl];
 
     // Validate the disk to be formatted
     if(dl >= 2)      return 0x01;    // floppy only, hard disk later
@@ -166,8 +161,11 @@ void bios_int13_disk(BIOS *bios, CPU *cpu) {
     Machine *m = bios->m;
 
     // Unpack the registers
+    u8 al = cpu_get_reg(cpu, REG_AL, SIZE_BYTE);
     u8 ah = cpu_get_reg(cpu, REG_AH, SIZE_BYTE);    // diskette function operation
     u8 dl = cpu_get_reg(cpu, REG_DL, SIZE_BYTE);
+    u8 ch = cpu_get_reg(cpu, REG_CH, SIZE_BYTE);
+    u8 cl = cpu_get_reg(cpu, REG_CL, SIZE_BYTE);
 
     // Find the drive DL refers to
     FDCDrive *disk = NULL;
@@ -190,15 +188,17 @@ void bios_int13_disk(BIOS *bios, CPU *cpu) {
             else if(disk != NULL)
                 disk->disk_changed = false; // only when a disk is in the drive
             break;
-
         // Read the status of the last operation
         case 0x01:
             status = bios_bda_read8(bios, BDA_FLOPPY_STATUS);
             break;
-
         // Read, write, verify desired sectors into memory
         case 0x02: case 0x03: case 0x04:
             status = disk_transfer(bios, cpu, ah);
+            break;
+        // Format disk
+        case 0x05:
+            disk_format(bios, cpu, disk);
             break;
         // Read drive parameters
         case 0x08:
@@ -234,6 +234,34 @@ void bios_int13_disk(BIOS *bios, CPU *cpu) {
                 status = 0x80;  // drive not ready or not present
             else if(disk == NULL || disk->disk_changed)
                 status = 0x06;  // change line active
+            break;
+        }
+        // Set disk type
+        case 0x17: {
+            u8 kind = al;
+            bool ok = (type == 1 && kind == 0x01)                       // 360K disk in a 360K drive
+                    || (type == 2 && (kind == 0x02 || kind == 0x03))    // 360K or 1.2M disk in a 1.2M drive
+                    || ((type == 3 || type == 4) && kind == 0x04);      // 720K disk in a 3.5 inch drive 
+            
+            if(!exists || !ok)
+                status = 0x01;
+            break;
+        }
+        // Set media type
+        case 0x18: {
+            u8 max_cyl = ch | ((cl & 0xC0) << 2);   // highest cylinder number
+            u8 sectors = cl & 0x3F;                 // sectors per track
+
+            if(!exists)
+                status = 0x01;
+            else if(disk == NULL)
+                status = 0x80;
+            else if(max_cyl != disk->cylinders - 1 || sectors != disk->sectors)
+                status = 0x0C;  // media type not supported
+            else {
+                segment_load_real_mode(cpu, SEG_ES, BIOS_ROM_SEGMENT);
+                cpu_set_reg(cpu, REG_EDI, SIZE_WORD, BIOS_DISKETTE_TABLE);
+            }
             break;
         }
         // Extensions installation check
