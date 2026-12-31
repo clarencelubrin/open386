@@ -224,15 +224,18 @@ static void machine_ui_poll(Machine *m) {
     kbd_tick(&m->kbd, m->clock);    // queued scan codes reach port 60h and raise IRQ1
     display_render(m->display, &m->vga);
 }
-int machine_run(Machine *m) {
-    m->running = true;
-    u64 executed = 0;
-    while(m->running && !m->shutdown_requested) {
+/* Run the machine until a set amount of time is reached */
+static bool machine_run_until(Machine *m, u64 stop_clock) {
+    // Step the guest until the clock reaches stop_clock or the machine stops.
+    // Returns true when it stopped only because of stop_clock, so it can be called again.
+    while(m->running && !m->shutdown_requested && m->clock < stop_clock) {
         if(m->reset_requested) machine_reset(m);    // handle machine reset requests
         if(m->cpu.halted) {
             // Stop if it reached the max instructions, if any is set
-            if(m->cfg.max_instructions && ++executed >= m->cfg.max_instructions)
+            if(m->cfg.max_instructions && ++m->executed >= m->cfg.max_instructions) {
+                m->running = false;
                 break;
+            }
             // Halt can be resumed by enabled interrupt, NMI, or reset.
             // If an interrupt (or NMI) is used to resume execution after HLT
             // Saved CS:IP value points to the instruction following HLT
@@ -246,6 +249,7 @@ int machine_run(Machine *m) {
                 // No interrupts can ever wake it, since nmi is not ok
                 LOG(LOG_ERROR, LOGC_MACHINE, "halted with interrupts disabled at 0x%X:0x%X", m->cpu.seg[SEG_CS].selector, m->cpu.eip);
                 m->exit_code = MACHINE_EXIT_DEAD_HALT;
+                m->running = false;
                 break;
             } else {
                 // Handle halted state
@@ -253,8 +257,11 @@ int machine_run(Machine *m) {
                 if(d == UINT64_MAX) {
                     LOG(LOG_ERROR, LOGC_MACHINE, "halted with no wake source");
                     m->exit_code = MACHINE_EXIT_NO_WAKE;
+                    m->running = false;
                     break;
                 }
+                // The wake-up is later than this run may go: sleep up to the limit, the next run carries on
+                if(d > stop_clock) d = stop_clock;
                 m->clock = d;   // fast forward virtual time, no instruction in between
                 machine_process_timers(m);
                 if(m->clock >= m->next_ui_poll)
@@ -264,12 +271,42 @@ int machine_run(Machine *m) {
         }
         machine_step(m);
         // Stop if it reached the max instructions, if any is set
-        if(m->cfg.max_instructions && ++executed >= m->cfg.max_instructions)
+        if(m->cfg.max_instructions && ++m->executed >= m->cfg.max_instructions) {
+            m->running = false;
             break;
+        }
         if(m->clock >= m->next_ui_poll)
             machine_ui_poll(m);
     }
+    return m->running && !m->shutdown_requested;
+}
+int machine_run(Machine *m) {
+    m->running  = true;
+    m->executed = 0;
+    machine_run_until(m, UINT64_MAX);
     return m->exit_code;
+}
+/* Frame-driven hosts start */
+void machine_start(Machine *m) {
+    m->running  = true;
+    m->executed = 0;
+}
+/* Take the host input that arrived since the last frame. Clears running on quit. */
+void machine_frame_begin(Machine *m) {
+    if(!display_poll(m->display, &m->kbd))
+        m->running = false;
+    kbd_tick(&m->kbd, m->clock);
+    // No polling inside the frame: the host delivers nothing new until its callback returns
+    m->next_ui_poll = UINT64_MAX;
+}
+/* Run the guest for `cycles` of its own time. False once the machine has stopped, exit_code then says why. */
+bool machine_run_cycles(Machine *m, u64 cycles) {
+    return machine_run_until(m, m->clock + cycles);
+}
+/* Show the frame. The host paces the frames, so it is always drawn. */
+void machine_frame_end(Machine *m) {
+    m->next_ui_poll = m->clock;
+    display_present(m->display, &m->vga);
 }
 u32 machine_step(Machine *m) {
     u32 cycles = cpu_step(&m->cpu); // cpu step then update clock
