@@ -2,7 +2,7 @@
 /********************************************* Machine *********************************************
  * @file machine.c
  * @author Lubrin, Clarence, U.
- * @details Board wiring and run loop (stub, M0).
+ * @details Board wiring and run loop.
  */
 #include "machine/machine.h"
 #include "ui/display.h"

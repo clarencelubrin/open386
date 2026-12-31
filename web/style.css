@@ -8,7 +8,15 @@
   --muted: #9aa1ac;
   --accent: #6cb4ff;
   --log-width: 0px;                   /* room taken by the log panel, 0 while it is closed */
+  --view-height: 100vh;               /* height of the window */
+  --keys-height: 0px;                 /* part of it under the on-screen keyboard, measured by app.js */
+  --bottom: 0px;                      /* room taken at the bottom while typing: that keyboard and the key bar */
 }
+/* On a phone 100vh is the window with its address bar away, taller than what is on screen right now */
+@supports (height: 100dvh) {
+  :root { --view-height: 100dvh; }
+}
+body.typing { --bottom: calc(var(--keys-height) + 46px); }
 body.log-open { --log-width: min(420px, 42vw); }
 * { box-sizing: border-box; }
 html, body { height: 100%; }
@@ -21,14 +29,14 @@ body {
 }
 [hidden] { display: none !important; }
 
-/* The guest's monitor: as large as the space left of the log panel allows while staying 4:3, black bars
-   fill the rest. The emulator scales its frame into whatever size this ends up. */
+/* The guest's monitor: as large as the space left of the log panel and above the on-screen keyboard allows
+   while staying 4:3, black bars fill the rest. The emulator scales its frame into whatever size this ends up. */
 #canvas {
   position: fixed;
-  inset: 0 var(--log-width) 0 0;
+  inset: 0 var(--log-width) var(--bottom) 0;
   margin: auto;
-  width: min(100vw - var(--log-width), 100vh * 4 / 3);
-  height: min(100vh, (100vw - var(--log-width)) * 3 / 4);
+  width: min(100vw - var(--log-width), (var(--view-height) - var(--bottom)) * 4 / 3);
+  height: min(var(--view-height) - var(--bottom), (100vw - var(--log-width)) * 3 / 4);
   background: #000;
   image-rendering: pixelated;
   outline: none;
@@ -64,7 +72,7 @@ body.dragging #dropzone::before { border-color: var(--accent); background: rgba(
 #drop-hint { margin: 0; max-width: 46ch; color: var(--muted); font-size: 13px; }
 #picker { display: none; }
 
-/* Bottom bar: always there, except while the guest holds the pointer */
+/* Bottom bar: always there, except while the guest holds the pointer or the on-screen keyboard is up */
 #navbar {
   position: fixed;
   left: calc((100vw - var(--log-width)) / 2);
@@ -80,7 +88,7 @@ body.dragging #dropzone::before { border-color: var(--accent); background: rgba(
   transform: translate(-50%, 0);
   transition: opacity 0.18s, transform 0.18s;
 }
-body.captured #navbar {
+body.captured #navbar, body.typing #navbar {
   opacity: 0;
   transform: translate(-50%, 12px);
   pointer-events: none;
@@ -127,6 +135,60 @@ body.captured #navbar {
   pointer-events: none;
 }
 .icon-button:hover::after, .icon-button:focus-visible::after { opacity: 1; transform: translate(-50%, 0); }
+
+/* On-screen keyboard. Its button is only for a device with a touch screen, a real keyboard needs none. */
+@media not (any-pointer: coarse) {
+  #keyboard { display: none; }
+}
+/* The field that brings the keyboard up. It must stay focusable, so it is made too small and too clear to see
+   in place of being hidden. At the top, where no browser scrolls the page to reveal it, and with text of
+   16px, below which a phone zooms in on a field that gets the focus. */
+#soft-keys {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  resize: none;
+  font-size: 16px;
+  pointer-events: none;
+}
+/* The keys a phone's keyboard lacks, in a row that sits on top of it and scrolls sideways */
+#soft-bar {
+  position: fixed;
+  inset: auto 0 var(--keys-height) 0;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 46px;
+  padding: 0 6px;
+  overflow-x: auto;
+  border-top: 1px solid var(--line);
+  background: var(--panel);
+  scrollbar-width: none;
+}
+#soft-bar button {
+  flex: none;
+  min-width: 44px;
+  height: 36px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: #121418;
+  color: var(--text);
+  font: 600 13px/1 system-ui, sans-serif;
+  touch-action: manipulation;         /* no double-tap zoom on a key pressed twice */
+  -webkit-user-select: none;
+  user-select: none;
+}
+#soft-bar button:active { background: rgba(255, 255, 255, 0.12); }
+#soft-bar button[aria-pressed="true"] { color: var(--accent); border-color: var(--accent); background: rgba(108, 180, 255, 0.12); }
+/* Always in reach at the right end, whatever the row is scrolled to */
+#soft-close { position: sticky; right: 0; margin-left: auto; display: grid; place-items: center; box-shadow: -8px 0 8px var(--panel); }
+#soft-close svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
 
 /* Speed menu: opens above its button */
 .menu-anchor { position: relative; }

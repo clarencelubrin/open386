@@ -16,6 +16,8 @@ const picker    = document.getElementById('picker');
 const download  = document.getElementById('download');
 const speed     = document.getElementById('speed');
 const speedMenu = document.getElementById('speed-menu');
+const softKeys  = document.getElementById('soft-keys');
+const softBar   = document.getElementById('soft-bar');
 const logToggle = document.getElementById('log-toggle');
 const logPanel  = document.getElementById('log-panel');
 const logBox    = document.getElementById('log');
@@ -319,6 +321,8 @@ const heldKeys = new Set();           // codes of the keys that are down in the 
 function onKey(event) {
   const key = KEYS[event.code];
   if (!key || !machineStarted || crashed) return;
+  // A character typed into the on-screen keyboard's field arrives through its text, further down
+  if (event.target === softKeys && event.key.length === 1 && !event.ctrlKey && !event.altKey && !event.metaKey) return;
   const pressed = event.type === 'keydown';
   if (pressed) {
     // A press belongs to the page while an alert or the speed menu is open, or one of its buttons has focus
@@ -354,6 +358,7 @@ let mouseX = 0, mouseY = 0;           // motion not sent to the worker yet
 let mouseWaiting = false;             // a send is already planned for the next frame
 
 function setPointerCaptured(capture) {
+  if (!canvas.requestPointerLock) return;     // a phone has no pointer to hold
   if (!capture) {
     document.exitPointerLock();
     return;
@@ -369,6 +374,7 @@ function sendMouse() {
 canvas.addEventListener('mousedown', event => {
   if (!machineStarted || crashed) return;
   event.preventDefault();
+  if (touchedLately()) return;        // a finger's tap also arrives as a mouse click, it opens the keyboard instead
   // The click that gives the pointer away is not sent to the guest
   if (document.pointerLockElement !== canvas) {
     setPointerCaptured(true);
@@ -395,6 +401,121 @@ canvas.addEventListener('mousemove', event => {
   });
 });
 canvas.addEventListener('contextmenu', event => event.preventDefault());    // the right button is the guest's
+
+// On-screen keyboard, for phones and tablets. A browser only shows it while a text field has the focus,
+// so the page keeps a field nobody sees (#soft-keys) and gives it the focus on a tap. Such a keyboard does
+// not report keys, only the text they write, so the typing is worked out from how the field's text changes
+// and sent as characters. The emulator presses the key that produces each one.
+const SOFT_FILL = '_'.repeat(32);     // text kept in the field, so that Backspace always has something to delete
+let softText = SOFT_FILL;             // what the field held after its last change
+let lastTouch = -Infinity;            // when a finger last touched the monitor
+const stickyKeys = new Set();         // Ctrl and Alt buttons of the key bar that are held for the next key
+
+function touchedLately() {
+  return performance.now() - lastTouch < 1000;
+}
+function refillSoftKeys() {
+  softKeys.value = SOFT_FILL;
+  softText = SOFT_FILL;
+  softKeys.setSelectionRange(SOFT_FILL.length, SOFT_FILL.length);
+}
+function sendChar(code) {
+  if (machineStarted && !crashed && code < 0x80) worker.postMessage({ type: 'char', code });
+}
+// Ctrl and Alt on the key bar stay down until the key they are meant for has been sent
+function releaseStickyKeys() {
+  for (const button of stickyKeys) {
+    button.setAttribute('aria-pressed', 'false');
+    worker.postMessage({ type: 'key', key: KEYS[button.dataset.key], pressed: false });
+  }
+  stickyKeys.clear();
+}
+// How much of the window the keyboard covers. The page itself is not resized for it on most phones,
+// only the part of it that is visible, so without this the monitor would sit half under the keyboard.
+function measureKeyboard() {
+  const view = window.visualViewport;
+  const typing = document.activeElement === softKeys;
+  const covered = typing && view ? Math.max(0, window.innerHeight - view.height - view.offsetTop) : 0;
+  document.documentElement.style.setProperty('--keys-height', Math.round(covered) + 'px');
+}
+if (window.visualViewport) {
+  window.visualViewport.addEventListener('resize', measureKeyboard);
+  window.visualViewport.addEventListener('scroll', measureKeyboard);
+}
+
+softKeys.addEventListener('focus', () => {
+  refillSoftKeys();
+  document.body.classList.add('typing');
+  softBar.hidden = false;
+  measureKeyboard();
+});
+softKeys.addEventListener('blur', event => {
+  // A tap on the key bar must not close the keyboard
+  if (event.relatedTarget instanceof Element && softBar.contains(event.relatedTarget)) {
+    softKeys.focus();
+    return;
+  }
+  if (machineStarted && !crashed) releaseStickyKeys();
+  document.body.classList.remove('typing');
+  softBar.hidden = true;
+  measureKeyboard();
+});
+softKeys.addEventListener('input', event => {
+  // What was taken off the end becomes Backspaces, what was added becomes characters.
+  // A keyboard that corrects a word does both at once, and the guest then sees the same correction.
+  const text = softKeys.value;
+  let same = 0;
+  while (same < softText.length && same < text.length && softText[same] === text[same]) same++;
+  for (let i = softText.length; i > same; i--) sendChar(8);
+  for (const ch of text.slice(same)) sendChar(ch === '\n' ? 13 : ch.charCodeAt(0));
+  softText = text;
+  if (machineStarted && !crashed) releaseStickyKeys();
+  // Top the filler up again, but never under a word the keyboard is still composing
+  if (!event.isComposing && (text.length < SOFT_FILL.length / 2 || text.length > SOFT_FILL.length * 4)) refillSoftKeys();
+});
+softKeys.addEventListener('compositionend', () => {
+  if (softKeys.value.length < SOFT_FILL.length / 2 || softKeys.value.length > SOFT_FILL.length * 4) refillSoftKeys();
+});
+
+// The keyboard comes up from its button, or from a tap on the monitor
+document.getElementById('keyboard').addEventListener('click', event => {
+  event.currentTarget.blur();
+  if (machineStarted && !crashed) softKeys.focus();    // must happen inside the tap, a phone refuses it later
+});
+canvas.addEventListener('touchstart', () => {
+  lastTouch = performance.now();
+}, { passive: true });
+canvas.addEventListener('click', () => {
+  if (machineStarted && !crashed && touchedLately()) softKeys.focus();
+});
+
+// Key bar. A press must leave the focus in the field, or the keyboard under the bar would close.
+softBar.addEventListener('mousedown', event => event.preventDefault());
+document.getElementById('soft-close').addEventListener('click', () => softKeys.blur());
+for (const button of softBar.querySelectorAll('[data-key]')) {
+  const key = KEYS[button.dataset.key];
+  if ('sticky' in button.dataset) {
+    button.addEventListener('click', () => {
+      if (!machineStarted || crashed) return;
+      const down = !stickyKeys.has(button);
+      if (down) stickyKeys.add(button);
+      else stickyKeys.delete(button);
+      button.setAttribute('aria-pressed', String(down));
+      worker.postMessage({ type: 'key', key, pressed: down });
+    });
+    continue;
+  }
+  // The others are down for as long as the finger is, so an arrow can be held
+  let down = false;
+  const set = pressed => {
+    if (pressed === down || !machineStarted || crashed) return;
+    down = pressed;
+    worker.postMessage({ type: 'key', key, pressed });
+    if (!pressed) releaseStickyKeys();
+  };
+  button.addEventListener('pointerdown', () => set(true));
+  for (const type of ['pointerup', 'pointercancel', 'pointerleave']) button.addEventListener(type, () => set(false));
+}
 
 // Navbar: always there, except while the guest holds the pointer
 document.addEventListener('pointerlockchange', () => {

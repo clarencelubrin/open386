@@ -4,6 +4,7 @@
 //
 // From the page:  { type: 'canvas', canvas }           the monitor, sent once before anything else
 //                 { type: 'key', key, pressed }        a key, as its scan code set 1 make code
+//                 { type: 'char', code }               a character typed on an on-screen keyboard, as ASCII
 //                 { type: 'mouse', dx, dy, buttons }   mouse motion and buttons, while the page holds the pointer
 //                 { type, id, ... }                    a request, one of `requests` below
 // To the page:    { type: 'ready' }                    the emulator is loaded and can take an image
@@ -83,6 +84,9 @@ onmessage = event => {
     // Input is only queued here, the machine takes it at the start of its next frame
     case 'key':
       if (started) Module.ccall('open386_web_key', null, ['number', 'number'], [message.key, message.pressed ? 1 : 0]);
+      break;
+    case 'char':
+      if (started) Module.ccall('open386_web_char', null, ['number'], [message.code]);
       break;
     case 'mouse':
       if (started) Module.ccall('open386_web_mouse', null, ['number', 'number', 'number'], [message.dx, message.dy, message.buttons]);
