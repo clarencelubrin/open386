@@ -163,6 +163,7 @@ int machine_create(Machine *m, const Config *cfg) {
         m->bios.boot_order[0] = 0x80;
         m->bios.boot_order[1] = 0x00;
     }
+    m->bios.int13_extensions = cfg->int13_extensions;
     
     if(cfg->floppy_a_path)
         if(machine_attach_floppy(m, 0, cfg->floppy_a_path) != 0)
@@ -248,6 +249,10 @@ static void machine_ui_poll(Machine *m) {
     if(!display_poll(m->display, &m->kbd)) {
         m->running = false;         // window closed
         return;
+    }
+    if(m->display && m->display->swap_floppy) {
+        m->display->swap_floppy = false;
+        machine_next_floppy(m);
     }
     kbd_tick(&m->kbd, m->clock);    // queued scan codes reach port 60h and raise IRQ1
     display_render(m->display, &m->vga);
@@ -340,6 +345,10 @@ void machine_start(Machine *m) {
 void machine_frame_begin(Machine *m) {
     if(!display_poll(m->display, &m->kbd))
         m->running = false;
+    if(m->display && m->display->swap_floppy) {
+        m->display->swap_floppy = false;
+        machine_next_floppy(m);
+    }
     kbd_tick(&m->kbd, m->clock);
     // No polling inside the frame: the host delivers nothing new until its callback returns
     m->next_ui_poll = UINT64_MAX;
@@ -464,6 +473,27 @@ u64 machine_cycles_from_pit_ticks(const Machine *m, u64 ticks) {
 
 int machine_attach_floppy(Machine *m, u8 drive, const char *path) {
     return fdc_attach_image(&m->fdc, drive, path, false);
+}
+/*
+ * Put the next image of the -fda list in drive A, after the last one comes the first again.
+ * An image that is refused leaves the disk that was in. Returns 0 when the next disk is in.
+ */
+int machine_next_floppy(Machine *m) {
+    u8 count = m->cfg.floppy_a_count;
+    if(count < 2) {
+        LOG(LOG_WARN, LOGC_MACHINE, "no other floppy to put in, give -fda once for each disk");
+        return -1;
+    }
+    u8 next = (u8) ((m->floppy_index + 1) % count);
+    const char *path = m->cfg.floppy_a_list[next];
+    if(machine_attach_floppy(m, 0, path) != 0) {
+        LOG(LOG_WARN, LOGC_MACHINE, "floppy image '%s' is refused, the disk before it stays in", path);
+        machine_attach_floppy(m, 0, m->cfg.floppy_a_list[m->floppy_index]);
+        return -1;
+    }
+    m->floppy_index = next;
+    LOG(LOG_INFO, LOGC_MACHINE, "drive A now holds disk %u of %u, '%s'", next + 1, count, path);
+    return 0;
 }
 int machine_load_bios_rom(Machine *m, const char *path) {
     O386_STUB_TODO(M6);

@@ -31,6 +31,7 @@ typedef struct hd_image {
     u8    heads;                        // 2 to 255
     u8    sectors;                      // sectors per track, 1 to 63
     u32   total_sectors;                // cylinders * heads * sectors, what CHS can reach
+    u64   image_sectors;                // every whole sector of the host file, what an LBA can reach
 } HDImage;
 
 int hd_attach(HDImage *hd, const char *path);      // 0 attached, -1 host failure, -2 too small

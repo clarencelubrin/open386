@@ -4255,6 +4255,353 @@ TEST_CASE(int19_from_a_guest_boots_the_hard_disk) {
     TEST_ASSERT_EQ_U32(mem_read8(&m.mem, 0x7C00 + 100), hd_boot_byte(100));
     eject_hard_disk();
 }
+/* ---------------------------------------------------------------- INT 13h extensions */
+
+#define PACKET_AT   0x0600                          // where the cases keep their packet, DS is 0000h
+#define HD_RAGGED   65536u                          // 65 cylinders and 16 sectors that CHS leaves out
+#define HD_HUGE     20000000u                       // 9.5 GiB, past the 16450560 sectors CHS can reach
+
+/* a disk address packet at DS and SI for count sectors at lba, the buffer at seg and off */
+static void packet(u16 count, u16 seg, u16 off, u32 lba) {
+    for(u8 i=0; i<16; i++)
+        mem_write8(&m.mem, PACKET_AT + i, 0x00);
+    mem_write8(&m.mem, PACKET_AT, 0x10);            // packet size
+    mem_write16(&m.mem, PACKET_AT + 2, count);
+    mem_write16(&m.mem, PACKET_AT + 4, off);
+    mem_write16(&m.mem, PACKET_AT + 6, seg);
+    mem_write16(&m.mem, PACKET_AT + 8, lba & 0xFFFF);
+    mem_write16(&m.mem, PACKET_AT + 10, lba >> 16);
+}
+/* INT 13h function ah on drive 80h with DS and SI at the packet */
+static bool ext_call(u8 ah) {
+    set16(REG_ESI, PACKET_AT);
+    return disk_call(ah, 0x80);
+}
+/* the sector count the BIOS left in the packet */
+static u16 packet_count(void) {
+    return mem_read16(&m.mem, PACKET_AT + 2);
+}
+/* a hard disk as drive 80h with the extensions switched on */
+static void insert_lba_disk(u32 sectors) {
+    insert_hard_disk(sectors);
+    m.bios.int13_extensions = true;
+}
+TEST_CASE(int13_41_reports_extensions_when_enabled) {
+    // Initial values
+    fresh_ready();
+    insert_lba_disk(HD_SMALL);
+    set16(REG_EBX, 0x55AA);
+    set16(REG_ECX, 0xFFFF);
+    set_flag(EFLAGS_CF, true);
+    TEST_ASSERT(disk_call(0x41, 0x80));
+
+    // Expected
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get16(REG_EBX), 0xAA55);     // the signature, swapped
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x01);         // version 1.x, not a status
+    TEST_ASSERT_EQ_U32(get16(REG_ECX), 0x0001);     // extended disk access only
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_HD_STATUS), 0x00);
+    TEST_ASSERT(at_caller());
+    eject_hard_disk();
+}
+TEST_CASE(int13_41_wants_the_signature_in_bx) {
+    fresh_ready();
+    insert_lba_disk(HD_SMALL);
+    set16(REG_EBX, 0x1234);
+    disk_call(0x41, 0x80);
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x01);
+    TEST_ASSERT_EQ_U32(get16(REG_EBX), 0x1234);
+    eject_hard_disk();
+}
+TEST_CASE(int13_extensions_are_off_unless_asked_for) {
+    // Initial values
+    fresh_ready();
+    insert_hard_disk(HD_SMALL);
+    hd_put(1000);
+    fill_memory(0x20000, 0xE5);
+    u8 functions[5] = {0x42, 0x43, 0x44, 0x47, 0x48};
+
+    // Expected: the check fails, so a caller falls back to CHS
+    set16(REG_EBX, 0x55AA);
+    disk_call(0x41, 0x80);
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x01);
+    TEST_ASSERT_EQ_U32(get16(REG_EBX), 0x55AA);
+
+    // and the functions behind it do nothing
+    u32 count_wrong = 0;
+    for(u8 i=0; i<5; i++) {
+        packet(1, 0x2000, 0x0000, 1000);
+        ext_call(functions[i]);
+        if(!flag(EFLAGS_CF) || get8(REG_AH) != 0x01 || packet_count() != 1)
+            count_wrong++;
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    TEST_ASSERT_EQ_U32(mem_read8(&m.mem, 0x20000), 0xE5);
+    TEST_ASSERT(hd_holds(1001, 0x00));
+    eject_hard_disk();
+}
+TEST_CASE(int13_41_stays_absent_on_a_floppy) {
+    fresh_ready();
+    insert_disk(SIZE_144M, false);
+    insert_lba_disk(HD_SMALL);
+    set16(REG_EBX, 0x55AA);
+    disk_call(0x41, 0x00);
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x01);
+    TEST_ASSERT_EQ_U32(get16(REG_EBX), 0x55AA);
+    eject_hard_disk();
+    eject_disk();
+}
+TEST_CASE(int13_41_needs_the_drive_to_exist) {
+    fresh_ready();
+    m.bios.int13_extensions = true;
+    set16(REG_EBX, 0x55AA);
+    disk_call(0x41, 0x80);                          // nothing attached
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get16(REG_EBX), 0x55AA);
+}
+TEST_CASE(int13_42_reads_by_lba) {
+    // Initial values
+    fresh_ready();
+    insert_lba_disk(HD_SMALL);
+    for(u32 lba = 1000; lba < 1004; lba++)
+        hd_put(lba);
+    packet(4, 0x2000, 0x0000, 1000);
+    set_flag(EFLAGS_CF, true);
+
+    TEST_ASSERT(ext_call(0x42));
+
+    // Expected
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x00);
+    u32 count_wrong = 0;
+    for(u8 i=0; i<4; i++)
+        if(!memory_holds_sector(0x20000 + i * 512, 1000 + i))
+            count_wrong++;
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    TEST_ASSERT_EQ_U32(packet_count(), 4);
+    TEST_ASSERT(at_caller());
+    eject_hard_disk();
+}
+TEST_CASE(int13_42_takes_the_packet_from_ds_and_si) {
+    fresh_ready();
+    insert_lba_disk(HD_SMALL);
+    hd_put(77);                                     // not in the first sectors, attach left those in its buffer
+    packet(1, 0x2000, 0x0000, 77);
+    for(u8 i=0; i<16; i++)                          // the same packet again at 3000h 0040h
+        mem_write8(&m.mem, 0x30040 + i, mem_read8(&m.mem, PACKET_AT + i));
+    mem_write8(&m.mem, PACKET_AT, 0x00);            // and the first one spoiled
+    segment_load_real_mode(&m.cpu, SEG_DS, 0x3000);
+    set16(REG_ESI, 0x0040);
+    disk_call(0x42, 0x80);
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT(memory_holds_sector(0x20000, 77));
+    eject_hard_disk();
+}
+TEST_CASE(int13_42_reads_the_tail_chs_leaves_out) {
+    // Initial values
+    fresh_ready();
+    insert_lba_disk(HD_RAGGED);
+    hd_put(65519);
+    hd_put(65530);
+
+    // Expected: CHS ends with the last whole cylinder
+    hd_call(0x02, 64, 15, 63, 2, 0x1000, 0x0000);
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x04);
+    TEST_ASSERT_EQ_U32(get8(REG_AL), 1);
+    TEST_ASSERT(memory_holds_sector(0x10000, 65519));
+
+    // an LBA does not
+    packet(1, 0x2000, 0x0000, 65530);
+    ext_call(0x42);
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT(memory_holds_sector(0x20000, 65530));
+    eject_hard_disk();
+}
+TEST_CASE(int13_42_reads_past_the_chs_limit) {
+    fresh_ready();
+    insert_lba_disk(HD_HUGE);
+    hd_put(19000000);
+    packet(1, 0x2000, 0x0000, 19000000);
+    ext_call(0x42);
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT(memory_holds_sector(0x20000, 19000000));
+
+    // the CHS calls still describe 1024 cylinders of 255 heads
+    disk_call(0x08, 0x80);
+    TEST_ASSERT_EQ_U32(get8(REG_CH), 0xFF);
+    TEST_ASSERT_EQ_U32(get8(REG_CL), 0xC0 | 63);
+    TEST_ASSERT_EQ_U32(get8(REG_DH), 254);
+    eject_hard_disk();
+}
+TEST_CASE(int13_42_stops_at_the_end_of_the_image) {
+    fresh_ready();
+    insert_lba_disk(HD_RAGGED);
+    hd_put(HD_RAGGED - 1);
+    packet(3, 0x2000, 0x0000, HD_RAGGED - 1);
+    ext_call(0x42);
+
+    // Expected: the packet says how many sectors were moved
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x04);
+    TEST_ASSERT_EQ_U32(packet_count(), 1);
+    TEST_ASSERT(memory_holds_sector(0x20000, HD_RAGGED - 1));
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_HD_STATUS), 0x04);
+    eject_hard_disk();
+}
+TEST_CASE(int13_42_rejects_a_packet_it_cannot_use) {
+    // Initial values
+    fresh_ready();
+    insert_lba_disk(HD_SMALL);
+    fill_memory(0x20000, 0xE5);
+    u16 bad[5][3] = {       // packet byte, value, expected status
+        {0x00, 0x0F, 0x01},     // shorter than a packet
+        {0x02, 0x00, 0x01},     // zero sectors
+        {0x02, 0x80, 0x01},     // 128 sectors, one too many
+        {0x0C, 0x01, 0x01},     // an LBA past 32 bits
+        {0x05, 0xFE, 0x09},     // the buffer at FE00h passes the segment end with two sectors
+    };
+
+    u32 count_wrong = 0;
+    for(u8 i=0; i<5; i++) {
+        packet(2, 0x2000, 0x0000, 10);
+        mem_write8(&m.mem, PACKET_AT + bad[i][0], (u8) bad[i][1]);
+        ext_call(0x42);
+        if(!flag(EFLAGS_CF) || get8(REG_AH) != bad[i][2])
+            count_wrong++;
+    }
+
+    // Expected
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    TEST_ASSERT_EQ_U32(mem_read8(&m.mem, 0x20000), 0xE5);       // nothing was read
+    packet(1, 0x2000, 0x0000, HD_SMALL);            // one past the last sector
+    ext_call(0x42);
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x04);
+    TEST_ASSERT_EQ_U32(packet_count(), 0);
+    eject_hard_disk();
+}
+TEST_CASE(int13_43_writes_by_lba) {
+    // Initial values
+    fresh_ready();
+    insert_lba_disk(HD_SMALL);
+    fill_memory(0x10200, 0xE5);
+    fill_memory(0x10400, 0xE5);
+    packet(2, 0x1000, 0x0200, 2000);
+    set8(REG_AL, 0x00);                             // no verify
+
+    TEST_ASSERT(ext_call(0x43));
+
+    // Expected
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x00);
+    TEST_ASSERT(hd_holds(1999, 0x00));
+    TEST_ASSERT(hd_holds(2000, 0xE5));
+    TEST_ASSERT(hd_holds(2001, 0xE5));
+    TEST_ASSERT(hd_holds(2002, 0x00));
+    TEST_ASSERT_EQ_U32(packet_count(), 2);
+    eject_hard_disk();
+}
+TEST_CASE(int13_43_refuses_a_protected_image) {
+    fresh_ready();
+    insert_lba_disk(HD_SMALL);
+    m.hd.write_protected = true;
+    fill_memory(0x10000, 0xE5);
+    packet(1, 0x1000, 0x0000, 5);
+    ext_call(0x43);
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x03);
+    TEST_ASSERT_EQ_U32(packet_count(), 0);          // no sector was moved
+    TEST_ASSERT(hd_holds(5, 0x00));
+    eject_hard_disk();
+}
+TEST_CASE(int13_44_verifies_by_lba_and_moves_nothing) {
+    fresh_ready();
+    insert_lba_disk(HD_RAGGED);
+    fill_memory(0x20000, 0xE5);
+    packet(3, 0x2000, 0x0000, 100);
+    ext_call(0x44);
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(packet_count(), 3);
+    TEST_ASSERT_EQ_U32(mem_read8(&m.mem, 0x20000), 0xE5);
+    TEST_ASSERT(hd_holds(100, 0x00));
+    packet(2, 0x2000, 0x0000, HD_RAGGED - 1);       // runs off the image
+    ext_call(0x44);
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x04);
+    TEST_ASSERT_EQ_U32(packet_count(), 1);
+    eject_hard_disk();
+}
+TEST_CASE(int13_47_seeks_inside_the_image) {
+    fresh_ready();
+    insert_lba_disk(HD_RAGGED);
+    packet(0, 0x0000, 0x0000, HD_RAGGED - 1);
+    ext_call(0x47);
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x00);
+    packet(0, 0x0000, 0x0000, HD_RAGGED);
+    ext_call(0x47);
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x04);
+    eject_hard_disk();
+}
+TEST_CASE(int13_48_describes_the_whole_image) {
+    // Initial values
+    fresh_ready();
+    insert_lba_disk(HD_RAGGED);
+    for(u8 i=0; i<0x20; i++)
+        mem_write8(&m.mem, PACKET_AT + i, 0xEE);
+    mem_write16(&m.mem, PACKET_AT, 0x0042);         // the caller offers 66 bytes
+    set_flag(EFLAGS_CF, true);
+
+    TEST_ASSERT(ext_call(0x48));
+
+    // Expected
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x00);
+    TEST_ASSERT_EQ_U32(mem_read16(&m.mem, PACKET_AT + 0x00), 0x001A);   // bytes filled in
+    TEST_ASSERT_EQ_U32(mem_read16(&m.mem, PACKET_AT + 0x02), 0x0002);   // the CHS numbers are valid
+    TEST_ASSERT_EQ_U32(mem_read32(&m.mem, PACKET_AT + 0x04), 65);
+    TEST_ASSERT_EQ_U32(mem_read32(&m.mem, PACKET_AT + 0x08), 16);
+    TEST_ASSERT_EQ_U32(mem_read32(&m.mem, PACKET_AT + 0x0C), 63);
+    TEST_ASSERT_EQ_U32(mem_read32(&m.mem, PACKET_AT + 0x10), HD_RAGGED); // the file, tail included
+    TEST_ASSERT_EQ_U32(mem_read32(&m.mem, PACKET_AT + 0x14), 0);
+    TEST_ASSERT_EQ_U32(mem_read16(&m.mem, PACKET_AT + 0x18), 512);
+    TEST_ASSERT_EQ_U32(mem_read8(&m.mem, PACKET_AT + 0x1A), 0xEE);      // nothing past the answer
+    eject_hard_disk();
+}
+TEST_CASE(int13_48_marks_chs_invalid_past_the_limit) {
+    fresh_ready();
+    insert_lba_disk(HD_HUGE);
+    mem_write16(&m.mem, PACKET_AT, 0x001A);
+    ext_call(0x48);
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(mem_read16(&m.mem, PACKET_AT + 0x02), 0x0000);
+    TEST_ASSERT_EQ_U32(mem_read32(&m.mem, PACKET_AT + 0x04), 1024);
+    TEST_ASSERT_EQ_U32(mem_read32(&m.mem, PACKET_AT + 0x10), HD_HUGE);
+    eject_hard_disk();
+}
+TEST_CASE(int13_48_wants_room_for_its_answer) {
+    fresh_ready();
+    insert_lba_disk(HD_SMALL);
+    for(u8 i=0; i<0x20; i++)
+        mem_write8(&m.mem, PACKET_AT + i, 0xEE);
+    mem_write16(&m.mem, PACKET_AT, 0x0019);         // one byte short
+    ext_call(0x48);
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x01);
+    TEST_ASSERT_EQ_U32(mem_read8(&m.mem, PACKET_AT + 2), 0xEE);
+    eject_hard_disk();
+}
+TEST_CASE(int13_fixed_15_stays_at_the_chs_size) {
+    fresh_ready();
+    insert_lba_disk(HD_RAGGED);
+    disk_call(0x15, 0x80);
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x03);
+    TEST_ASSERT_EQ_U32(((u32) get16(REG_ECX) << 16) | get16(REG_EDX), 65520);  // the sectors a CHS call reaches
+    eject_hard_disk();
+}
 
 TEST_MAIN_BEGIN("bios")
 TEST_RUN(init_leaves_the_rest_of_the_machine_alone);
@@ -4483,5 +4830,24 @@ TEST_RUN(post_halts_when_neither_device_boots);
 TEST_RUN(post_halts_with_only_a_blank_hard_disk);
 TEST_RUN(boot_skips_a_drive_number_that_does_not_exist);
 TEST_RUN(int19_from_a_guest_boots_the_hard_disk);
+TEST_RUN(int13_41_reports_extensions_when_enabled);
+TEST_RUN(int13_41_wants_the_signature_in_bx);
+TEST_RUN(int13_extensions_are_off_unless_asked_for);
+TEST_RUN(int13_41_stays_absent_on_a_floppy);
+TEST_RUN(int13_41_needs_the_drive_to_exist);
+TEST_RUN(int13_42_reads_by_lba);
+TEST_RUN(int13_42_takes_the_packet_from_ds_and_si);
+TEST_RUN(int13_42_reads_the_tail_chs_leaves_out);
+TEST_RUN(int13_42_reads_past_the_chs_limit);
+TEST_RUN(int13_42_stops_at_the_end_of_the_image);
+TEST_RUN(int13_42_rejects_a_packet_it_cannot_use);
+TEST_RUN(int13_43_writes_by_lba);
+TEST_RUN(int13_43_refuses_a_protected_image);
+TEST_RUN(int13_44_verifies_by_lba_and_moves_nothing);
+TEST_RUN(int13_47_seeks_inside_the_image);
+TEST_RUN(int13_48_describes_the_whole_image);
+TEST_RUN(int13_48_marks_chs_invalid_past_the_limit);
+TEST_RUN(int13_48_wants_room_for_its_answer);
+TEST_RUN(int13_fixed_15_stays_at_the_chs_size);
 if(m.mem.ram) mem_destroy(&m.mem);
 TEST_MAIN_END()

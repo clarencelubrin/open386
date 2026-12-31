@@ -327,15 +327,15 @@ TEST_CASE(write_then_read_gives_the_same_bytes) {
 }
 TEST_CASE(a_run_past_the_last_sector_is_refused) {
     // Initial values
-    make_image(65536);                              // 65520 sectors in reach, 16 more in the file
+    make_image(65536);                              // the bound is the file, not the 65520 sectors CHS reaches
     hd_attach(&hd, path);
     u8 two[2 * 512] = {0};
-    u32 last = hd.total_sectors - 1;
+    u32 last = (u32) hd.image_sectors - 1;
 
     // Expected
     TEST_ASSERT_EQ_U32(hd_read_sectors(&hd, last, 1, two), HD_OK);
     TEST_ASSERT_EQ_U32(hd_read_sectors(&hd, last, 2, two), HD_BAD_ADDRESS);
-    TEST_ASSERT_EQ_U32(hd_read_sectors(&hd, last + 1, 1, two), HD_BAD_ADDRESS);    // in the file, out of reach
+    TEST_ASSERT_EQ_U32(hd_read_sectors(&hd, last + 1, 1, two), HD_BAD_ADDRESS);
     TEST_ASSERT_EQ_U32(hd_write_sectors(&hd, last, 2, two), HD_BAD_ADDRESS);
     TEST_ASSERT_EQ_U32(hd_write_sectors(&hd, last + 1, 1, two), HD_BAD_ADDRESS);
     TEST_ASSERT_EQ_U32(hd_read_sectors(&hd, 0xFFFFFFFF, 2, two), HD_BAD_ADDRESS); // the sum does not wrap
@@ -387,6 +387,49 @@ TEST_CASE(sectors_past_4_gib_are_their_own) {
     TEST_ASSERT_EQ_U32(got[0] | got[511], 0x00);
     remove_image();
 }
+TEST_CASE(attach_keeps_the_size_of_the_whole_file) {
+    make_image(65536);
+    hd_attach(&hd, path);
+    TEST_ASSERT_EQ_U32((u32) hd.image_sectors, 65536);
+    TEST_ASSERT_EQ_U32(hd.total_sectors, 65520);    // CHS still stops at the last whole cylinder
+    remove_image();
+}
+TEST_CASE(attach_drops_half_a_sector_at_the_end) {
+    make_image(65536);
+    FILE *f = fopen(path, "ab");
+    fputc(0x00, f);                                 // one byte more than 65536 sectors
+    fclose(f);
+    hd_attach(&hd, path);
+    TEST_ASSERT_EQ_U32((u32) hd.image_sectors, 65536);
+    remove_image();
+}
+TEST_CASE(the_tail_past_the_last_cylinder_is_in_reach) {
+    make_image(65536);
+    hd_attach(&hd, path);
+    u8 sector[512], got[512];
+    fill_sector(sector, 0x3C);
+    TEST_ASSERT_EQ_U32(hd_write_sectors(&hd, 65530, 1, sector), HD_OK);
+    TEST_ASSERT_EQ_U32(hd_read_sectors(&hd, 65530, 1, got), HD_OK);
+    TEST_ASSERT(memcmp(got, sector, 512) == 0);
+    TEST_ASSERT(file_holds(65530, 0x3C));
+    remove_image();
+}
+TEST_CASE(sectors_past_the_chs_limit_are_in_reach) {
+    // Initial values
+    make_image(20000000);                           // 9.5 GiB, CHS stops at 16450560 sectors
+    hd_attach(&hd, path);
+    u8 sector[512], got[512];
+    fill_sector(sector, 0xD2);
+
+    // Expected
+    TEST_ASSERT_EQ_U32(hd.total_sectors, 1024 * 255 * 63);
+    TEST_ASSERT_EQ_U32((u32) hd.image_sectors, 20000000);
+    TEST_ASSERT_EQ_U32(hd_write_sectors(&hd, 19999999, 1, sector), HD_OK);
+    TEST_ASSERT_EQ_U32(hd_read_sectors(&hd, 19999999, 1, got), HD_OK);
+    TEST_ASSERT(memcmp(got, sector, 512) == 0);
+    TEST_ASSERT_EQ_U32(hd_read_sectors(&hd, 20000000, 1, got), HD_BAD_ADDRESS);
+    remove_image();
+}
 
 TEST_MAIN_BEGIN("hard disk image")
     TEST_RUN(attach_gives_a_small_image_16_heads);
@@ -415,4 +458,8 @@ TEST_MAIN_BEGIN("hard disk image")
     TEST_RUN(access_without_an_image_reports_no_disk);
     TEST_RUN(write_refuses_a_protected_image);
     TEST_RUN(sectors_past_4_gib_are_their_own);
+    TEST_RUN(attach_keeps_the_size_of_the_whole_file);
+    TEST_RUN(attach_drops_half_a_sector_at_the_end);
+    TEST_RUN(the_tail_past_the_last_cylinder_is_in_reach);
+    TEST_RUN(sectors_past_the_chs_limit_are_in_reach);
 TEST_MAIN_END()

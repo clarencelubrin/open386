@@ -16,8 +16,12 @@ enum display_kind {
     DISPLAY_WEB       // canvas of the web build's page
 };
 
+#define CONFIG_MAX_FLOPPIES 16  // images one drive can be given, -fda once for each
+
 typedef struct config {
-    const char *floppy_a_path;
+    const char *floppy_a_path;       // the image in drive A at power on, the first -fda
+    const char *floppy_a_list[CONFIG_MAX_FLOPPIES];  // every -fda in order, the swap key steps through them
+    u8          floppy_a_count;
     const char *floppy_b_path;
     const char *hd_path;             // optional IDE image (M7+)
     const char *bios_rom_path;       // NULL = built-in HLE BIOS
@@ -34,6 +38,7 @@ typedef struct config {
     const char *vga_dump_path;       // headless: dump VGA text buffer here on exit
     bool        boot_from_floppy;    // INT 19h order: true = A: first (QEMU `-boot a`)
     bool        idle_skip;           // skip the time a guest spends only polling the BIOS clock
+    bool        int13_extensions;    // INT 13h AH=41h to 48h for the hard disk, off unless asked for
 } Config;
 
 void config_set_defaults(Config *cfg);

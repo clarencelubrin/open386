@@ -132,6 +132,7 @@ int hd_attach(HDImage *hd, const char *path) {
     hd->heads = heads;
     hd->sectors = sectors;
     hd->total_sectors = reachable;
+    hd->image_sectors = image_sectors;
     hd->present = true;
 
     return 0;
@@ -148,7 +149,7 @@ int hd_read_sectors(HDImage *hd, u32 lba, u32 count, u8 *dst) {
     // validate hard drive and the lba given
     if(!hd->present || hd->image == NULL) return HD_NO_DISK;
     if(count == 0) return HD_OK;
-    if(lba >= hd->total_sectors || count > hd->total_sectors - lba)
+    if(lba >= hd->image_sectors || count > hd->image_sectors - lba)
         return HD_BAD_ADDRESS;
     
     // Seek and read the block at lba
@@ -164,7 +165,7 @@ int hd_write_sectors(HDImage *hd, u32 lba, u32 count, const u8 *src) {
     // validate hard drive and the lba given
     if(!hd->present || hd->image == NULL) return HD_NO_DISK;
     if(count == 0) return HD_OK;
-    if(lba >= hd->total_sectors || count > hd->total_sectors - lba)
+    if(lba >= hd->image_sectors || count > hd->image_sectors - lba)
         return HD_BAD_ADDRESS;
 
     if(hd->write_protected) return HD_PROTECTED;

@@ -8,6 +8,9 @@
 #include "test.h"
 #include "machine/machine.h"
 #include "cpu/flags.h"
+#include "ui/display.h"
+#include <stdlib.h>
+#include <unistd.h>
 
 #define CODE_BASE   0x1000u     // where the test program is placed, in conventional memory
 
@@ -53,6 +56,46 @@ static u32 bios_ticks_in_a_second(void) {
     u32 before = mem_read32(&m.mem, 0x46C);
     machine_run_cycles(&m, m.core_hz);
     return mem_read32(&m.mem, 0x46C) - before;
+}
+
+#define DISK_720K   737280u
+#define DISK_1440K  1474560u
+
+static char disk_path[3][64];
+
+/* an empty floppy image of `size` bytes kept as disk `i` */
+static void make_disk(u8 i, u32 size) {
+    strcpy(disk_path[i], "/tmp/open386_swap_XXXXXX");
+    int fd = mkstemp(disk_path[i]);
+    if(fd < 0 || ftruncate(fd, size) != 0) {
+        printf("machine fixture: cannot make a floppy image\n");
+        exit(1);
+    }
+    close(fd);
+}
+/* a headless machine given `count` disks for drive A, 1.44 MB first and then 720 KB and 1.44 MB in turn */
+static void machine_with_disks(u8 count) {
+    Config cfg;
+    config_set_defaults(&cfg);
+    cfg.display = DISPLAY_NONE;
+    for(u8 i=0; i<count; i++) {
+        make_disk(i, (i & 1) ? DISK_720K : DISK_1440K);
+        cfg.floppy_a_list[cfg.floppy_a_count++] = disk_path[i];
+    }
+    cfg.floppy_a_path = disk_path[0];
+
+    memset(&m, 0, sizeof m);
+    if(machine_create(&m, &cfg) != 0) {
+        printf("machine fixture: machine_create failed\n");
+        exit(1);
+    }
+    machine_reset(&m);
+}
+/* destroy the machine and remove its disks */
+static void remove_disks(u8 count) {
+    machine_destroy(&m);
+    for(u8 i=0; i<count; i++)
+        remove(disk_path[i]);
 }
 
 TEST_CASE(run_cycles_returns_at_the_limit) {
@@ -502,6 +545,76 @@ TEST_CASE(idle_skip_gives_the_guest_each_tick_once) {
     machine_destroy(&m);
 }
 
+TEST_CASE(next_floppy_puts_the_second_disk_in) {
+    // Initial values
+    machine_with_disks(2);
+    m.fdc.drives[0].disk_changed = false;       // as after the guest has used the first disk
+
+    int code = machine_next_floppy(&m);
+
+    // Expected
+    TEST_ASSERT_EQ_U32(code, 0);
+    TEST_ASSERT_EQ_U32(m.floppy_index, 1);
+    TEST_ASSERT_EQ_U32(m.fdc.drives[0].image_size, DISK_720K);
+    TEST_ASSERT(m.fdc.drives[0].disk_changed);  // the guest is told through the change line
+    remove_disks(2);
+}
+TEST_CASE(next_floppy_returns_to_the_first_disk) {
+    // Initial values
+    machine_with_disks(3);
+
+    machine_next_floppy(&m);
+    machine_next_floppy(&m);
+    int code = machine_next_floppy(&m);         // past the last one
+
+    // Expected
+    TEST_ASSERT_EQ_U32(code, 0);
+    TEST_ASSERT_EQ_U32(m.floppy_index, 0);
+    TEST_ASSERT_EQ_U32(m.fdc.drives[0].image_size, DISK_1440K);
+    remove_disks(3);
+}
+TEST_CASE(next_floppy_needs_a_second_disk) {
+    // Initial values
+    machine_with_disks(1);
+    m.fdc.drives[0].disk_changed = false;
+
+    int code = machine_next_floppy(&m);
+
+    // Expected
+    TEST_ASSERT(code != 0);
+    TEST_ASSERT_EQ_U32(m.floppy_index, 0);
+    TEST_ASSERT(m.fdc.drives[0].present);
+    TEST_ASSERT(!m.fdc.drives[0].disk_changed); // the drive was not touched
+    remove_disks(1);
+}
+TEST_CASE(next_floppy_keeps_the_disk_when_refused) {
+    // Initial values
+    machine_with_disks(2);
+    remove(disk_path[1]);                       // the second image is gone from the host
+
+    int code = machine_next_floppy(&m);
+
+    // Expected
+    TEST_ASSERT(code != 0);
+    TEST_ASSERT_EQ_U32(m.floppy_index, 0);
+    TEST_ASSERT(m.fdc.drives[0].present);
+    TEST_ASSERT_EQ_U32(m.fdc.drives[0].image_size, DISK_1440K);
+    remove_disks(2);
+}
+TEST_CASE(swap_key_of_the_display_changes_the_disk) {
+    // Initial values
+    static const u8 code[] = { 0xEB, 0xFE };    // jmp $
+    machine_with_disks(2);
+    place_code(code, sizeof code);
+    m.display->swap_floppy = true;              // what the front end sets for its swap key
+
+    machine_frame_begin(&m);
+
+    // Expected
+    TEST_ASSERT_EQ_U32(m.floppy_index, 1);
+    TEST_ASSERT(!m.display->swap_floppy);
+    remove_disks(2);
+}
 TEST_MAIN_BEGIN("machine")
 TEST_RUN(run_cycles_returns_at_the_limit);
 TEST_RUN(run_cycles_continues_where_it_stopped);
@@ -531,4 +644,9 @@ TEST_RUN(idle_skip_stops_at_the_run_limit);
 TEST_RUN(idle_skip_leaves_a_guest_with_interrupts_off);
 TEST_RUN(idle_skip_leaves_a_loop_that_does_work);
 TEST_RUN(idle_skip_gives_the_guest_each_tick_once);
+TEST_RUN(next_floppy_puts_the_second_disk_in);
+TEST_RUN(next_floppy_returns_to_the_first_disk);
+TEST_RUN(next_floppy_needs_a_second_disk);
+TEST_RUN(next_floppy_keeps_the_disk_when_refused);
+TEST_RUN(swap_key_of_the_display_changes_the_disk);
 TEST_MAIN_END()
