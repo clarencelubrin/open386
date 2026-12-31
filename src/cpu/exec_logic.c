@@ -267,7 +267,7 @@ static void calc_bt(CPU *cpu, X86Insn *insn, u8 action) {
 
     // Select the bit
     offset = offset % (insn->opsize * 8);
-    u32 mask = 1 << offset;
+    u32 mask = 1u << offset;
 
     // CF is the old value of the bit, for all four
     flags_set(cpu, EFLAGS_CF, (base & mask) != 0);
