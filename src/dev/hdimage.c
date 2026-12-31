@@ -25,14 +25,6 @@ static bool host_size(FILE *f, u64 *bytes) {
     *bytes = (u64) end;
     return true;
 }
-/* Move the host file to a byte offset from its start */
-static bool host_seek(FILE *f, u64 offset) {
-#ifdef _WIN32
-    return _fseeki64(f, (__int64) offset, SEEK_SET) == 0;
-#else
-    return fseeko(f, (off_t) offset, SEEK_SET) == 0;
-#endif
-}
 /* The heads and sectors per track of the first partition entry that makes sense, false if none does */
 static bool geometry_from_table(const u8 *mbr, u64 image_sectors, u8 *heads, u8 *sectors) {
     if(mbr[510] != 0x55 || mbr[511] != 0xAA) return false;     // no partition table
@@ -121,7 +113,8 @@ int hd_attach(HDImage *hd, const char *path) {
 
     u64 reachable = cylinders * per_cylinder;
     if(reachable < image_sectors) {
-        LOG(LOG_WARN, LOGC_DEV, "hard disk image too tiny %ld", reachable);
+        // The sectors past the last whole cylinder cannot be addressed
+        LOG(LOG_WARN, LOGC_DEV, "hard disk image has %llu sectors out of reach of CHS", (unsigned long long) (image_sectors - reachable));
     }
 
     // Fill Hard Disk struct
