@@ -28,7 +28,8 @@ int bios_init(BIOS *bios, Machine *m) {
         bios->e820[i].type = e820_type[i];
     }
     // Set boot_order to drive 00h and int13_extensions to false.
-    bios->boot_order[0] = 0x00;
+    bios->boot_order[0] = 0x00;        // floppy A first
+    bios->boot_order[1] = 0x80;        // then the hard disk
     bios->int13_extensions = false;
     return 0;
 }

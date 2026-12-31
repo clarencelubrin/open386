@@ -159,6 +159,11 @@ int machine_create(Machine *m, const Config *cfg) {
     if(mem_map_rom(&m->mem, BIOS_ROM_BASE, m->bios.rom, BIOS_ROM_SIZE, "bios") != 0) goto fail;
     if(mem_map_rom_alias(&m->mem, 0xFFFF0000, BIOS_ROM_BASE, BIOS_ROM_SIZE, "bios-high") != 0) goto fail;
 
+    if(!cfg->boot_from_floppy) {
+        m->bios.boot_order[0] = 0x80;
+        m->bios.boot_order[1] = 0x00;
+    }
+    
     if(cfg->floppy_a_path)
         if(machine_attach_floppy(m, 0, cfg->floppy_a_path) != 0)
             // goto fail register device timers 

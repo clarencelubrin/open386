@@ -298,6 +298,32 @@ static void disk_fixed(BIOS *bios, CPU *cpu) {
     cpu_set_reg(cpu, REG_AH, SIZE_BYTE, status);
     bios_set_carry(cpu, status != 0);
 }
+enum boot_read {
+    BOOT_READ_OK,
+    BOOT_READ_ABSENT,       // no such drive, or nothing in it
+    BOOT_READ_FAILED        // the device could not read the sector
+};
+/* Read the first sector of a floppy or the hard disk into the 512 bytes at sector */
+static int boot_read(BIOS *bios, u8 drive, u8 *sector) {
+    // Sector is 512 bytes
+    Machine *m = bios->m;
+
+    if(drive < 2) {
+        if(!m->fdc.drives[drive].present)
+            return BOOT_READ_ABSENT;
+        int code = fdc_read_sectors_direct(&m->fdc, drive, 0, 0, 1, 1, sector);
+        return code == FDC_DIRECT_OK ? BOOT_READ_OK : BOOT_READ_FAILED;
+    }
+
+    if(drive == 0x80) {
+        if(!m->hd.present)                                     
+            return BOOT_READ_ABSENT;
+        int code = hd_read_sectors(&m->hd, 0, 1, sector);      // LBA 0
+        return code == HD_OK ? BOOT_READ_OK : BOOT_READ_FAILED;
+    }
+    
+    return BOOT_READ_ABSENT;    // no such drive number
+}
 /* INT 13h: diskette reset, status, CHS read, parameters, extensions check. */
 void bios_int13_disk(BIOS *bios, CPU *cpu) {
     // BIOS Interrupt 13h: Diskette
@@ -445,19 +471,20 @@ void bios_int19_bootstrap(BIOS *bios, CPU *cpu) {
     // Try each drive in the boot order
     for(int i=0; i<2; i++) {
         u8 drive = bios->boot_order[i];
-
-        // only floppies exist for now
-        if(drive >= 2 || !m->fdc.drives[drive].present)
-            continue;
-
-        // Read cylinder 0, head 0, sector 1 into a host buffer
         u8 sector[512];
-        if(fdc_read_sectors_direct(&m->fdc, drive, 0, 0, 1, 1, sector) != 0)
-            continue;
+        int result = boot_read(bios, drive, sector);
 
-        // A bootable sector ends with 55h, AAh
-        if(sector[510] != 0x55 || sector[511] != 0xAA)
+        if(result == BOOT_READ_ABSENT)
+            continue;   // silent, nothing was there to try
+        if(result == BOOT_READ_FAILED) {
+            LOG(LOG_WARN, LOGC_BIOS, "boot: drive %02Xh could not be read", drive);
             continue;
+        }
+        // A bootable sector ends with 55h, AAh
+        if(sector[510] != 0x55 || sector[511] != 0xAA) {
+            LOG(LOG_WARN, LOGC_BIOS, "boot: drive %02Xh has no boot signature", drive);
+            continue;
+        }
 
         // Place it at 0000:7C00
         mem_write_block(&m->mem, 0x7C00, sector, 512);

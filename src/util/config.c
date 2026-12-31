@@ -209,7 +209,7 @@ void config_print_usage(const char *argv0) {
         "  -mhz N            virtual core clock in MHz (default 33)\n"
         "  -display KIND     none | term (default) | sdl      -nographic  same as -display none\n"
         "                    (and web, the page's canvas in the web build)\n"
-        "  -boot a|c         boot order: floppy first (default) or disk first\n"
+        "  -boot a|c         boot order: floppy first (default) or disk first, the other is the fallback\n"
         "  -s                GDB stub on port 1234            -gdb PORT   GDB stub on PORT\n"
         "  -S                start stopped; wait for the debugger\n"
         "  -trace LIST       cpu,regs,int,io,pf,task,bios,dev,mode,all   -trace-file FILE\n"
@@ -234,10 +234,6 @@ int config_validate(const Config *cfg) {
     }
     if (!cfg->floppy_a_path && !cfg->hd_path && !cfg->bios_rom_path) {  // Invalid image file for boot
         fprintf(stderr, "open386: nothing to boot; give -fda IMAGE (or -hda / -bios)\n");
-        return -1;
-    }
-    if (cfg->boot_from_floppy && !cfg->floppy_a_path && cfg->hd_path) { // No -fda found for -boot a
-        fprintf(stderr, "open386: -boot a but no -fda; use -boot c\n");
         return -1;
     }
     if (cfg->start_stopped && !cfg->gdb_port) {                         // No gdb port detected for debugger
