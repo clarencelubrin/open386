@@ -30,6 +30,7 @@
 #define BIOS_STUB_BASE          0xE100
 #define BIOS_STUB_COUNT         23
 #define BIOS_DISKETTE_TABLE     0xEFC7
+#define BIOS_FIXED_DISK_TABLE   0xE401      // 16 bytes, filled by POST when a hard disk is attached
 #define BIOS_FONT_8X16          0xD000
 #define RESET_TARGET            0xE05B
 
@@ -65,6 +66,7 @@ enum bda_offset {
     BDA_TIMER_OVERFLOW  = 0x70,
     BDA_BREAK_FLAG      = 0x71,
     BDA_RESET_FLAG      = 0x72,
+    BDA_HD_COUNT        = 0x75, // number of fixed disks
     BDA_VIDEO_ROWS      = 0x84,
     BDA_CHAR_HEIGHT     = 0x85,
     BDA_KBD_FLAGS3      = 0x96
@@ -97,6 +99,7 @@ enum bios_vector {
     BIOS_INT_VIDEO_PARMS    = 0x1D,
     BIOS_INT_DISKETTE_PARMS = 0x1E,
     BIOS_INT_VIDEO_FONT     = 0x1F,
+    BIOS_INT_HD_PARMS       = 0x41, // data pointer, the fixed disk parameter table
     BIOS_INT_RTC_IRQ8       = 0x70,
     BIOS_INT_MOUSE_IRQ12    = 0x74,
     BIOS_RESUME_FIRST       = 0xF0, // ids from here up are not real vectors
@@ -123,17 +126,6 @@ typedef struct e820_entry {
 #define BIOS_E820_SIGNATURE  0x534D4150u // "SMAP"
 #define BIOS_E820_ENTRY_SIZE 20u         // bytes per entry as the guest sees it (base, length, type)
 
-typedef struct bios_disk {
-    bool present;
-    u8   drive_number;      // 00h/01h floppies, 80h+ hard disks
-    bool is_floppy;
-    u16  cylinders;
-    u8   heads;
-    u8   sectors_per_track;
-    u16  bytes_per_sector;
-    u8   cmos_type;         // floppy type nibble (4 = 1.44 MB)
-} BIOSDisk;
-
 typedef struct bios_video {
     u8 mode, cols, rows, active_page;
     u8 cursor_start, cursor_end;
@@ -147,7 +139,6 @@ typedef struct bios {
     u8   rom[BIOS_ROM_SIZE];
     u32  entry_points[256];   // physical address of each vector's trap stub, 0 if none
     u32  trap_count;
-    BIOSDisk disks[4];
     E820Entry e820[BIOS_E820_MAX];
     u8   e820_count;
     u32  base_mem_kb;         // 640
@@ -173,7 +164,6 @@ bool bios_vector_hooked(BIOS *bios, u8 vector);  /* true if the guest replaced t
 void bios_call_guest(BIOS *bios, CPU *cpu, u8 vector, u8 resume);  /* run a guest vector, then trap at a resume stub */
 void bios_fault(BIOS *bios, CPU *cpu, u8 vector);           /* report a CPU fault and halt */
 void bios_unexpected_irq(BIOS *bios, CPU *cpu, u8 vector);  /* mask and acknowledge, or treat as a fault */
-void bios_set_disk(BIOS *bios, u8 index, const BIOSDisk *disk);
 
 /* Service handlers. Each returns with the frame's CF set/cleared via bios_set_carry(). */
 void bios_int10_video(BIOS *bios, CPU *cpu);

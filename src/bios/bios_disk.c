@@ -214,7 +214,7 @@ void bios_int13_disk(BIOS *bios, CPU *cpu) {
             cpu_set_reg(cpu, REG_CH, SIZE_BYTE, max_cyl & 0xFF);
             cpu_set_reg(cpu, REG_CL, SIZE_BYTE, disk->sectors | ((max_cyl >> 8) << 6));
             cpu_set_reg(cpu, REG_DH, SIZE_BYTE, disk->heads - 1);
-            // number of present floppy entries in disks[]
+            // number of diskette drives
             cpu_set_reg(cpu, REG_DL, SIZE_BYTE, 1); 
 
             segment_load_real_mode(cpu, SEG_ES, BIOS_ROM_SEGMENT);

@@ -106,6 +106,27 @@ void bios_post(BIOS *bios) {
         bios_bda_write8(bios, i, 0);
 
     bios_bda_write16(bios, BDA_EBDA_SEGMENT, BIOS_EBDA_SEGMENT);
+
+    // Fixed disk: the geometry is only known once an image is attached, so the table is filled here
+    HDImage *hd = &m->hd;
+    if(hd->present) {
+        u8 *table = &bios->rom[BIOS_FIXED_DISK_TABLE];
+        memset(table, 0, 16);
+        table[0x00] = hd->cylinders & 0xFF;
+        table[0x01] = hd->cylinders >> 8;
+        table[0x02] = hd->heads;
+        table[0x05] = 0xFF;                         // no write precompensation
+        table[0x06] = 0xFF;
+        table[0x08] = hd->heads > 8 ? 0x08 : 0x00;  // control byte, more than 8 heads
+        table[0x0C] = hd->cylinders & 0xFF;         // landing zone
+        table[0x0D] = hd->cylinders >> 8;
+        table[0x0E] = hd->sectors;
+
+        // vector 41h is a data pointer like 1Eh
+        mem_write16(cpu->mem, BIOS_IVT_BASE + BIOS_INT_HD_PARMS*4,     BIOS_FIXED_DISK_TABLE);
+        mem_write16(cpu->mem, BIOS_IVT_BASE + BIOS_INT_HD_PARMS*4 + 2, BIOS_ROM_SEGMENT);
+        bios_bda_write8(bios, BDA_HD_COUNT, 1);
+    }
     // bit 0 floppy present, bits 5-4 = 10b 80x25 colour
     // OR in 0x0002 to emulate the FPU
     bios_bda_write16(bios, BDA_EQUIPMENT, 0x0021);        
@@ -295,17 +316,6 @@ void bios_trap(BIOS *bios, u32 phys_addr) {
     if(handled) (bios->services_handled)++;
     // Return to the caller, unless the handler took over CS:IP
     if(!bios->skip_iret) cpu_iret(cpu, SIZE_WORD);   // operand size in bytes: 16-bit real-mode frame
-}
-/* Describe one drive (number, geometry, type) to the disk services. */
-void bios_set_disk(BIOS *bios, u8 index, const BIOSDisk *disk) {
-    // Bounds-check index against 4
-    if(index >= 4) return;
-    if(disk == NULL) {
-        bios->disks[index].present = false;
-        return;
-    }
-    // Store a copy of the caller's description
-    bios->disks[index] = *disk;
 }
 /* Catch-all for vectors with no service: count it and log it, change nothing. */
 void bios_unhandled(BIOS *bios, CPU *cpu, u8 vector) {

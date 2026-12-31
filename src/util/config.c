@@ -202,7 +202,7 @@ void config_print_usage(const char *argv0) {
     fprintf(stderr,
         "usage: %s [options]\n"
         "  -fda FILE         floppy A image (1.44 MB)         -fdb FILE   floppy B image\n"
-        "  -hda FILE         IDE disk image (M7+)\n"
+        "  -hda FILE         hard disk image, through the BIOS only\n"
         "  -bios FILE        real BIOS ROM instead of the built-in HLE BIOS (M6+)\n"
         "  -m MB             RAM in MiB (default 64; '64M' accepted)\n"
         "  -cpu MODEL[,+f,-f]  i386dx | i386-icsos (default) | i486dx | pentium, with feature overrides\n"
