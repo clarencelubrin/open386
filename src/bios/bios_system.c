@@ -128,6 +128,12 @@ void bios_int15_system(BIOS *bios, CPU *cpu) {
             bios_set_carry(cpu, false);
             break;
 
+        // Keyboard intercept
+        // process the key, AX unchanged
+        case 0x4F:
+            bios_set_carry(cpu, true);  
+            break;
+            
         // AH = 86h with CF set is the standard "function not supported" answer
         default:
             LOG(LOG_WARN, LOGC_BIOS, "INT 15h: unsupported function AX=%04Xh", ax);

@@ -28,7 +28,7 @@
 #define BIOS_TICKS_PER_DAY  0x1800B0u
 
 #define BIOS_STUB_BASE          0xE100
-#define BIOS_STUB_COUNT         11
+#define BIOS_STUB_COUNT         16
 #define BIOS_DISKETTE_TABLE     0xEFC7
 #define BIOS_FONT_8X16          0xD000
 #define RESET_TARGET            0xE05B
@@ -92,7 +92,11 @@ enum bios_vector {
     BIOS_INT_VIDEO_FONT     = 0x1F,
     BIOS_INT_RTC_IRQ8       = 0x70,
     BIOS_INT_MOUSE_IRQ12    = 0x74,
-    BIOS_INT_UNHANDLED      = 0xFF // catch-all stub: IRET
+    BIOS_RESUME_FIRST       = 0xF0, // ids from here up are not real vectors
+    BIOS_RESUME_IRQ0        = 0xF0, // IRQ0, after the INT 1Ch hook
+    BIOS_RESUME_IRQ1_KEY    = 0xF1, // IRQ1, after the INT 15h AH=4Fh hook
+    BIOS_RESUME_IRQ1_BRK    = 0xF2, // IRQ1, after the INT 1Bh hook
+    BIOS_INT_UNHANDLED      = 0xFF  // catch-all stub: IRET
 };
 
 /* INT 15h E820h memory map. */
@@ -156,6 +160,8 @@ void bios_post(BIOS *bios);                      /* IVT, BDA, CMOS, PIC/PIT defa
 bool bios_is_entry_point(const BIOS *bios, u32 phys_addr);
 /* Dispatch a trapped service. Registers are read/written on the CPU; the caller then executes the stub's IRET. */
 void bios_trap(BIOS *bios, u32 phys_addr);
+bool bios_vector_hooked(BIOS *bios, u8 vector);  /* true if the guest replaced the BIOS entry of a vector */
+void bios_call_guest(BIOS *bios, CPU *cpu, u8 vector, u8 resume);  /* run a guest vector, then trap at a resume stub */
 void bios_set_disk(BIOS *bios, u8 index, const BIOSDisk *disk);
 
 /* Service handlers. Each returns with the frame's CF set/cleared via bios_set_carry(). */
@@ -168,7 +174,10 @@ void bios_int16_keyboard(BIOS *bios, CPU *cpu);
 void bios_int19_bootstrap(BIOS *bios, CPU *cpu);
 void bios_int1a_time(BIOS *bios, CPU *cpu);
 void bios_irq0_timer(BIOS *bios, CPU *cpu);      /* BDA tick count, floppy motor timeout */
+void bios_irq0_resume(BIOS *bios, CPU *cpu);     /* IRQ0 after the INT 1Ch hook, sends the EOI */
 void bios_irq1_keyboard(BIOS *bios, CPU *cpu);   /* scan code -> BDA keyboard buffer */
+void bios_irq1_key_resume(BIOS *bios, CPU *cpu);     /* IRQ1 after the INT 15h AH=4Fh hook */
+void bios_irq1_break_resume(BIOS *bios, CPU *cpu);   /* IRQ1 after the INT 1Bh hook */
 void bios_irq6_floppy(BIOS *bios, CPU *cpu);
 void bios_unhandled(BIOS *bios, CPU *cpu, u8 vector);
 
