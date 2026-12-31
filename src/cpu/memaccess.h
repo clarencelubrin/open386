@@ -30,6 +30,11 @@ void cpu_write_bytes(CPU *cpu, u8 seg, u32 offset, const void *src, u32 len);
 /* Check only (used before committing multi-write instructions such as PUSHA, ENTER, task switch). */
 void cpu_check_access(CPU *cpu, u8 seg, u32 offset, u32 len, enum mem_access access);
 
+/*
+ * The bytes at CS:EIP where they lie in RAM, when a whole instruction of the longest size can be read there
+ * with no check failing. NULL otherwise, and the bytes are then fetched one by one with every check.
+ */
+const u8 *cpu_code_window(CPU *cpu);
 /* Code fetch at CS:EIP, advancing EIP; raises #GP on CS limit violation. */
 u8 cpu_fetch8(CPU *cpu);
 u16 cpu_fetch16(CPU *cpu);

@@ -37,7 +37,7 @@ typedef struct config {
     u64         max_instructions;    // 0 = unlimited; used by tests
     const char *vga_dump_path;       // headless: dump VGA text buffer here on exit
     bool        boot_from_floppy;    // INT 19h order: true = A: first (QEMU `-boot a`)
-    bool        idle_skip;           // skip the time a guest spends only polling the BIOS clock
+    bool        idle_skip;           // skip the time a guest spends only polling the BIOS clock or the retrace
     bool        int13_extensions;    // INT 13h AH=41h to 48h for the hard disk, off unless asked for
 } Config;
 

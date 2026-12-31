@@ -482,6 +482,10 @@ void vga_reset(VGA *vga) {
     memset(vga->latches, 0, sizeof(vga->latches));
 
     // Set the couters, cycles
+    vga->status_change = 0;
+    vga->poll_status = 0;
+    vga->poll_cycle = 0;
+    vga->poll_until = 0;
     vga->frame_counter = 0;
     vga->last_retrace_cycle = 0;
     vga->in_vretrace = false;
@@ -610,8 +614,24 @@ static u8 vga_io_read8(VGA *vga, u16 port) {
         case VGA_PORT_INSTAT1: {
             if(vga->clock) vga_tick(vga, *vga->clock);  // lazy retrace update
             vga->ac_flipflop = false;                   // side effect of the read
-            return (vga->in_vretrace      ? 0x08 : 0) |
-                   (vga->display_disabled ? 0x01 : 0); // bit 3 VR, bit 0 display disabled
+            u8 status = (vga->in_vretrace      ? 0x08 : 0) |
+                        (vga->display_disabled ? 0x01 : 0); // bit 3 VR, bit 0 display disabled
+
+            // A guest that only waits
+            // The same status as a few instructions ago means a loop that reads the port again and again
+            // until a bit flips. The beam is the only thing that flips one, so the machine may jump to the
+            // next place on the screen where that can happen. A loop that does real work between two
+            // reads takes longer than the gap and is left alone.
+            if(vga->idle && vga->clock) {
+                u64 now = *vga->clock;
+                if(status == vga->poll_status && now - vga->poll_cycle <= VGA_IDLE_POLL_GAP && vga->status_change > now) {
+                    vga->poll_until = vga->status_change;
+                    *vga->idle = true;
+                }
+                vga->poll_status = status;
+                vga->poll_cycle  = now;
+            }
+            return status;
         }
         default: return 0xFF;
     }
@@ -779,6 +799,7 @@ void vga_tick(VGA *vga, u64 now_cycles) {
     // then sets the two status bits a program can read from port 3DAh
     VGAGeometry g;
     vga_geometry(vga, &g);
+    vga->status_change = 0;     // not known until the beam is found
     // Find the pixel clock, how many pixels (dots) per second
     // Misc Output bits 2–3 choose the crystal: 
     // 25.175 MHz for 640-wide modes, or 28.322 MHz for 720-wide text.
@@ -806,6 +827,14 @@ void vga_tick(VGA *vga, u64 now_cycles) {
     // Set the status bits
     vga->in_vretrace      = line >= g.vrs && line < g.vrs + len;
     vga->display_disabled = line >= g.lines || col >= g.hde;
+
+    // When the status can change next
+    // Both bits follow the beam and can only flip at two places of a scanline: where the visible part
+    // ends, and where the next line starts. Whichever comes first, also when nothing flips there.
+    u64 in_line = pos % cyc_line;
+    u64 blank   = ((u64) g.hde * cyc_line + g.htotal - 1) / g.htotal;   // first cycle of the line with col >= hde
+    u64 edge    = (in_line < blank && blank < cyc_line) ? blank : cyc_line;
+    vga->status_change = now_cycles - in_line + edge;
     
     u64 f = now_cycles / cyc_frame;     // frames since power-on
     // Detect if blinked, mark dirty if blinked

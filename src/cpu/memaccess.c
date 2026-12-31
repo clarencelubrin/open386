@@ -38,6 +38,21 @@ void cpu_check_access(CPU *cpu, u8 seg, u32 offset, u32 len, enum mem_access acc
     cpu_check_segment_limit(cpu, sc, seg, offset, len, access);
     cpu_check_segment_type(cpu, sc, seg, access);
 }
+const u8 *cpu_code_window(CPU *cpu) {
+    const SegCache *cs = &cpu->seg[SEG_CS];
+    u32 eip = cpu->eip;
+    // The window is only for the case where none of the checks of a byte by byte fetch can fail.
+    // Every other case is left to those fetches, which raise the right fault at the right byte.
+    if(!cs->valid || paging_enabled(cpu)) return NULL;
+    // All 15 bytes inside the limit
+    if(eip > cs->limit || cs->limit - eip < X86_MAX_INSN_LEN - 1) return NULL;
+    // A data segment in CS: expand-down limits run the other way, and protected mode refuses to execute it
+    if(cs->s && !(cs->type & DESC_TYPE_CODE) &&
+       ((cs->type & DESC_TYPE_DATA_EXPAND_DOWN) || cpu_get_mode(cpu) == CPU_MODE_PROTECTED))
+        return NULL;
+    // And all of them in RAM: not in ROM, not in a device's window, not wrapping where A20 is off
+    return mem_ram_ptr(cpu->mem, cs->base + eip, X86_MAX_INSN_LEN);
+}
 u8 cpu_fetch8(CPU *cpu) {
     u32 value = cpu_fetch(cpu, SEG_CS, cpu->eip, SIZE_BYTE);
     (cpu->eip) += SIZE_BYTE;

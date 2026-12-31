@@ -128,9 +128,13 @@ void bios_post(BIOS *bios) {
         mem_write16(cpu->mem, BIOS_IVT_BASE + BIOS_INT_HD_PARMS*4 + 2, BIOS_ROM_SEGMENT);
         bios_bda_write8(bios, BDA_HD_COUNT, 1);
     }
+    // bit 0 floppy present, bit 1 coprocessor, bits 5-4 = 10b 80x25 colour
+    u16 equipment = 0x0021;
+    if(cpu_has_feature(cpu, CPUF_FPU_387)) equipment |= 0x0002;
+    bios_bda_write16(bios, BDA_EQUIPMENT, equipment);
+
     // bit 0 floppy present, bits 5-4 = 10b 80x25 colour
     // OR in 0x0002 to emulate the FPU
-    bios_bda_write16(bios, BDA_EQUIPMENT, 0x0021);        
     bios_bda_write16(bios, BDA_MEMORY_KB, bios->base_mem_kb);
     bios_bda_write16(bios, BDA_KBD_BUF_HEAD, BDA_KBD_BUFFER);
     bios_bda_write16(bios, BDA_KBD_BUF_TAIL, BDA_KBD_BUFFER);

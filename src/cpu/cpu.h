@@ -130,6 +130,8 @@ typedef struct cpu {
     bool nmi_masked;                 // set on NMI delivery until IRET
     u8   inhibit_interrupts;         // one-instruction shadow after MOV/POP SS and STI
     X86Insn cur;                     // instruction being executed
+    const u8 *code;                  // its bytes where they lie in RAM, NULL when they are fetched one by one
+    DecodedInsn decoded[DECODE_CACHE_SIZE]; // instructions decoded before, by address
     jmp_buf exc_jmp;                 // longjmp target for cpu_raise_exception()
     bool exc_jmp_valid;
     PendingException exc;            // Most recently raised exception (written by cpu_raise_exception)

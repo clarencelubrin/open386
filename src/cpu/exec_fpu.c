@@ -8,5 +8,13 @@
 #include "cpu/exec.h"
 
 void op_esc(CPU *cpu, X86Insn *insn) {
-    O386_STUB_TODO(M1);
+    // Arbritation first, for every model
+    fpu_check_availability(cpu, false);
+
+    // no coprocessor on this model
+    // instruction has no effect
+    if(!cpu_has_feature(cpu, CPUF_FPU_387)) return;
+
+    // coprocessor present
+    fpu_exec_esc(cpu, insn);
 }

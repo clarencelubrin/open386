@@ -629,6 +629,89 @@ TEST_CASE(frame_counter_advances_per_frame) {
     TEST_ASSERT(vga.dirty);                     // cursor blink bit flipped
 }
 
+/* waiting for the beam (-idle-skip) */
+/* With vga.idle set, a guest seen reading 3DAh in a tight loop is reported, with the time its wait can end. */
+
+static u64  beam_clock;     // stands in for the machine's clock
+static bool beam_idle;      // and for its "guest is only waiting" flag
+
+/* power-on in mode 3 with the clock at `now` and waits reported to beam_idle */
+static void fresh_with_clock(u64 now) {
+    fresh();
+    vga.core_hz = CORE_HZ;
+    beam_clock = now;
+    beam_idle  = false;
+    vga.clock  = &beam_clock;
+    vga.idle   = &beam_idle;
+}
+TEST_CASE(tick_tells_when_the_status_can_change) {
+    fresh();
+    vga.core_hz = CORE_HZ;
+    // in the visible part of a line: where it ends, column 80
+    vga_tick(&vga, 200 * CYC_LINE + 90);
+    TEST_ASSERT(vga.status_change == 200 * CYC_LINE + 720);
+    vga_tick(&vga, 201 * CYC_LINE);
+    TEST_ASSERT(vga.status_change == 201 * CYC_LINE + 720);
+    // in the blanked part: where the next line starts
+    vga_tick(&vga, 200 * CYC_LINE + 720);
+    TEST_ASSERT(vga.status_change == 201 * CYC_LINE);
+    vga_tick(&vga, 200 * CYC_LINE + 899);
+    TEST_ASSERT(vga.status_change == 201 * CYC_LINE);
+    // the last line of a frame leads into the next frame
+    vga_tick(&vga, 448 * CYC_LINE + 800);
+    TEST_ASSERT(vga.status_change == CYC_FRAME);
+}
+TEST_CASE(second_read_of_the_same_status_reports_a_wait) {
+    fresh_with_clock(200 * CYC_LINE + 90);
+    in(VGA_PORT_INSTAT1, 1);
+    TEST_ASSERT(!beam_idle);
+
+    // three instructions later, nothing has changed
+    beam_clock += 3;
+    in(VGA_PORT_INSTAT1, 1);
+    TEST_ASSERT(beam_idle);
+    TEST_ASSERT(vga.poll_until == 200 * CYC_LINE + 720);
+}
+TEST_CASE(read_after_real_work_reports_no_wait) {
+    fresh_with_clock(200 * CYC_LINE + 90);
+    in(VGA_PORT_INSTAT1, 1);
+
+    // too long ago for a loop that only reads the port
+    beam_clock += VGA_IDLE_POLL_GAP + 1;
+    in(VGA_PORT_INSTAT1, 1);
+    TEST_ASSERT(!beam_idle);
+    TEST_ASSERT(vga.poll_until == 0);
+
+    // the gap itself is still a wait
+    beam_clock += VGA_IDLE_POLL_GAP;
+    in(VGA_PORT_INSTAT1, 1);
+    TEST_ASSERT(beam_idle);
+}
+TEST_CASE(read_of_a_changed_status_reports_no_wait) {
+    fresh_with_clock(200 * CYC_LINE + 718);     // two cycles before the visible part ends
+    TEST_ASSERT_EQ_U32(in(VGA_PORT_INSTAT1, 1), 0x00);
+
+    // the bit the guest waits for has just flipped
+    beam_clock += 3;
+    TEST_ASSERT_EQ_U32(in(VGA_PORT_INSTAT1, 1), 0x01);
+    TEST_ASSERT(!beam_idle);
+
+    // it reads again: now it waits for the next change, the start of line 201
+    beam_clock += 3;
+    TEST_ASSERT_EQ_U32(in(VGA_PORT_INSTAT1, 1), 0x01);
+    TEST_ASSERT(beam_idle);
+    TEST_ASSERT(vga.poll_until == 201 * CYC_LINE);
+}
+TEST_CASE(no_wait_is_reported_without_idle_skip) {
+    fresh_with_clock(200 * CYC_LINE + 90);
+    vga.idle = NULL;
+    in(VGA_PORT_INSTAT1, 1);
+    beam_clock += 3;
+    in(VGA_PORT_INSTAT1, 1);
+    TEST_ASSERT(!beam_idle);
+    TEST_ASSERT(vga.poll_until == 0);
+}
+
 /* mode decoding and rendering */
 
 TEST_CASE(update_mode_reports_text_80x25) {
@@ -892,6 +975,11 @@ TEST_RUN(tick_sets_vretrace_inside_window);
 TEST_RUN(tick_clears_vretrace_mid_frame);
 TEST_RUN(instat1_bit0_set_in_hblank);
 TEST_RUN(frame_counter_advances_per_frame);
+TEST_RUN(tick_tells_when_the_status_can_change);
+TEST_RUN(second_read_of_the_same_status_reports_a_wait);
+TEST_RUN(read_after_real_work_reports_no_wait);
+TEST_RUN(read_of_a_changed_status_reports_no_wait);
+TEST_RUN(no_wait_is_reported_without_idle_skip);
 TEST_RUN(update_mode_reports_text_80x25);
 TEST_RUN(update_mode_reports_chain4_320x200);
 TEST_RUN(update_mode_reports_modex_320x240);

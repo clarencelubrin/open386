@@ -109,11 +109,28 @@ typedef struct x86_insn {
     u8  op_count;
 } X86Insn;
 
+/*
+ * Decode cache. A loop runs the same few instructions over and over, and decoding one costs more than
+ * running it, so the result is kept by the address it was decoded at. An entry is used again only when
+ * the bytes at that address are still the bytes it was decoded from, which makes code that rewrites
+ * itself, or new code loaded over old, simply miss.
+ */
+#define DECODE_CACHE_SIZE 4096      // entries, a power of two
+
+typedef struct decoded_insn {
+    u32 linear;             // linear address of the first byte
+    u8  size;               // default operand and address size it was decoded with, the CS.D bit can change
+                            // under an address. 0 in an entry that holds nothing
+    X86Insn insn;
+} DecodedInsn;
+
 typedef struct cpu CPU;
 
 /* Fetch and decode one instruction at CS:EIP. Raises #GP(0) past 15 bytes, #UD for invalid encodings
  * (including LOCK on a non-lockable form). */
 void decode_instruction(CPU *cpu, X86Insn *insn);
+/* The same for cpu_step, through the decode cache. Returns the instruction to run, which is read-only. */
+X86Insn *decode_next(CPU *cpu);
 /* Compute the effective address for the ModR/M/SIB form in `insn`. */
 u32 decode_effective_address(CPU *cpu, const X86Insn *insn);
 /* Default segment for a memory operand: SS for BP/EBP/ESP-based forms, else DS. */

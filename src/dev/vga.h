@@ -20,6 +20,7 @@
 #define VGA_MONO_BASE           0xB0000u
 #define VGA_GFX_BASE            0xA0000u
 #define VGA_REFRESH_HZ          70
+#define VGA_IDLE_POLL_GAP       16            // most cycles between two reads of 3DAh in a loop that only waits
 #define VGA_FONT_STRIDE         32            // bytes per glyph slot in plane 2
 #define VGA_FONT_HEIGHT         16
 #define VGA_DOTCLOCK_25         25175000u     // misc bits 2–3 = 00
@@ -164,6 +165,12 @@ typedef struct vga {
     bool dirty;
     const u64 *clock;           // VGA clock and timing
     u32 core_hz;
+    // A guest that waits for the retrace by reading 3DAh in a loop (-idle-skip)
+    bool *idle;                 // the machine's "guest is only waiting" flag, NULL when it does not skip waits
+    u64 status_change;          // vga_tick: the earliest time the two status bits can change, 0 for unknown
+    u8  poll_status;            // what the last read of 3DAh returned
+    u64 poll_cycle;             // and when
+    u64 poll_until;             // set with *idle: the time the machine may jump to, 0 for none
 } VGA;
 
 typedef struct {
