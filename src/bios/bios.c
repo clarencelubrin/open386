@@ -41,7 +41,8 @@ void bios_build_rom(BIOS *bios) {
     // Trap stubs, one byte each and IRET (0xCF)
     static const u8 implemented[BIOS_STUB_COUNT] = { 
         0x08, 0x09, 0x0E,    // IRQ0, IRQ1, IRQ6
-        0x10, 0x11, 0x12, 0x13, 0x15, 0x16, 0x19, 0x1A 
+        0x10, 0x11, 0x12, 0x13, 0x15, 0x16, 0x19, 0x1A,
+        0x1B, 0x1C, BIOS_RESUME_IRQ0, BIOS_RESUME_IRQ1_KEY, BIOS_RESUME_IRQ1_BRK,
     };
     u16 offset = BIOS_STUB_BASE;
     for(int i=0; i<BIOS_STUB_COUNT; i++) {
@@ -90,7 +91,7 @@ void bios_post(BIOS *bios) {
     for(int v=0; v<256; v++) {
         u32 target = bios->entry_points[v];
         // Default catch-all stub
-        if(target == 0)
+        if(target == 0 || v >= BIOS_RESUME_FIRST)
             target = bios->entry_points[BIOS_INT_UNHANDLED];
 
         mem_write16(cpu->mem, BIOS_IVT_BASE + v*4, target - BIOS_ROM_BASE);
@@ -174,6 +175,18 @@ bool bios_is_entry_point(const BIOS *bios, u32 phys_addr) {
             return true;
     return false;
 }
+bool bios_vector_hooked(BIOS *bios, u8 vector) {
+    u16 offset  = mem_read(&bios->m->mem, BIOS_IVT_BASE + vector*4, SIZE_WORD);
+    u16 segment = mem_read(&bios->m->mem, BIOS_IVT_BASE + vector*4 + 2, SIZE_WORD);
+    u16 ours = bios->entry_points[vector] - BIOS_ROM_BASE;
+    return segment != BIOS_ROM_SEGMENT || offset != ours;
+}
+void bios_call_guest(BIOS *bios, CPU *cpu, u8 vector, u8 resume) {
+    segment_load_real_mode(cpu, SEG_CS, BIOS_ROM_SEGMENT);
+    cpu->eip = bios->entry_points[resume] - BIOS_ROM_BASE;
+    cpu_deliver_real_mode(cpu, vector); // pushes FLAGS, CS, IP, and jumps through the IVT
+    bios->skip_iret = true;
+}
 /* Run the C handler for the stub at phys_addr, then return to the caller with IRET. */
 void bios_trap(BIOS *bios, u32 phys_addr) {
     CPU *cpu = &bios->m->cpu;
@@ -192,17 +205,22 @@ void bios_trap(BIOS *bios, u32 phys_addr) {
     bool handled = true;
     // Run the service
     switch(vector) {
-        case BIOS_INT_TIMER_IRQ0:  bios_irq0_timer(bios, cpu);      break;
-        case BIOS_INT_KBD_IRQ1:    bios_irq1_keyboard(bios, cpu);   break;
-        case BIOS_INT_FLOPPY_IRQ6: bios_irq6_floppy(bios, cpu);     break;
-        case BIOS_INT_VIDEO:       bios_int10_video(bios, cpu);     break;
-        case BIOS_INT_EQUIPMENT:   bios_int11_equipment(bios, cpu); break;
-        case BIOS_INT_MEMSIZE:     bios_int12_memsize(bios, cpu);   break;
-        case BIOS_INT_DISK:        bios_int13_disk(bios, cpu);      break;
-        case BIOS_INT_SYSTEM:      bios_int15_system(bios, cpu);    break;
-        case BIOS_INT_KEYBOARD:    bios_int16_keyboard(bios, cpu);  break;
-        case BIOS_INT_BOOTSTRAP:   bios_int19_bootstrap(bios, cpu); break;
-        case BIOS_INT_TIME:        bios_int1a_time(bios, cpu);      break;
+        case BIOS_INT_TIMER_IRQ0:  bios_irq0_timer(bios, cpu);          break;
+        case BIOS_INT_KBD_IRQ1:    bios_irq1_keyboard(bios, cpu);       break;
+        case BIOS_INT_FLOPPY_IRQ6: bios_irq6_floppy(bios, cpu);         break;
+        case BIOS_INT_VIDEO:       bios_int10_video(bios, cpu);         break;
+        case BIOS_INT_EQUIPMENT:   bios_int11_equipment(bios, cpu);     break;
+        case BIOS_INT_MEMSIZE:     bios_int12_memsize(bios, cpu);       break;
+        case BIOS_INT_DISK:        bios_int13_disk(bios, cpu);          break;
+        case BIOS_INT_SYSTEM:      bios_int15_system(bios, cpu);        break;
+        case BIOS_INT_KEYBOARD:    bios_int16_keyboard(bios, cpu);      break;
+        case BIOS_INT_BOOTSTRAP:   bios_int19_bootstrap(bios, cpu);     break;
+        case BIOS_INT_TIME:        bios_int1a_time(bios, cpu);          break;
+        case BIOS_INT_CTRL_BREAK:
+        case BIOS_INT_USER_TICK:   break;                               // default is a plain IRET
+        case BIOS_RESUME_IRQ0:     bios_irq0_resume(bios, cpu);         break;
+        case BIOS_RESUME_IRQ1_KEY: bios_irq1_key_resume(bios, cpu);     break;
+        case BIOS_RESUME_IRQ1_BRK: bios_irq1_break_resume(bios, cpu);   break;
         default:    
             // the catch-all stub
             // bios_unhandled counts services_unhandled itself
