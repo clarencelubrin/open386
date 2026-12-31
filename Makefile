@@ -5,7 +5,9 @@
 CC      ?= gcc
 CSTD    := -std=c11
 WARN    := -Wall -Wextra -Wpedantic -Werror -Wno-unused-parameter   # unused-parameter allowed while bodies are stubs (M0)
-OPT     ?= -O2 -g
+# -flto lets the compiler inline the small helpers that live in other files, most of the emulator's speed
+# comes from that. The price is a slower link, paid by every test binary too. `make OPT="-O0 -g"` for debugging.
+OPT     ?= -O3 -flto=auto -g
 CFLAGS  += $(CSTD) $(WARN) $(OPT) -Isrc -D_POSIX_C_SOURCE=200809L
 LDFLAGS +=
 LDLIBS  += -lm
@@ -43,7 +45,7 @@ ASM_BINS := $(patsubst tests/asm/%.asm,$(BIN_DIR)/asm/%.bin,$(ASM_SRCS))
 # Web build (Emscripten): `make web` writes a static site to bin/web, serve that folder with any web server.
 # Needs emcc on PATH (`source ~/emsdk/emsdk_env.sh`). It keeps its own objects, the native build is not disturbed.
 EMCC        ?= emcc
-WEB_OPT     ?= -O2
+WEB_OPT     ?= -O3 -flto
 WEB_DIR     := $(BIN_DIR)/web
 WEB_OBJ_DIR := $(OBJ_DIR)/web
 WEB_OBJS    := $(patsubst src/%.c,$(WEB_OBJ_DIR)/%.o,$(SRCS) src/main.c)
@@ -61,7 +63,7 @@ all: $(TARGET) tests
 tests: $(TEST_BINS)
 
 $(TARGET): $(MAIN_OBJ) $(LIB_OBJS) | dirs
-> $(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+> $(CC) $(OPT) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
 $(OBJ_DIR)/%.o: src/%.c | dirs
 > @mkdir -p $(dir $@)

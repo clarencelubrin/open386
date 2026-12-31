@@ -80,6 +80,7 @@ typedef struct machine {
     u64  clock;                 // virtual cycles
     u32  core_hz;
     MachineTimer timers[MACHINE_MAX_TIMERS];
+    u64  next_deadline;         // earliest deadline of the active timers, UINT64_MAX when none is active
     u64  next_ui_poll;
     u64  executed;              // instructions run since the machine was started, for -max-insn
     bool running;

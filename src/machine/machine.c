@@ -75,6 +75,7 @@ static void machine_trace_insn(void *ctx, const X86Insn *insn) {
 int machine_create(Machine *m, const Config *cfg) {
     memset(m, 0, sizeof *m);
     m->cfg = *cfg;
+    m->next_deadline = UINT64_MAX;  // no timer is armed yet
 
     // Trace writer, only when -trace asked for something. No -trace-file means stderr
     if(cfg->trace_mask) {
@@ -311,8 +312,9 @@ void machine_frame_end(Machine *m) {
 u32 machine_step(Machine *m) {
     u32 cycles = cpu_step(&m->cpu); // cpu step then update clock
     m->clock += cycles;
-    // Process timers if there is a deadline
-    if(m->clock >= machine_next_deadline(m))
+    // Process timers once the earliest deadline is reached
+    // This runs after every instruction, so it reads the cached deadline instead of searching the timers
+    if(m->clock >= m->next_deadline)
         machine_process_timers(m);
     return cycles;
 }
@@ -371,12 +373,27 @@ int machine_add_timer(Machine *m, machine_timer_fn fire, void *ctx, const char *
     }
     return -1;
 }
+/*
+ * Search the timers for the earliest deadline and keep it in next_deadline.
+ * Everything that arms or disarms a timer ends with this, so the run loop can compare against one value.
+ */
+static void machine_refresh_deadline(Machine *m) {
+    u64 best = UINT64_MAX;  // max means nothing is scheduled
+    for(int i = 0; i < MACHINE_MAX_TIMERS; i++) {
+        if(m->timers[i].active && m->timers[i].deadline < best)
+            best = m->timers[i].deadline;
+    }
+    m->next_deadline = best;
+}
 void machine_arm_timer(Machine *m, int id, u64 deadline) {
     m->timers[id].deadline = deadline;
     m->timers[id].active = true;
+    // A full search, not "keep the smaller": re-arming the earliest timer later must move the value up
+    machine_refresh_deadline(m);
 }
 void machine_cancel_timer(Machine *m, int id) {
     m->timers[id].active = false;
+    machine_refresh_deadline(m);
 }
 void machine_process_timers(Machine *m) {
     for(int i = 0; i < MACHINE_MAX_TIMERS; i++) {
@@ -386,14 +403,11 @@ void machine_process_timers(Machine *m) {
             t->fire(t->ctx, m->clock);  // then call
         }
     }
+    // A timer that fired without arming itself again was disarmed above, behind the back of arm and cancel
+    machine_refresh_deadline(m);
 }
 u64 machine_next_deadline(const Machine *m) {
-    u64 best = UINT64_MAX;  // max means nothing is scheduled
-    for(int i = 0; i < MACHINE_MAX_TIMERS; i++) {
-        if(m->timers[i].active && m->timers[i].deadline < best)
-            best = m->timers[i].deadline;
-    }
-    return best;
+    return m->next_deadline;
 }
 u64 machine_cycles_from_ns(const Machine *m, u64 ns) {
     const u64 NS_PER_SEC = 1000000000ull;
