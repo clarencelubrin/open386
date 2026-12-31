@@ -128,6 +128,20 @@ const MemRegion *mem_find_region(const PhysicalMemory *mem, u32 paddr) {
     return NULL;
 }
 /*
+ * Fast path: where in RAM `len` bytes at paddr are, or NULL when a region has to be looked up for them.
+ * It knows only the two ranges mem_init maps, which hold nearly every access a guest makes:
+ * conventional RAM below the VGA window, and extended RAM while A20 is on.
+ */
+static inline u8 *ram_direct(const PhysicalMemory *mem, u32 paddr, u32 len) {
+    // Bit 20 is clear in every address below 640 KiB, so the A20 gate changes nothing here
+    if(paddr < MEM_CONVENTIONAL_SIZE && len <= MEM_CONVENTIONAL_SIZE - paddr)
+        return mem->ram + paddr;
+    // With A20 off an address up here can wrap into the first megabyte, the region walk knows how
+    if(mem->a20_enabled && paddr >= MEM_EXTENDED_BASE && paddr < mem->ram_size && len <= mem->ram_size - paddr)
+        return mem->ram + paddr;
+    return NULL;
+}
+/*
  * Private workers behind mem_read/mem_write. They do the lookup and the per-byte splitting but never touch
  * mem->reads/mem->writes, so one public call counts as one access however many pieces it is split into.
  * unmapped_accesses is counted here, per unmapped piece (a read32 with 3 unmapped bytes adds 3).
@@ -213,11 +227,24 @@ static void write_access(PhysicalMemory *mem, u32 paddr, u8 size, u32 value) {
 u32 mem_read(PhysicalMemory *mem, u32 paddr, u8 size) {
     if (size != 1 && size != 2 && size != 4) return DEFAULT_RW_RETURN(size); // Size must be 1, 2, or 4
     mem->reads++;
+    const u8 *p = ram_direct(mem, paddr, size);
+    if(p) {
+        if(size == 1) return p[0];
+        if(size == 2) return (u32) p[0] | (u32) p[1] << 8;
+        return (u32) p[0] | (u32) p[1] << 8 | (u32) p[2] << 16 | (u32) p[3] << 24;
+    }
     return read_access(mem, paddr, size);
 }
 void mem_write(PhysicalMemory *mem, u32 paddr, u8 size, u32 value) {
     if (size != 1 && size != 2 && size != 4) return; // Size must be 1, 2, or 4
     mem->writes++;
+    u8 *p = ram_direct(mem, paddr, size);
+    if(p) {
+        p[0] = (u8) value;
+        if(size >= 2) p[1] = (u8) (value >> 8);
+        if(size == 4) { p[2] = (u8) (value >> 16); p[3] = (u8) (value >> 24); }
+        return;
+    }
     write_access(mem, paddr, size, value);
 }
 u8 mem_read8(PhysicalMemory *mem, u32 paddr) {
@@ -272,6 +299,8 @@ void mem_write_block(PhysicalMemory *mem, u32 paddr, const void *src, u32 len) {
 }
 /* Direct pointer into RAM for len bytes, or NULL if the range is not entirely plain RAM. */
 u8 *mem_ram_ptr(PhysicalMemory *mem, u32 paddr, u32 len) {
+    u8 *direct = ram_direct(mem, paddr, len);
+    if(direct) return direct;
     paddr = mem_apply_a20(mem, paddr);
     const MemRegion *r = mem_find_region(mem, paddr);
     if (!r || r->kind != MEM_REGION_RAM) return NULL;              // ROM, MMIO or unmapped

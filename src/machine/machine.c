@@ -132,6 +132,7 @@ int machine_create(Machine *m, const Config *cfg) {
     // Later: kbd, vga timers
     m->vga.clock = &m->clock;
     m->vga.core_hz = m->core_hz;
+    m->vga.idle = cfg->idle_skip ? &m->idle_wait : NULL;
     m->fdc.clock = &m->clock;
 
     // Ports
@@ -258,15 +259,24 @@ static void machine_ui_poll(Machine *m) {
     display_render(m->display, &m->vga);
 }
 /*
- * The guest is in a loop that only waits for the timer tick (see INT 1Ah): jump to the next timer event
- * in place of running the loop until then, the way a halted guest sleeps. Never past stop_clock.
+ * The guest is in a loop that only waits: for the timer tick (see INT 1Ah) or for the beam of the monitor
+ * (see port 3DAh). Jump to the next event that can end the wait in place of running the loop until then,
+ * the way a halted guest sleeps. Never past stop_clock.
  */
 static void machine_idle_wait(Machine *m, u64 stop_clock) {
     m->idle_wait = false;
-    // With interrupts off the tick it waits for cannot arrive, skipping would only make time race
-    if(!flags_get(&m->cpu, EFLAGS_IF)) return;
     u64 d = machine_next_deadline(m);
-    if(d == UINT64_MAX) return;         // no timer is armed, nothing to jump to
+    if(m->vga.poll_until != 0) {
+        // Waiting for the monitor: the status port changes at a known time, with or without interrupts.
+        // A timer that is due sooner still fires on time.
+        if(m->vga.poll_until < d) d = m->vga.poll_until;
+        m->vga.poll_until = 0;
+    } else {
+        // Waiting for the tick
+        // With interrupts off it cannot arrive, skipping would only make time race
+        if(!flags_get(&m->cpu, EFLAGS_IF)) return;
+        if(d == UINT64_MAX) return;     // no timer is armed, nothing to jump to
+    }
     if(d > stop_clock) d = stop_clock;
     if(d <= m->clock) return;
     m->clock = d;
