@@ -14,6 +14,19 @@ void fpu_finit(X87State *fpu) {
 }
 void fpu_check_availability(CPU *cpu, bool is_wait) {
     O386_STUB_TODO(M3);
+    // Read the three CR0 flags
+    bool em = cpu->cr[CREG_CR0] & CR0_EM;
+    bool mp = cpu->cr[CREG_CR0] & CR0_MP;
+    bool ts = cpu->cr[CREG_CR0] & CR0_TS;
+
+    // Wait only tras when the OS asked to monitor the coprocessor
+    if(is_wait) {
+        if(mp && ts) cpu_raise_exception(cpu, EXC_NM, 0);
+        return;
+    }
+
+    // Any ESC traps when emulation is requested or a task switch is pending
+    if(em || ts) cpu_raise_exception(cpu, EXC_NM, 0);
 }
 void fpu_check_pending_error(CPU *cpu) {
     O386_STUB_TODO(M5);

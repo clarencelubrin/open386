@@ -414,6 +414,135 @@ TEST_CASE(sys_read_wraps_at_1mib_with_a20_off) {
     fixture_destroy();   
 }
 
+/* Code window: the bytes at CS:EIP read in place, only where a whole instruction can be fetched without a fault */
+TEST_CASE(code_window_points_at_the_bytes_of_cs_eip) {
+    fixture_init(MEM_EXTENDED_BASE);
+    segment_load_real_mode(&cpu, SEG_CS, 0x0100);
+    cpu.eip = 0x0234;
+    mem_write8(cpu.mem, 0x1234, 0xAB);
+    mem_write8(cpu.mem, 0x1242, 0xCD);
+    const u8 *code = cpu_code_window(&cpu);
+    TEST_ASSERT(code != NULL);
+    TEST_ASSERT_EQ_U32(code[0], 0xAB);
+    TEST_ASSERT_EQ_U32(code[14], 0xCD);
+    fixture_destroy();
+}
+TEST_CASE(code_window_needs_15_bytes_below_the_limit) {
+    fixture_init(MEM_EXTENDED_BASE);
+    u32  eip[5]  = {0x0000, 0xFFF0, 0xFFF1, 0xFFF2, 0xFFFF};
+    bool open[5] = {true,   true,   true,   false,  false};
+
+    u8 count_wrong = 0;
+    for(u8 i=0; i<5; i++) {
+        cpu.eip = eip[i];
+        if((cpu_code_window(&cpu) != NULL) != open[i]) count_wrong++;
+    }
+    // past the limit altogether
+    cpu.eip = 0x10000;
+    if(cpu_code_window(&cpu) != NULL) count_wrong++;
+    // and a segment that is not usable
+    cpu.eip = 0;
+    cpu.seg[SEG_CS].valid = false;
+    if(cpu_code_window(&cpu) != NULL) count_wrong++;
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    fixture_destroy();
+}
+TEST_CASE(code_window_stops_at_the_end_of_ram) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // 15 bytes that end on the last byte of conventional RAM
+    cpu.seg[SEG_CS].base = 0x9FFF0;
+    cpu.eip = 0x0001;
+    TEST_ASSERT(cpu_code_window(&cpu) != NULL);
+    // one byte further they reach into the video window
+    cpu.eip = 0x0002;
+    TEST_ASSERT(cpu_code_window(&cpu) == NULL);
+    // nothing is mapped where the ROM would be
+    cpu.seg[SEG_CS].base = 0xF0000;
+    cpu.eip = 0x0000;
+    TEST_ASSERT(cpu_code_window(&cpu) == NULL);
+    fixture_destroy();
+}
+TEST_CASE(code_window_follows_the_a20_wrap) {
+    fixture_init(MEM_EXTENDED_BASE * 2);
+    mem_set_a20(cpu.mem, true);
+    mem_write8(cpu.mem, 0x000000, 0x11);
+    mem_write8(cpu.mem, 0x100000, 0x22);
+    cpu.seg[SEG_CS].base = 0xFFFF0;
+    cpu.eip = 0x0010;
+
+    // A20 on: the byte above 1 MiB
+    const u8 *code = cpu_code_window(&cpu);
+    TEST_ASSERT(code != NULL);
+    TEST_ASSERT_EQ_U32(code[0], 0x22);
+    // A20 off: the same address is the first byte of memory
+    mem_set_a20(cpu.mem, false);
+    code = cpu_code_window(&cpu);
+    TEST_ASSERT(code != NULL);
+    TEST_ASSERT_EQ_U32(code[0], 0x11);
+    fixture_destroy();
+}
+TEST_CASE(code_window_closed_for_a_segment_that_cannot_run) {
+    fixture_init(MEM_EXTENDED_BASE);
+    cpu.eip = 0x100;
+    // real mode does not look at the type
+    cpu.seg[SEG_CS].type = 0x3;
+    TEST_ASSERT(cpu_code_window(&cpu) != NULL);
+    // but an expand-down limit runs the other way in every mode
+    cpu.seg[SEG_CS].type = 0x7;
+    TEST_ASSERT(cpu_code_window(&cpu) == NULL);
+
+    // protected mode: only a code segment can be fetched from
+    cpu_set_mode(&cpu, CPU_MODE_PROTECTED);
+    cpu.seg[SEG_CS].type = 0x3;
+    TEST_ASSERT(cpu_code_window(&cpu) == NULL);
+    cpu.seg[SEG_CS].type = 0xB;
+    TEST_ASSERT(cpu_code_window(&cpu) != NULL);
+    fixture_destroy();
+}
+/* Physical memory: an access at the edge of RAM gives the same bytes as one in the middle of it */
+TEST_CASE(word_across_the_top_of_conventional_ram) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // the low byte lands in RAM, the high byte where nothing is mapped
+    mem_write16(cpu.mem, 0x9FFFF, 0xBEEF);
+    TEST_ASSERT_EQ_U32(mem_read8(cpu.mem, 0x9FFFF), 0xEF);
+    TEST_ASSERT_EQ_U32(mem_read16(cpu.mem, 0x9FFFF), 0xFFEF);
+    // the last whole word and dword
+    mem_write32(cpu.mem, 0x9FFFC, 0x11223344);
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x9FFFC), 0x11223344);
+    TEST_ASSERT_EQ_U32(mem_read16(cpu.mem, 0x9FFFE), 0x1122);
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x9FFFD), 0xFF112233);
+    fixture_destroy();
+}
+TEST_CASE(extended_ram_is_reached_only_with_a20_on) {
+    fixture_init(MEM_EXTENDED_BASE * 2);
+    mem_set_a20(cpu.mem, true);
+    mem_write32(cpu.mem, 0x000000, 0x11111111);
+    mem_write32(cpu.mem, 0x100000, 0x22222222);
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x100000), 0x22222222);
+
+    // A20 off: reads and writes at 1 MiB land at 0
+    mem_set_a20(cpu.mem, false);
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x100000), 0x11111111);
+    mem_write16(cpu.mem, 0x100002, 0x3333);
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x000000), 0x33331111);
+
+    // and what was above 1 MiB is still there
+    mem_set_a20(cpu.mem, true);
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x100000), 0x22222222);
+    fixture_destroy();
+}
+TEST_CASE(dword_across_the_end_of_extended_ram) {
+    fixture_init(MEM_EXTENDED_BASE * 2);
+    mem_set_a20(cpu.mem, true);
+    mem_write32(cpu.mem, 0x1FFFFC, 0xAABBCCDD);
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x1FFFFC), 0xAABBCCDD);
+    // two bytes in RAM, two past its end
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x1FFFFE), 0xFFFFAABB);
+    mem_write32(cpu.mem, 0x1FFFFE, 0x12345678);
+    TEST_ASSERT_EQ_U32(mem_read16(cpu.mem, 0x1FFFFE), 0x5678);
+    fixture_destroy();
+}
+
 TEST_MAIN_BEGIN("memaccess");
 TEST_RUN(push_pop_round_trip_16bit);
 TEST_RUN(push_keeps_esp_upper_half_on_16bit_stack);
@@ -442,4 +571,12 @@ TEST_RUN(expand_down_bit_ignored_in_code_segment);
 TEST_RUN(expand_down_stack_push_below_limit_raises_ss);
 TEST_RUN(expand_down_data_register_raises_gp);
 TEST_RUN(sys_read_wraps_at_1mib_with_a20_off);
+TEST_RUN(code_window_points_at_the_bytes_of_cs_eip);
+TEST_RUN(code_window_needs_15_bytes_below_the_limit);
+TEST_RUN(code_window_stops_at_the_end_of_ram);
+TEST_RUN(code_window_follows_the_a20_wrap);
+TEST_RUN(code_window_closed_for_a_segment_that_cannot_run);
+TEST_RUN(word_across_the_top_of_conventional_ram);
+TEST_RUN(extended_ram_is_reached_only_with_a20_on);
+TEST_RUN(dword_across_the_end_of_extended_ram);
 TEST_MAIN_END()

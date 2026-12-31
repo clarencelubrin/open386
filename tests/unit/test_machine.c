@@ -545,6 +545,95 @@ TEST_CASE(idle_skip_gives_the_guest_each_tick_once) {
     machine_destroy(&m);
 }
 
+// mov dx, 3DAh ; xor bx, bx
+// live:  in al, dx ; test al, 8 ; jnz live         wait for the retrace under way to end
+// blank: in al, dx ; test al, 8 ; jz blank         then for the next one to start
+// inc bx ; jmp live                                BX counts the retraces
+static const u8 retrace_loop[] = { 0xBA, 0xDA, 0x03, 0x31, 0xDB,
+                                   0xEC, 0xA8, 0x08, 0x75, 0xFB,
+                                   0xEC, 0xA8, 0x08, 0x74, 0xFB,
+                                   0x43, 0xEB, 0xF3 };
+
+TEST_CASE(retrace_polling_guest_skips_to_the_retrace) {
+    fixture_idle_skip = true;
+    machine_with_code(retrace_loop, sizeof retrace_loop);
+
+    // one guest second of the 70 Hz text mode
+    machine_run_cycles(&m, m.core_hz);
+
+    // every retrace was seen, and the time between them cost next to nothing
+    u32 seen = m.cpu.gpr[REG_EBX] & 0xFFFF;
+    TEST_ASSERT(seen == 69 || seen == 70);
+    TEST_ASSERT(m.executed < m.core_hz / 20);
+    machine_destroy(&m);
+}
+TEST_CASE(retrace_polling_guest_is_not_skipped_by_default) {
+    machine_with_code(retrace_loop, sizeof retrace_loop);
+
+    // a tenth of a guest second
+    machine_run_cycles(&m, m.core_hz / 10);
+
+    u32 seen = m.cpu.gpr[REG_EBX] & 0xFFFF;
+    TEST_ASSERT(seen == 6 || seen == 7);
+    TEST_ASSERT(m.executed == m.core_hz / 10);
+    TEST_ASSERT(!m.idle_wait);
+    machine_destroy(&m);
+}
+TEST_CASE(retrace_skip_sees_the_same_retraces_as_no_skip) {
+    u32 seen[2];
+    for(u8 skip=0; skip<2; skip++) {
+        fixture_idle_skip = skip;
+        machine_with_code(retrace_loop, sizeof retrace_loop);
+        machine_run_cycles(&m, m.core_hz / 5);
+        seen[skip] = m.cpu.gpr[REG_EBX] & 0xFFFF;
+        machine_destroy(&m);
+    }
+    TEST_ASSERT_EQ_U32(seen[1], seen[0]);
+}
+TEST_CASE(retrace_skip_stops_at_the_run_limit) {
+    fixture_idle_skip = true;
+    machine_with_code(retrace_loop, sizeof retrace_loop);
+    u64 start = m.clock;
+
+    // shorter than a scanline: the skip ends where the run ends
+    TEST_ASSERT(machine_run_cycles(&m, 200));
+    TEST_ASSERT(m.clock == start + 200);
+    TEST_ASSERT(m.executed < 200);
+
+    // and the next run carries on from there
+    TEST_ASSERT(machine_run_cycles(&m, 200));
+    TEST_ASSERT(m.clock == start + 400);
+    machine_destroy(&m);
+}
+TEST_CASE(retrace_skip_keeps_the_timer_ticking) {
+    // sti, then the retrace loop
+    u8 code[1 + sizeof retrace_loop] = { 0xFB };
+    memcpy(code + 1, retrace_loop, sizeof retrace_loop);
+    fixture_idle_skip = true;
+    machine_with_code(code, sizeof code);
+
+    // one guest second: the skips never jump over a tick of the BIOS clock
+    u32 ticks = bios_ticks_in_a_second();
+
+    TEST_ASSERT_EQ_U32(ticks, 18);
+    machine_destroy(&m);
+}
+TEST_CASE(retrace_skip_works_with_interrupts_off) {
+    // cli, then the retrace loop
+    u8 code[1 + sizeof retrace_loop] = { 0xFA };
+    memcpy(code + 1, retrace_loop, sizeof retrace_loop);
+    fixture_idle_skip = true;
+    machine_with_code(code, sizeof code);
+
+    // the beam moves whether or not interrupts are on
+    machine_run_cycles(&m, m.core_hz / 10);
+
+    u32 seen = m.cpu.gpr[REG_EBX] & 0xFFFF;
+    TEST_ASSERT(seen == 6 || seen == 7);
+    TEST_ASSERT(m.executed < m.core_hz / 200);
+    machine_destroy(&m);
+}
+
 TEST_CASE(next_floppy_puts_the_second_disk_in) {
     // Initial values
     machine_with_disks(2);
@@ -644,6 +733,12 @@ TEST_RUN(idle_skip_stops_at_the_run_limit);
 TEST_RUN(idle_skip_leaves_a_guest_with_interrupts_off);
 TEST_RUN(idle_skip_leaves_a_loop_that_does_work);
 TEST_RUN(idle_skip_gives_the_guest_each_tick_once);
+TEST_RUN(retrace_polling_guest_skips_to_the_retrace);
+TEST_RUN(retrace_polling_guest_is_not_skipped_by_default);
+TEST_RUN(retrace_skip_sees_the_same_retraces_as_no_skip);
+TEST_RUN(retrace_skip_stops_at_the_run_limit);
+TEST_RUN(retrace_skip_keeps_the_timer_ticking);
+TEST_RUN(retrace_skip_works_with_interrupts_off);
 TEST_RUN(next_floppy_puts_the_second_disk_in);
 TEST_RUN(next_floppy_returns_to_the_first_disk);
 TEST_RUN(next_floppy_needs_a_second_disk);

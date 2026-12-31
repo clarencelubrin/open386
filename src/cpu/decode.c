@@ -79,6 +79,7 @@
 #include "cpu/memaccess.h"
 #include "util/log.h"
 #include <stdarg.h>
+#include <string.h>
 
 /* Base and index encoding used for effective address on ModR/M 16-bits */
 static const u8 rm_16bit_base_encoding[REG_GPR_COUNT]  = {REG_EBX, REG_EBX, REG_EBP, REG_EBP, REG_ESI, REG_EDI, REG_EBP, REG_EBX};
@@ -111,6 +112,17 @@ static u32 decode_fetch(CPU *cpu, X86Insn *insn, u8 size) {
             insn->bytes[insn->len] = temp_byte;
             insn->len += 1;
         }
+        return b;
+    }
+    // The instruction's bytes are readable in place (cpu_code_window): no check can fail, only EIP moves
+    if(cpu->code != NULL) {
+        const u8 *code = cpu->code + insn->len;
+        for(u8 i=0; i<size; i++) {
+            b |= (u32) code[i] << (8*i);
+            insn->bytes[insn->len + i] = code[i];
+        }
+        insn->len += size;
+        cpu->eip += size;
         return b;
     }
     switch(size) {
@@ -262,7 +274,75 @@ void decode_core(CPU *cpu, X86Insn *insn, u8 opsize_init, u8 addrsize_init) {
 }
 /* Wrapper for the decode code, to handle buffered mode (no cpu) */
 void decode_instruction(CPU *cpu, X86Insn *insn) {
+    cpu->code = cpu_code_window(cpu);   // looked up again for every instruction, so it is never stale
     decode_core(cpu, insn, cpu_default_opsize(cpu), cpu_default_addrsize(cpu));
+}
+/* helper: the first `len` bytes at a and b are the same. Both must be readable for 15 bytes. */
+static bool same_code(const u8 *a, const u8 *b, u8 len) {
+    // Eight bytes at a time. The bytes past `len` are not part of the instruction and are masked off.
+    u64 x, y;
+    memcpy(&x, a, 8);
+    memcpy(&y, b, 8);
+    if(len < 8) {
+        // Row n keeps the first n bytes in memory, whatever the host's byte order
+        static const u8 keep[8][8] = {
+            {0},
+            {0xFF},
+            {0xFF, 0xFF},
+            {0xFF, 0xFF, 0xFF},
+            {0xFF, 0xFF, 0xFF, 0xFF},
+            {0xFF, 0xFF, 0xFF, 0xFF, 0xFF},
+            {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF},
+            {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF},
+        };
+        u64 mask;
+        memcpy(&mask, keep[len], 8);
+        return ((x ^ y) & mask) == 0;
+    }
+    if(x != y) return false;
+    for(u8 i=8; i<len; i++)
+        if(a[i] != b[i]) return false;
+    return true;
+}
+/*
+ * Decode the instruction at CS:EIP for cpu_step, which has set cur.start_eip and cur.start_esp.
+ * Returns the instruction to run: an entry of the decode cache when its bytes can be read in place,
+ * cpu->cur when they have to be fetched one by one. The entry belongs to the cache, a handler must not
+ * write to it.
+ */
+X86Insn *decode_next(CPU *cpu) {
+    // Operand and address size have the same default, the D bit of CS in protected mode
+    u8 size = cpu_default_opsize(cpu);
+    cpu->code = cpu_code_window(cpu);   // looked up again for every instruction, so it is never stale
+    // Without the window a fetch can fault part way, and that instruction is decoded byte by byte
+    if(cpu->code == NULL) {
+        decode_core(cpu, &cpu->cur, size, size);
+        return &cpu->cur;
+    }
+
+    // Decoded before?
+    // The same bytes with the same default size always decode to the same instruction
+    u32 linear = cpu->seg[SEG_CS].base + cpu->eip;
+    DecodedInsn *slot = &cpu->decoded[linear % DECODE_CACHE_SIZE];
+    X86Insn *insn = &slot->insn;
+    if(slot->linear == linear && slot->size == size && same_code(cpu->code, insn->bytes, insn->len)) {
+        // The one thing decoding takes from the registers, which have moved on since
+        for(u8 i=0; i<insn->op_count; i++)
+            if(insn->ops[i].kind == OPK_MEM)
+                insn->ops[i].ea = decode_effective_address(cpu, insn);
+        cpu->eip += insn->len;
+    } else {
+        // Decoded in place. The entry holds nothing until that is done, so an instruction that faults
+        // while decoding is never kept.
+        slot->size = 0;
+        decode_core(cpu, insn, size, size);
+        slot->linear = linear;
+        slot->size   = size;
+    }
+    // Where it starts belongs to this run of it, not to the cached decoding
+    insn->start_eip = cpu->cur.start_eip;
+    insn->start_esp = cpu->cur.start_esp;
+    return insn;
 }
 /* Use modr/m and sib bytes to decode effective address of operand */
 u32 decode_effective_address(CPU *cpu, const X86Insn *insn) {

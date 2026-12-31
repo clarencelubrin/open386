@@ -6,7 +6,7 @@ const LOG_MAX_LINES = 1000;           // emulator messages kept for the log pane
 const ALERT_LOG_LINES = 6;            // how many of the latest ones an alert quotes
 // The emulator's own default is 33 MHz, which asks for 33 million guest instructions every second.
 // A browser runs a few million, and a guest that waits on its timer then runs in slow motion.
-const DEFAULT_MHZ = 4;                // clock speed of a first visit
+const DEFAULT_MHZ = 16;               // clock speed of a first visit
 const MHZ_KEY = 'open386.mhz';        // where the browser keeps the visitor's choice
 
 const canvas    = document.getElementById('canvas');
