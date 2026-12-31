@@ -30,6 +30,7 @@ typedef struct display {
     bool headless;
     u32  frames;
     u64  last_render_ns;    // host time of the last frame shown, for pacing
+    bool swap_floppy;       // the swap key was pressed, the machine clears it when the next disk is in
 } Display;
 
 /* Keys that are not characters, for display_key_to_scancode. Characters are passed as their ASCII code. */

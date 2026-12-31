@@ -231,6 +231,12 @@ static bool sdl_poll_input(Display *d, KBD8042 *kbd) {
                         set_grab(s, !s->grabbed);
                     break;
                 }
+                // Ctrl+Alt+F puts the next floppy image in drive A, the machine does the swap
+                if(pressed && host == SDL_SCANCODE_F && ctrl_alt) {
+                    if(!e.key.repeat)
+                        d->swap_floppy = true;
+                    break;
+                }
                 push_key(kbd, host, pressed);
                 break;
             }

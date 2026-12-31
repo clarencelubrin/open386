@@ -70,6 +70,8 @@ typedef struct machine {
     // timer ids
     int pit_timer, fdc_timer, kbd_timer, cmos_timer, vga_timer; 
 
+    u8 floppy_index;        // which -fda image is in drive A
+
     Display *display;
     Trace   *trace;
     Monitor *monitor;
@@ -134,6 +136,7 @@ u64 machine_cycles_from_pit_ticks(const Machine *m, u64 ticks);
 
 /* Media. */
 int machine_attach_floppy(Machine *m, u8 drive, const char *path);
+int machine_next_floppy(Machine *m);    /* drive A gets the next -fda image, 0 when it is in */
 int machine_load_bios_rom(Machine *m, const char *path); /* real ROM instead of HLE (M6+) */
 
 /* Misc port handlers owned by the board (80h POST, 92h fast A20). */

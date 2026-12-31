@@ -24,6 +24,7 @@
 #include <curses.h>
 
 #define TERM_QUIT_KEY       0x1D    // Ctrl+], Ctrl+C belongs to the guest in raw mode
+#define TERM_SWAP_KEY       0x1C    // Ctrl+\, puts the next floppy image in drive A
 #define TERM_STATUS_TEXT    "open386 - Ctrl+] quits"
 #define TERM_ESC_DELAY_MS   25      // how long curses waits to tell Esc from an arrow-key sequence
 #define TERM_KEY_BYTES      8       // room one typed key needs in the 8042 queue, press and release together
@@ -298,6 +299,11 @@ static bool term_poll_input(Display *d, KBD8042 *kbd) {
             // Quit
             case TERM_QUIT_KEY:
                 return false;
+
+            // Next floppy, not a key for the guest, the machine does the swap
+            case TERM_SWAP_KEY:
+                d->swap_floppy = true;
+                break;
 
             // Terminal resized: not a key, the next frame reads the new size
             case KEY_RESIZE:
