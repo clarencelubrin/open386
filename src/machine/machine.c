@@ -48,9 +48,8 @@ static void fdc_port_write(void *ctx, u16 port, u8 size, u32 value) {
 /* Wrapper I/O read for FDC */
 static u32 fdc_port_read(void *ctx, u16 port, u8 size) {
     Machine *m = ctx;
-    return fdc_io_read(&m->cmos, port, size);
+    return fdc_io_read(&m->fdc_timer, port, size);
 }
-
 static void pit_timer_fn(void *ctx, u64 now) {
     Machine *m = ctx;
     pit_tick(&m->pit, now);                                         // let the PIT advance and raise IRQ0
