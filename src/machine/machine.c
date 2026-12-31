@@ -164,6 +164,15 @@ int machine_create(Machine *m, const Config *cfg) {
             // goto fail register device timers 
             goto fail;
 
+    // Hard disk image, attached before POST so the BIOS can describe it
+    if(cfg->hd_path) {
+        int code = hd_attach(&m->hd, cfg->hd_path);
+        if(code == -2)      // too small to hold one cylinder, start without it
+            LOG(LOG_WARN, LOGC_MACHINE, "hard disk image '%s' is smaller than %u sectors, not attached", cfg->hd_path, HD_MIN_SECTORS);
+        else if(code != 0)  // the host file cannot be opened or read
+            goto fail;
+    }
+
     u8 type_a = cfg->floppy_a_path ? 4 : 0; // 4 = 1.44MB
     u8 type_b = 0;                          // floppy b is never attached yet...
     cmos_set_floppy_types(&m->cmos, type_a, type_b);
@@ -190,6 +199,7 @@ void machine_destroy(Machine *m) {
     m->display = NULL;
     fdc_detach_image(&m->fdc, 0);   // closes the image file
     fdc_detach_image(&m->fdc, 1);
+    hd_detach(&m->hd);
     mem_destroy(&m->mem);           // frees RAM
     if(m->trace) trace_close(m->trace);     // flushes and closes the trace file
     free(m->trace);

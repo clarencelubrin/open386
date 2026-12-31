@@ -38,6 +38,7 @@ static bool    init_wiped;      // bios_init disturbed something outside the BIO
 static int     init_result;
 static u8      text_ram[0x8000];            // B8000h-BFFFFh, plain RAM in place of the VGA
 static char    image_path[64];
+static char    hd_path[64];
 static u32     stub;                        // linear address the last INT landed on
 
 /* fake board: every write is logged, a few ports answer reads */
@@ -238,6 +239,7 @@ static void read_sectors(u16 cyl, u8 head, u8 sector, u8 count, u16 es, u16 bx) 
 static void fresh(void) {
     static const CPUHooks no_hooks;
     if(m.mem.ram) mem_destroy(&m.mem);
+    hd_detach(&m.hd);                               // a case that failed may have left its image open
     memset(&m, 0, sizeof m);
     memset(text_ram, 0, sizeof text_ram);
     memset(crtc, 0, sizeof crtc);
@@ -396,6 +398,84 @@ TEST_CASE(post_builds_the_vector_table) {
     TEST_ASSERT(!bios_is_entry_point(&m.bios, table));
     TEST_ASSERT_EQ_U32(mem_read8(&m.mem, table + 3), 0x02);
     TEST_ASSERT_EQ_U32(mem_read8(&m.mem, table + 4), 18);
+}
+/* a zero filled image of sectors sectors attached as the hard disk, call it between fresh and bios_post */
+static void insert_hard_disk(u32 sectors) {
+    strcpy(hd_path, "/tmp/open386_bios_hd_XXXXXX");
+    int fd = mkstemp(hd_path);
+    if(ftruncate(fd, (off_t) sectors * 512) != 0) hd_path[0] = '\0';
+    close(fd);
+    hd_attach(&m.hd, hd_path);
+}
+static void eject_hard_disk(void) {
+    hd_detach(&m.hd);
+    if(hd_path[0]) remove(hd_path);
+    hd_path[0] = '\0';
+}
+/* byte i of the table vector 41h points at, read the way a guest would */
+static u8 hd_table(u8 i) {
+    u32 base = ((u32) mem_read16(&m.mem, 0x41 * 4 + 2) << 4) + mem_read16(&m.mem, 0x41 * 4);
+    return mem_read8(&m.mem, base + i);
+}
+TEST_CASE(post_without_a_hard_disk_reports_none) {
+    fresh();
+    bios_post(&m.bios);
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_HD_COUNT), 0);
+    TEST_ASSERT_EQ_U32(BIOS_ROM_BASE + mem_read16(&m.mem, 0x41 * 4), m.bios.entry_points[BIOS_INT_UNHANDLED]);
+}
+TEST_CASE(post_counts_the_hard_disk) {
+    fresh();
+    insert_hard_disk(65536);                        // 32 MiB
+    bios_post(&m.bios);
+
+    // Expected: one fixed disk, the equipment word has no bit for it
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_HD_COUNT), 1);
+    TEST_ASSERT_EQ_U32(bios_bda_read16(&m.bios, BDA_EQUIPMENT), 0x0021);
+    eject_hard_disk();
+}
+TEST_CASE(post_points_vector_41_at_the_disk_table) {
+    fresh();
+    insert_hard_disk(65536);
+    bios_post(&m.bios);
+    TEST_ASSERT_EQ_U32(mem_read16(&m.mem, 0x41 * 4), BIOS_FIXED_DISK_TABLE);
+    TEST_ASSERT_EQ_U32(mem_read16(&m.mem, 0x41 * 4 + 2), BIOS_ROM_SEGMENT);
+    eject_hard_disk();
+}
+TEST_CASE(post_fills_the_table_with_the_geometry) {
+    fresh();
+    insert_hard_disk(65536);                        // 65 cylinders of 16 heads and 63 sectors
+    bios_post(&m.bios);
+
+    // Expected
+    TEST_ASSERT_EQ_U32(hd_table(0x00) | hd_table(0x01) << 8, 65);       // cylinders
+    TEST_ASSERT_EQ_U32(hd_table(0x02), 16);                             // heads
+    TEST_ASSERT_EQ_U32(hd_table(0x05) | hd_table(0x06) << 8, 0xFFFF);   // no write precompensation
+    TEST_ASSERT_EQ_U32(hd_table(0x08), 0x08);                           // more than 8 heads
+    TEST_ASSERT_EQ_U32(hd_table(0x0C) | hd_table(0x0D) << 8, 65);       // landing zone
+    TEST_ASSERT_EQ_U32(hd_table(0x0E), 63);                             // sectors per track
+    u32 count_wrong = 0;
+    u8 unused[7] = {0x03, 0x04, 0x07, 0x09, 0x0A, 0x0B, 0x0F};
+    for(u8 i=0; i<7; i++)
+        if(hd_table(unused[i]) != 0x00) count_wrong++;
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    eject_hard_disk();
+}
+TEST_CASE(post_table_follows_a_larger_disk) {
+    fresh();
+    insert_hard_disk(4194304);                      // 2 GiB, 520 cylinders of 128 heads
+    bios_post(&m.bios);
+    TEST_ASSERT_EQ_U32(hd_table(0x00) | hd_table(0x01) << 8, 520);
+    TEST_ASSERT_EQ_U32(hd_table(0x02), 128);
+    TEST_ASSERT_EQ_U32(hd_table(0x0E), 63);
+    eject_hard_disk();
+}
+TEST_CASE(post_leaves_the_diskette_table_beside_it) {
+    fresh();
+    insert_hard_disk(65536);
+    bios_post(&m.bios);
+    TEST_ASSERT_EQ_U32(mem_read16(&m.mem, 0x1E * 4), BIOS_DISKETTE_TABLE);
+    TEST_ASSERT_EQ_U32(mem_read8(&m.mem, BIOS_ROM_BASE + BIOS_DISKETTE_TABLE + 8), 0xF6);
+    eject_hard_disk();
 }
 TEST_CASE(post_fills_the_data_area) {
     fresh();
@@ -3701,6 +3781,12 @@ TEST_RUN(init_builds_the_e820_map);
 TEST_RUN(rom_has_reset_jump_and_id_bytes);
 TEST_RUN(rom_stubs_are_entry_points);
 TEST_RUN(post_builds_the_vector_table);
+TEST_RUN(post_without_a_hard_disk_reports_none);
+TEST_RUN(post_counts_the_hard_disk);
+TEST_RUN(post_points_vector_41_at_the_disk_table);
+TEST_RUN(post_fills_the_table_with_the_geometry);
+TEST_RUN(post_table_follows_a_larger_disk);
+TEST_RUN(post_leaves_the_diskette_table_beside_it);
 TEST_RUN(post_fills_the_data_area);
 TEST_RUN(post_programs_the_pic_and_pit);
 TEST_RUN(post_without_a_disk_reports_and_halts);

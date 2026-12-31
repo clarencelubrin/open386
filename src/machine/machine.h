@@ -22,6 +22,7 @@
 #include "dev/speaker.h"
 #include "dev/pci.h"
 #include "dev/ide.h"
+#include "dev/hdimage.h"
 #include "bios/bios.h"
 
 #define MACHINE_MAX_TIMERS      16
@@ -51,17 +52,19 @@ typedef struct machine {
     PhysicalMemory mem;
     IOBus  io;
 
-    PICPair    pic;
+    PICPair     pic;
     PIT8254     pit;
     KBD8042     kbd;
     DMA8237     dma;
     FDC82077    fdc;
     VGA         vga;
-    CMOSRtc    cmos;
+    CMOSRtc     cmos;
     PCSpeaker   speaker;
-    PCIBus     pci;
-    IDEChannel ide;
+    PCIBus      pci;
+    HDImage     hd;
+    IDEChannel  ide;
     BIOS        bios;
+
     u8 post_code;
 
     // timer ids
