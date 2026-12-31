@@ -253,6 +253,7 @@ static void kbd_process(BIOS *bios, CPU *cpu, u8 code) {
     u8 flags1 = bios_bda_read8(bios, BDA_KBD_FLAGS1);   // active states
     u8 flags2 = bios_bda_read8(bios, BDA_KBD_FLAGS2);   // keys held, left side and locks
     u8 flags3 = bios_bda_read8(bios, BDA_KBD_FLAGS3);   // prefixes and keys held, right side
+    bool do_break = false;                              // this code is a Ctrl-Break press
 
     // Pause key
     // Arrives as E1 1D 45 then E1 9D C5, none of it is a key press
@@ -281,11 +282,23 @@ static void kbd_process(BIOS *bios, CPU *cpu, u8 code) {
 
     // Codes that are dropped
     // The keyboard wraps some grey keys in a fake Shift press and release
-    // Print Screen and Ctrl-Break are not keys for the buffer
+    // Print Screen is not a key for the buffer
     if(extended && (make == 0x2A || make == 0x36))
         goto store;
-    if(extended && (make == 0x37 || make == 0x46))
+    if(extended && make == 0x37)
         goto store;
+
+    // Ctrl-Break
+    // Arrives as E0 46, or as a Scroll Lock press while Ctrl is held
+    // The break itself runs after the flags are stored and the interrupt acknowledged
+    if(extended && make == 0x46) {
+        do_break = !released;           // its release is dropped
+        goto store;
+    }
+    if(make == 0x46 && !released && (flags1 & 0x04) != 0) {
+        do_break = true;
+        goto store;
+    }
 
     // Modifier keys, never queued
     // Press sets a bit in BDA flag byte and release clears it
@@ -371,6 +384,23 @@ static void kbd_process(BIOS *bios, CPU *cpu, u8 code) {
 
     // Acknowledge the interrupt
     io_write(&m->io, 0x20, 1, 0x20);        // end-of-interrupt to the master PIC
+    if(!do_break)
+        return;
+
+    // Break
+    // Raise the flag and throw away what was typed so far
+    // The acknowledge is already sent, so a break routine that never returns leaves the keyboard alive
+    u8 flag = bios_bda_read8(bios, BDA_BREAK_FLAG);
+    bios_bda_write8(bios, BDA_BREAK_FLAG, flag | 0x80);
+    bios_bda_write16(bios, BDA_KBD_BUF_HEAD, KBD_BUF_START);
+    bios_bda_write16(bios, BDA_KBD_BUF_TAIL, KBD_BUF_START);
+
+    // A guest that has hooked INT 1Bh is told, the empty word waits until its routine returns
+    if(bios_vector_hooked(bios, BIOS_INT_CTRL_BREAK)) {
+        bios_call_guest(bios, cpu, BIOS_INT_CTRL_BREAK, BIOS_RESUME_IRQ1_BRK);
+        return;
+    }
+    bios_kbd_buffer_push(bios, 0x0000);     // the empty word tells the reader a break happened
 }
 /* IRQ1: fetch a scan code, let a hooked INT 15h AH=4Fh see it, then translate it. */
 void bios_irq1_keyboard(BIOS *bios, CPU *cpu) {
