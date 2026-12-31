@@ -168,6 +168,19 @@ void bios_irq0_timer(BIOS *bios, CPU *cpu) {
         }
     }
 
+    // User tick
+    // A guest that has hooked INT 1Ch gets one call per tick
+    // The acknowledge waits until its routine returns to the resume stub
+    if(bios_vector_hooked(bios, BIOS_INT_USER_TICK)) {
+        bios_call_guest(bios, cpu, BIOS_INT_USER_TICK, BIOS_RESUME_IRQ0);
+        return;
+    }
+
     // Acknowledge the interrupt
+    io_write(&m->io, 0x20, 1, 0x20);                                  // end-of-interrupt to the master PIC
+}
+/* IRQ0 after the INT 1Ch hook has returned, only the acknowledge is left */
+void bios_irq0_resume(BIOS *bios, CPU *cpu) {
+    Machine *m = bios->m;
     io_write(&m->io, 0x20, 1, 0x20);                                  // end-of-interrupt to the master PIC
 }
