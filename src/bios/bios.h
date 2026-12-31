@@ -60,6 +60,7 @@ enum bda_offset {
     BDA_CURSOR_SHAPE    = 0x60,
     BDA_VIDEO_PAGE      = 0x62,
     BDA_CRTC_BASE       = 0x63,
+    BDA_VIDEO_MODE_REG  = 0x65, // copy of the mode control byte, bit 5 is blink
     BDA_TIMER_TICKS     = 0x6C,
     BDA_TIMER_OVERFLOW  = 0x70,
     BDA_BREAK_FLAG      = 0x71,

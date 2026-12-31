@@ -120,6 +120,7 @@ void bios_post(BIOS *bios) {
     bios_bda_write16(bios, BDA_VIDEO_PAGE_OFF, 0);
     bios_bda_write16(bios, BDA_CURSOR_SHAPE, 0x0607);    // start line 6, end line 7
     bios_bda_write8(bios, BDA_VIDEO_PAGE, 0);
+    bios_bda_write8(bios, BDA_VIDEO_MODE_REG, 0x29);     // text, 80 columns, blink on
     bios_bda_write16(bios, BDA_CRTC_BASE, 0x3D4);
     bios_bda_write8(bios, BDA_VIDEO_ROWS, 24);           // rows - 1
     bios_bda_write16(bios, BDA_CHAR_HEIGHT, 16);
