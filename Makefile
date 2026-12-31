@@ -40,7 +40,21 @@ TEST_BINS := $(patsubst tests/unit/%.c,$(BIN_DIR)/tests/%,$(TEST_SRCS))
 ASM_SRCS := $(wildcard tests/asm/*/*.asm)
 ASM_BINS := $(patsubst tests/asm/%.asm,$(BIN_DIR)/asm/%.bin,$(ASM_SRCS))
 
-.PHONY: all test clean tests dirs
+# Web build (Emscripten): `make web` writes a static site to bin/web, serve that folder with any web server.
+# Needs emcc on PATH (`source ~/emsdk/emsdk_env.sh`). It keeps its own objects, the native build is not disturbed.
+EMCC        ?= emcc
+WEB_OPT     ?= -O2
+WEB_DIR     := $(BIN_DIR)/web
+WEB_OBJ_DIR := $(OBJ_DIR)/web
+WEB_OBJS    := $(patsubst src/%.c,$(WEB_OBJ_DIR)/%.o,$(SRCS) src/main.c)
+# Wanted both when compiling and when linking: the SDL2 port, and setjmp/longjmp done by the wasm engine itself
+WEB_FLAGS   := -sUSE_SDL=2 -sSUPPORT_LONGJMP=wasm
+WEB_CFLAGS  := $(CSTD) $(WARN) $(WEB_OPT) -Isrc -D_POSIX_C_SOURCE=200809L -Dopen386_WEB_SUPPORT -Dopen386_WITH_SDL $(WEB_FLAGS)
+# Guest RAM is one large allocation, so the heap must be able to grow. main is started by the page, not on load.
+WEB_LDFLAGS := $(WEB_OPT) $(WEB_FLAGS) -sALLOW_MEMORY_GROWTH -sINVOKE_RUN=0 -sENVIRONMENT=web \
+               -sEXPORTED_RUNTIME_METHODS=callMain,FS,ccall --js-library web/library.js
+
+.PHONY: all test clean tests dirs web
 
 all: $(TARGET) tests
 
@@ -70,10 +84,26 @@ test: tests
 test-asm: $(BIN_DIR)/run_asm $(ASM_BINS)
 > @set -e; for t in $(ASM_BINS); do echo "== $$t"; $(BIN_DIR)/run_asm $$t; done
 
+WEB_PAGE    := index.html style.css app.js      # copied as they are, next to the emulator
+
+web: $(WEB_DIR)/open386.js $(addprefix $(WEB_DIR)/,$(WEB_PAGE))
+
+$(WEB_OBJ_DIR)/%.o: src/%.c
+> @mkdir -p $(dir $@)
+> $(EMCC) $(WEB_CFLAGS) -MMD -MP -c -o $@ $<
+
+$(WEB_DIR)/open386.js: $(WEB_OBJS) web/library.js
+> @mkdir -p $(dir $@)
+> $(EMCC) $(WEB_LDFLAGS) -o $@ $(WEB_OBJS)
+
+$(addprefix $(WEB_DIR)/,$(WEB_PAGE)): $(WEB_DIR)/%: web/%
+> @mkdir -p $(dir $@)
+> cp $< $@
+
 dirs:
 > @mkdir -p $(BIN_DIR) $(OBJ_DIR)
 
 clean:
 > rm -rf $(BIN_DIR) $(OBJ_DIR)
 
--include $(LIB_OBJS:.o=.d) $(MAIN_OBJ:.o=.d)
+-include $(LIB_OBJS:.o=.d) $(MAIN_OBJ:.o=.d) $(WEB_OBJS:.o=.d)

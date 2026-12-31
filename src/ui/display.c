@@ -81,6 +81,18 @@ void display_destroy(Display *d) {
     d->ops->shutdown(d);
     memset(d, 0, sizeof(*d));
 }
+/* Show the current VGA frame now, whatever the time since the last one. */
+void display_present(Display *d, const VGA *vga) {
+    if(!d || !d->ops || !vga) return;
+    d->last_render_ns = host_now_ns();
+
+    // Text modes and graphics modes have their own entry in the ops table
+    // A terminal front end can only do the first, a window can do both
+    if(vga->mode == VGA_MODE_TEXT)
+        d->ops->render_text(d, vga);
+    else
+        d->ops->render_graphics(d, vga);
+}
 /* Show the current VGA frame, at most 60 times per host second. */
 void display_render(Display *d, const VGA *vga) {
     if(!d || !d->ops || !vga) return;
@@ -90,14 +102,7 @@ void display_render(Display *d, const VGA *vga) {
     u64 now = host_now_ns();
     if(d->last_render_ns != 0 && now - d->last_render_ns < DISPLAY_FRAME_NS)
         return;
-    d->last_render_ns = now;
-
-    // Text modes and graphics modes have their own entry in the ops table
-    // A terminal front end can only do the first, a window can do both
-    if(vga->mode == VGA_MODE_TEXT)
-        d->ops->render_text(d, vga);
-    else
-        d->ops->render_graphics(d, vga);
+    display_present(d, vga);
 }
 /* Feed host input to the keyboard controller. False when the user asked to quit. */
 bool display_poll(Display *d, KBD8042 *kbd) {

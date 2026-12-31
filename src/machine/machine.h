@@ -81,6 +81,7 @@ typedef struct machine {
     u32  core_hz;
     MachineTimer timers[MACHINE_MAX_TIMERS];
     u64  next_ui_poll;
+    u64  executed;              // instructions run since the machine was started, for -max-insn
     bool running;
     bool reset_requested;
     bool shutdown_requested;
@@ -98,6 +99,11 @@ int machine_create(Machine *m, const Config *cfg);
 void machine_destroy(Machine *m);
 void machine_reset(Machine *m);                  /* power-on: CPU reset + devices + BIOS POST */
 int machine_run(Machine *m);                    /* until shutdown; returns exit code */
+/* For a host that owns the loop and calls back once per frame (a browser), instead of machine_run. */
+void machine_start(Machine *m);                     /* once, before the first frame */
+void machine_frame_begin(Machine *m);               /* host input since the last frame */
+bool machine_run_cycles(Machine *m, u64 cycles);    /* guest time only; false once stopped */
+void machine_frame_end(Machine *m);                 /* draw the frame */
 u32 machine_step(Machine *m);                   /* one CPU step + device ticks */
 void machine_request_reset(void *ctx);
 void machine_request_shutdown(void *ctx);
