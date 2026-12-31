@@ -196,6 +196,12 @@ static u32 fixed_transfer(BIOS *bios, CPU *cpu, u8 op) {
             u32 addr = cpu->seg[SEG_ES].base + ((bx + done * 512) & 0xFFFF);
             int code = HD_OK;
 
+            // The device reaches the whole file, a CHS address ends with the last cylinder
+            if(lba + done >= hd->total_sectors) {
+                status = fixed_status(HD_BAD_ADDRESS);
+                break;
+            }
+
             switch(op) {
                 // Read disk sector
                 case 0x02: {
@@ -212,7 +218,7 @@ static u32 fixed_transfer(BIOS *bios, CPU *cpu, u8 op) {
                 }
                 // Verify disk sector
                 case 0x04: {
-                    code = lba + done < hd->total_sectors ? HD_OK : HD_BAD_ADDRESS;
+                    // nothing moves
                     break;
                 }
             }
@@ -226,6 +232,110 @@ static u32 fixed_transfer(BIOS *bios, CPU *cpu, u8 op) {
     }
     cpu_set_reg(cpu, REG_AL, SIZE_BYTE, done);   // sectors actually transferred
     return status;
+}
+/* One field of the disk address packet or result buffer at DS and SI, the offset wraps inside the segment */
+static u16 packet_read16(CPU *cpu, u16 field) {
+    u16 si = cpu_get_reg(cpu, REG_ESI, SIZE_WORD);
+    u32 base = cpu->seg[SEG_DS].base;
+    return mem_read8(cpu->mem, base + ((si + field) & 0xFFFF)) |
+           (mem_read8(cpu->mem, base + ((si + field + 1) & 0xFFFF)) << 8);
+}
+static void packet_write16(CPU *cpu, u16 field, u16 value) {
+    u16 si = cpu_get_reg(cpu, REG_ESI, SIZE_WORD);
+    u32 base = cpu->seg[SEG_DS].base;
+    mem_write8(cpu->mem, base + ((si + field) & 0xFFFF), value & 0xFF);
+    mem_write8(cpu->mem, base + ((si + field + 1) & 0xFFFF), value >> 8);
+}
+static void packet_write32(CPU *cpu, u16 field, u32 value) {
+    packet_write16(cpu, field, value & 0xFFFF);
+    packet_write16(cpu, field + 2, value >> 16);
+}
+/* Extended read, write, verify and seek, the address is the LBA of the packet at DS and SI */
+static u32 fixed_packet_transfer(BIOS *bios, CPU *cpu, u8 op) {
+    Machine *m = bios->m;
+    HDImage *hd = &m->hd;
+
+    // Disk address packet
+    u8  size     = packet_read16(cpu, 0x00) & 0xFF;     // 10h or more
+    u16 count    = packet_read16(cpu, 0x02);            // sectors to move
+    u16 offset   = packet_read16(cpu, 0x04);            // buffer
+    u16 segment  = packet_read16(cpu, 0x06);
+    u32 lba      = packet_read16(cpu, 0x08) | ((u32) packet_read16(cpu, 0x0A) << 16);
+    u32 lba_high = packet_read16(cpu, 0x0C) | ((u32) packet_read16(cpu, 0x0E) << 16);
+
+    if(size < 0x10) return 0x01;        // not a packet, nothing is written back
+
+    u32 status = 0x00;
+    u16 done = 0;
+
+    // Seek moves no data, only the address is checked
+    if(op == 0x47) {
+        if(lba_high != 0)                  return 0x01;
+        if(lba >= hd->image_sectors)       return 0x04;
+        return 0x00;
+    }
+
+    if(count == 0 || count > 127 || lba_high != 0)
+        status = 0x01;
+    else if(offset + count * 512 > 0x10000)
+        status = 0x09;      // would run past the segment end
+    else {
+        // One sector at a time until the desired count is done
+        while(done < count) {
+            u8 buffer[512];
+            u32 addr = ((u32) segment << 4) + offset + done * 512;
+            int code = HD_OK;
+
+            switch(op) {
+                // Extended read
+                case 0x42: {
+                    code = hd_read_sectors(hd, lba + done, 1, buffer);
+                    if(code == HD_OK)
+                        mem_write_block(&m->mem, addr, buffer, 512);
+                    break;
+                }
+                // Extended write
+                case 0x43: {
+                    mem_read_block(&m->mem, addr, buffer, 512);
+                    code = hd_write_sectors(hd, lba + done, 1, buffer);
+                    break;
+                }
+                // Extended verify
+                case 0x44: {
+                    code = (u64) lba + done < hd->image_sectors ? HD_OK : HD_BAD_ADDRESS;
+                    break;
+                }
+            }
+            // Stop at the first sector that fails
+            if(code != HD_OK) {
+                status = fixed_status(code);
+                break;
+            }
+            done++;
+        }
+    }
+    packet_write16(cpu, 0x02, done);    // the packet reports the sectors actually transferred
+    return status;
+}
+/* Extended drive parameters, written to the buffer at DS and SI */
+static u32 fixed_parameters(BIOS *bios, CPU *cpu) {
+    HDImage *hd = &bios->m->hd;
+
+    if(packet_read16(cpu, 0x00) < 0x1A) return 0x01;    // no room for the answer
+
+    // The CHS numbers describe the disk only while they reach all of it but a ragged tail
+    u32 per_cylinder = (u32) hd->heads * hd->sectors;
+    bool chs_valid = hd->image_sectors - hd->total_sectors < per_cylinder;
+
+    packet_write16(cpu, 0x00, 0x1A);                    // bytes written
+    packet_write16(cpu, 0x02, chs_valid ? 0x0002 : 0x0000);
+    packet_write32(cpu, 0x04, hd->cylinders);
+    packet_write32(cpu, 0x08, hd->heads);
+    packet_write32(cpu, 0x0C, hd->sectors);
+    packet_write32(cpu, 0x10, hd->image_sectors & 0xFFFFFFFF);
+    packet_write32(cpu, 0x14, hd->image_sectors >> 32);
+    packet_write16(cpu, 0x18, HD_SECTOR_SIZE);
+    return 0x00;
 }
 /* INT 13h for drive 80h and up, the hard disk image */
 static void disk_fixed(BIOS *bios, CPU *cpu) {
@@ -284,8 +394,27 @@ static void disk_fixed(BIOS *bios, CPU *cpu) {
                     status = 0x04;
                 break;
             }
-            case 0x41:      // no extensions for now... :)
-                status = 0x01;  
+            // Extensions installation check
+            case 0x41: {
+                if(!bios->int13_extensions || cpu_get_reg(cpu, REG_EBX, SIZE_WORD) != 0x55AA) {
+                    status = 0x01;  // the caller falls back to CHS
+                    break;
+                }
+                // AH represents the version, not the status
+                bios_bda_write8(bios, BDA_HD_STATUS, 0x00);
+                cpu_set_reg(cpu, REG_AH, SIZE_BYTE, 0x01);          // version 1.x
+                cpu_set_reg(cpu, REG_EBX, SIZE_WORD, 0xAA55);       // the signature, swapped
+                cpu_set_reg(cpu, REG_ECX, SIZE_WORD, 0x0001);       // extended disk access, 42h to 44h, 47h and 48h
+                bios_set_carry(cpu, false);
+                return;
+            }
+            // Extended read, write, verify and seek
+            case 0x42: case 0x43: case 0x44: case 0x47:
+                status = bios->int13_extensions ? fixed_packet_transfer(bios, cpu, ah) : 0x01;
+                break;
+            // Extended drive parameters
+            case 0x48:
+                status = bios->int13_extensions ? fixed_parameters(bios, cpu) : 0x01;
                 break;
             default:
                 LOG(LOG_WARN, LOGC_BIOS, "INT 13h: unsupported fixed disk function %02Xh", ah);
