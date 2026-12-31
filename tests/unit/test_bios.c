@@ -19,6 +19,7 @@
 #define RAM_BYTES   (32u << 20)                 // 32 MiB: 15 MiB below 16 MiB + 16 MiB above it
 #define EXT_KB      ((RAM_BYTES >> 10) - 1024)  // 31744 KiB above 1 MiB
 #define SIZE_144M   1474560u
+#define SIZE_720K   737280u
 #define TEXT_BASE   0xB8000u
 #define BLANK       0x0720                      // space, grey on black
 
@@ -3378,6 +3379,320 @@ TEST_CASE(int13_04_reports_errors) {
     TEST_ASSERT_EQ_U32(get8(REG_AL), 1);
     eject_disk();
 }
+/* the address fields of a whole track at 1000h 0200h, sectors 1 to count in order */
+static void address_fields(u8 cyl, u8 head, u8 count) {
+    for(u8 i=0; i<count; i++) {
+        mem_write8(&m.mem, 0x10200 + i * 4 + 0, cyl);
+        mem_write8(&m.mem, 0x10200 + i * 4 + 1, head);
+        mem_write8(&m.mem, 0x10200 + i * 4 + 2, i + 1);     // sector number
+        mem_write8(&m.mem, 0x10200 + i * 4 + 3, 0x02);      // 512 bytes
+    }
+}
+/* INT 13h AH=05h: format cyl, head of drive A from the count address fields at 1000h 0200h */
+static bool format_call(u8 cyl, u8 head, u8 count) {
+    segment_load_real_mode(&m.cpu, SEG_ES, 0x1000);
+    set16(REG_EBX, 0x0200);
+    set8(REG_AH, 0x05);
+    set8(REG_AL, count);
+    set8(REG_CH, cyl);
+    set8(REG_DH, head);
+    set8(REG_DL, 0x00);
+    return call(BIOS_INT_DISK);
+}
+/* how many of the count sectors from lba do not hold value in every byte */
+static u32 sectors_without(u32 lba, u8 count, u8 value) {
+    u32 n = 0;
+    for(u8 i=0; i<count; i++)
+        if(!image_holds(lba + i, value)) n++;
+    return n;
+}
+/* how many of the count sectors from lba no longer hold what insert_disk wrote */
+static u32 sectors_changed(u32 lba, u8 count) {
+    u32 n = 0;
+    for(u8 i=0; i<count; i++)
+        if(!image_untouched(lba + i)) n++;
+    return n;
+}
+TEST_CASE(int13_05_fills_the_track_with_the_fill_byte) {
+    // Initial values
+    fresh_ready();
+    insert_disk(SIZE_144M, false);
+    address_fields(3, 1, 18);
+    set_flag(EFLAGS_CF, true);
+
+    TEST_ASSERT(format_call(3, 1, 18));             // cylinder 3 head 1 starts at LBA 126
+
+    // Expected
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x00);
+    TEST_ASSERT_EQ_U32(get8(REG_AL), 18);           // AL is left as the caller set it
+    TEST_ASSERT_EQ_U32(sectors_without(126, 18, 0xF6), 0);
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_FLOPPY_STATUS), 0x00);
+    TEST_ASSERT(at_caller());
+    eject_disk();
+}
+TEST_CASE(int13_05_leaves_the_other_tracks) {
+    fresh_ready();
+    insert_disk(SIZE_144M, false);
+    address_fields(3, 1, 18);
+    format_call(3, 1, 18);
+
+    // Expected: the tracks before and after are as they were
+    TEST_ASSERT_EQ_U32(sectors_changed(108, 18), 0);
+    TEST_ASSERT_EQ_U32(sectors_changed(144, 18), 0);
+    eject_disk();
+}
+TEST_CASE(int13_05_reads_the_fill_byte_through_vector_1e) {
+    // Initial values
+    fresh_ready();
+    insert_disk(SIZE_144M, false);
+    mem_write8(&m.mem, 0x0620 + 8, 0xE5);           // a table of the guest at 0000h 0620h
+    mem_write16(&m.mem, 0x1E * 4, 0x0620);
+    mem_write16(&m.mem, 0x1E * 4 + 2, 0x0000);
+    address_fields(0, 0, 18);
+
+    format_call(0, 0, 18);
+
+    // Expected
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(sectors_without(0, 18, 0xE5), 0);
+    eject_disk();
+}
+TEST_CASE(int13_05_accepts_the_fields_in_any_order) {
+    fresh_ready();
+    insert_disk(SIZE_144M, false);
+    address_fields(0, 1, 18);
+    for(u8 i=0; i<18; i++)
+        mem_write8(&m.mem, 0x10200 + i * 4 + 2, 18 - i);    // sectors 18 down to 1
+    format_call(0, 1, 18);
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(sectors_without(18, 18, 0xF6), 0);
+    eject_disk();
+}
+TEST_CASE(int13_05_rejects_a_field_off_the_track) {
+    // Initial values
+    fresh_ready();
+    insert_disk(SIZE_144M, false);
+    u8 bad[5][2] = {{0, 4}, {1, 0}, {2, 0}, {2, 19}, {3, 0x03}};   // byte of the field, value
+
+    u32 count_wrong = 0;
+    for(u8 i=0; i<5; i++) {
+        address_fields(3, 1, 18);
+        mem_write8(&m.mem, 0x10200 + 17 * 4 + bad[i][0], bad[i][1]);    // spoil the last field
+        format_call(3, 1, 18);
+        if(!flag(EFLAGS_CF) || get8(REG_AH) != 0x04)
+            count_wrong++;
+    }
+
+    // Expected: the fields are all checked before anything is written
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    TEST_ASSERT_EQ_U32(sectors_changed(126, 18), 0);
+    eject_disk();
+}
+TEST_CASE(int13_05_wants_the_whole_track) {
+    fresh_ready();
+    insert_disk(SIZE_144M, false);
+    address_fields(3, 1, 19);
+
+    format_call(3, 1, 9);                           // half a track
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x04);
+    format_call(3, 1, 19);                          // one sector too many
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x04);
+    format_call(3, 1, 0);                           // no fields at all
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x01);
+    TEST_ASSERT_EQ_U32(sectors_changed(126, 18), 0);
+    eject_disk();
+}
+TEST_CASE(int13_05_reports_errors) {
+    // Initial values
+    fresh_ready();
+    address_fields(0, 0, 18);
+
+    format_call(0, 0, 18);                          // no disk in the drive
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x80);
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_FLOPPY_STATUS), 0x80);
+
+    insert_disk(SIZE_144M, false);
+    address_fields(80, 0, 18);
+    format_call(80, 0, 18);                         // cylinder past the last
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x04);
+    address_fields(0, 2, 18);
+    format_call(0, 2, 18);                          // no third head
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x04);
+
+    // the buffer is four bytes a sector, 72 bytes from FFC0h run past the segment
+    set8(REG_AH, 0x05);
+    set8(REG_AL, 18);
+    set8(REG_CH, 0);
+    set8(REG_DH, 0);
+    set8(REG_DL, 0x00);
+    set16(REG_EBX, 0xFFC0);
+    call(BIOS_INT_DISK);
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x09);
+
+    // a hard disk is not formatted here
+    address_fields(0, 0, 18);
+    set16(REG_EBX, 0x0200);
+    set8(REG_AH, 0x05);
+    set8(REG_DL, 0x80);
+    call(BIOS_INT_DISK);
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x01);
+    TEST_ASSERT_EQ_U32(sectors_changed(1, 35), 0);  // sector 0 carries the boot signature bytes
+    eject_disk();
+}
+TEST_CASE(int13_05_refuses_a_protected_disk) {
+    // Initial values
+    fresh_ready();
+    insert_disk(SIZE_144M, false);
+    protect_disk();
+    address_fields(0, 1, 18);
+
+    TEST_ASSERT(format_call(0, 1, 18));             // cylinder 0 head 1 starts at LBA 18
+
+    // Expected
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x03);         // write protected
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_FLOPPY_STATUS), 0x03);
+    TEST_ASSERT_EQ_U32(sectors_changed(18, 18), 0);
+    TEST_ASSERT(at_caller());
+    eject_disk();
+}
+TEST_CASE(int13_05_formats_a_720k_track) {
+    fresh_ready();
+    insert_disk(SIZE_720K, false);
+    address_fields(1, 0, 9);
+    format_call(1, 0, 9);                           // cylinder 1 head 0 starts at LBA 18
+
+    // Expected: nine sectors, and the track after is as it was
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(sectors_without(18, 9, 0xF6), 0);
+    TEST_ASSERT_EQ_U32(sectors_changed(27, 9), 0);
+    address_fields(1, 0, 18);
+    format_call(1, 0, 18);                          // not an 18 sector disk
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x04);
+    eject_disk();
+}
+TEST_CASE(int13_17_accepts_a_720k_disk_in_a_144m_drive) {
+    // Initial values
+    fresh_ready();
+    set_flag(EFLAGS_CF, true);
+    set8(REG_AL, 0x04);
+    TEST_ASSERT(disk_call(0x17, 0x00));
+
+    // Expected
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x00);
+
+    // the other codes belong to 5.25 inch drives
+    u8 others[5] = {0x00, 0x01, 0x02, 0x03, 0x05};
+    u32 count_wrong = 0;
+    for(u8 i=0; i<5; i++) {
+        set8(REG_AL, others[i]);
+        disk_call(0x17, 0x00);
+        if(!flag(EFLAGS_CF) || get8(REG_AH) != 0x01)
+            count_wrong++;
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    TEST_ASSERT(at_caller());
+}
+TEST_CASE(int13_17_follows_the_cmos_drive_type) {
+    fresh_ready();
+    cmos_set_floppy_types(&m.cmos, 2, 0);           // drive A is 1.2 MB
+    set8(REG_AL, 0x02);
+    disk_call(0x17, 0x00);                          // 360K disk
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x00);
+    set8(REG_AL, 0x03);
+    disk_call(0x17, 0x00);                          // 1.2M disk
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x00);
+    set8(REG_AL, 0x04);
+    disk_call(0x17, 0x00);                          // no 3.5 inch disk fits
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x01);
+}
+TEST_CASE(int13_17_fails_for_a_drive_that_is_not_fitted) {
+    fresh_ready();
+    set8(REG_AL, 0x04);
+    disk_call(0x17, 0x01);                          // no drive B
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x01);
+    set8(REG_AL, 0x04);
+    disk_call(0x17, 0x80);                          // no hard disk
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x01);
+}
+TEST_CASE(int13_18_accepts_the_geometry_of_the_image) {
+    // Initial values
+    fresh_ready();
+    insert_disk(SIZE_144M, false);
+    segment_load_real_mode(&m.cpu, SEG_ES, 0x1234);
+    set16(REG_EDI, 0x5678);
+    set_flag(EFLAGS_CF, true);
+    set8(REG_CH, 79);
+    set8(REG_CL, 18);
+    TEST_ASSERT(disk_call(0x18, 0x00));
+
+    // Expected: ES and DI point at the parameter table in the ROM
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x00);
+    TEST_ASSERT_EQ_U32(m.cpu.seg[SEG_ES].base, (u32) BIOS_ROM_SEGMENT << 4);
+    TEST_ASSERT_EQ_U32(get16(REG_EDI), BIOS_DISKETTE_TABLE);
+    TEST_ASSERT(at_caller());
+    eject_disk();
+}
+TEST_CASE(int13_18_refuses_another_geometry) {
+    // Initial values
+    fresh_ready();
+    insert_disk(SIZE_144M, false);
+    segment_load_real_mode(&m.cpu, SEG_ES, 0x1234);
+    set16(REG_EDI, 0x5678);
+    u8 other[5][2] = {{79, 9}, {39, 9}, {79, 15}, {79, 36}, {79, 0x40 | 18}};  // CH, CL, the last is cylinder 335
+
+    u32 count_wrong = 0;
+    for(u8 i=0; i<5; i++) {
+        set8(REG_CH, other[i][0]);
+        set8(REG_CL, other[i][1]);
+        disk_call(0x18, 0x00);
+        if(!flag(EFLAGS_CF) || get8(REG_AH) != 0x0C)
+            count_wrong++;
+    }
+
+    // Expected: ES and DI are only an answer on success
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    TEST_ASSERT_EQ_U32(m.cpu.seg[SEG_ES].base, 0x12340);
+    TEST_ASSERT_EQ_U32(get16(REG_EDI), 0x5678);
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_FLOPPY_STATUS), 0x0C);
+    eject_disk();
+}
+TEST_CASE(int13_18_follows_a_720k_image) {
+    fresh_ready();
+    insert_disk(SIZE_720K, false);
+    set8(REG_CH, 79);
+    set8(REG_CL, 9);
+    disk_call(0x18, 0x00);
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x00);
+    set8(REG_CH, 79);
+    set8(REG_CL, 18);
+    disk_call(0x18, 0x00);                          // the drive could, this disk can not
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x0C);
+    eject_disk();
+}
+TEST_CASE(int13_18_needs_a_disk_and_a_drive) {
+    fresh_ready();
+    set8(REG_CH, 79);
+    set8(REG_CL, 18);
+    disk_call(0x18, 0x00);                          // drive A is empty
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x80);
+    set8(REG_CH, 79);
+    set8(REG_CL, 18);
+    disk_call(0x18, 0x01);                          // no drive B
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x01);
+}
 
 TEST_MAIN_BEGIN("bios")
 TEST_RUN(init_leaves_the_rest_of_the_machine_alone);
@@ -3554,5 +3869,21 @@ TEST_RUN(int13_03_refuses_a_protected_disk);
 TEST_RUN(int13_03_reports_errors);
 TEST_RUN(int13_04_verifies_without_moving_data);
 TEST_RUN(int13_04_reports_errors);
+TEST_RUN(int13_05_fills_the_track_with_the_fill_byte);
+TEST_RUN(int13_05_leaves_the_other_tracks);
+TEST_RUN(int13_05_reads_the_fill_byte_through_vector_1e);
+TEST_RUN(int13_05_accepts_the_fields_in_any_order);
+TEST_RUN(int13_05_rejects_a_field_off_the_track);
+TEST_RUN(int13_05_wants_the_whole_track);
+TEST_RUN(int13_05_reports_errors);
+TEST_RUN(int13_05_refuses_a_protected_disk);
+TEST_RUN(int13_05_formats_a_720k_track);
+TEST_RUN(int13_17_accepts_a_720k_disk_in_a_144m_drive);
+TEST_RUN(int13_17_follows_the_cmos_drive_type);
+TEST_RUN(int13_17_fails_for_a_drive_that_is_not_fitted);
+TEST_RUN(int13_18_accepts_the_geometry_of_the_image);
+TEST_RUN(int13_18_refuses_another_geometry);
+TEST_RUN(int13_18_follows_a_720k_image);
+TEST_RUN(int13_18_needs_a_disk_and_a_drive);
 if(m.mem.ram) mem_destroy(&m.mem);
 TEST_MAIN_END()
