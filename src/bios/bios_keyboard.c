@@ -6,6 +6,7 @@
  */
 #include "bios/bios.h"
 #include "machine/machine.h"
+#include "cpu/memaccess.h"
 
 // One row per make code 00h to 58h, a whole key word for each modifier state
 // High byte is the scan code the program sees, low byte is the ASCII
@@ -242,14 +243,10 @@ static u8 kbd_hold(u8 flags, u8 bit, bool released) {
     if(released) return flags & ~bit;
     else         return flags | bit;
 }
-/* IRQ1: turn a scan code from the keyboard controller into a buffered key. */
-void bios_irq1_keyboard(BIOS *bios, CPU *cpu) {
+/* Turn one scan code into a buffered key or a flag change, then acknowledge IRQ1 */
+static void kbd_process(BIOS *bios, CPU *cpu, u8 code) {
     Machine *m = bios->m;
 
-    // Fetch the byte
-    // Read port 60h takes the scan code out of the keyboard controller
-    // also raise the next IRQ1 line
-    u8 code = io_read(&m->io, 0x60, 1);
     bool released = (code & 0x80) != 0;
     // Bit 7 indicate if pressed or released, low bit 7 identifies the keys
     u8 make = code & 0x7F;
@@ -374,4 +371,47 @@ void bios_irq1_keyboard(BIOS *bios, CPU *cpu) {
 
     // Acknowledge the interrupt
     io_write(&m->io, 0x20, 1, 0x20);        // end-of-interrupt to the master PIC
+}
+/* IRQ1: fetch a scan code, let a hooked INT 15h AH=4Fh see it, then translate it. */
+void bios_irq1_keyboard(BIOS *bios, CPU *cpu) {
+    Machine *m = bios->m;
+
+    // Fetch the byte
+    // Read port 60h takes the scan code out of the keyboard controller
+    // also raise the next IRQ1 line
+    u8 code = io_read(&m->io, 0x60, 1);
+
+    // Nobody hooked INT 15h, the answer would be to process the key
+    if(!bios_vector_hooked(bios, BIOS_INT_SYSTEM)) {
+        kbd_process(bios, cpu, code);
+        return;
+    }
+
+    // Ask the hook
+    // The interrupted program's AX is kept on its own stack while AX carries the question
+    u16 ax = cpu_get_reg(cpu, REG_EAX, SIZE_WORD);
+    cpu_push(cpu, ax, SIZE_WORD);
+    cpu_set_reg(cpu, REG_AH, SIZE_BYTE, 0x4F);
+    cpu_set_reg(cpu, REG_AL, SIZE_BYTE, code);
+    cpu_set_eflags(cpu, EFLAGS_CF, EFLAGS_CF);      // a hook that only returns means process the key
+    bios_call_guest(bios, cpu, BIOS_INT_SYSTEM, BIOS_RESUME_IRQ1_KEY);
+}
+/* IRQ1 after the INT 15h AH=4Fh hook has returned, AL is the scan code and CF the answer */
+void bios_irq1_key_resume(BIOS *bios, CPU *cpu) {
+    Machine *m = bios->m;
+    u8 code = cpu_get_reg(cpu, REG_AL, SIZE_BYTE);          // the hook may have changed it
+    bool keep = (cpu_get_eflags(cpu) & EFLAGS_CF) != 0;
+
+    // Give the interrupted program its AX back before anything else can nest
+    u16 ax = cpu_pop(cpu, SIZE_WORD);
+    cpu_set_reg(cpu, REG_EAX, SIZE_WORD, ax);
+
+    if(keep)
+        kbd_process(bios, cpu, code);
+    else
+        io_write(&m->io, 0x20, 1, 0x20);    // swallowed, only the end-of-interrupt is left
+}
+/* IRQ1 after the INT 1Bh hook has returned, the empty word tells the reader a break happened */
+void bios_irq1_break_resume(BIOS *bios, CPU *cpu) {
+    bios_kbd_buffer_push(bios, 0x0000);
 }
