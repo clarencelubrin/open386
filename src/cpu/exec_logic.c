@@ -255,38 +255,46 @@ void op_not(CPU *cpu, X86Insn *insn) {
 void op_test(CPU *cpu, X86Insn *insn) {
     logic_calculate(cpu, insn, OPL_AND, false, true);
 }
+enum calc_bt_action {
+    BT_ACTION_NONE,
+    BT_ACTION_SET,
+    BT_ACTION_RESET,
+    BT_ACTION_COMPLEMENT
+};
+static void calc_bt(CPU *cpu, X86Insn *insn, u8 action) {
+    u32 base = exec_read_operand(cpu, insn, &insn->ops[0]);
+    u32 offset = exec_read_operand(cpu, insn, &insn->ops[1]);
+
+    // Select the bit
+    offset = offset % (insn->opsize * 8);
+    u32 mask = 1 << offset;
+
+    // CF is the old value of the bit, for all four
+    flags_set(cpu, EFLAGS_CF, (base & mask) != 0);
+
+    // Write back
+    switch(action) {
+        case BT_ACTION_NONE:        break;
+        case BT_ACTION_SET:         exec_write_operand(cpu, insn, &insn->ops[0], base | mask);  break;
+        case BT_ACTION_RESET:       exec_write_operand(cpu, insn, &insn->ops[0], base & ~mask); break;
+        case BT_ACTION_COMPLEMENT:  exec_write_operand(cpu, insn, &insn->ops[0], base ^ mask);  break;
+    }
+}
 /* Bit test saves the value of the bit indicated by base and bit offset to carry flag */
 void op_bt(CPU *cpu, X86Insn *insn) {
-    // a is the base while b is the bit offset
-    u32 a = exec_read_operand(cpu, insn, &insn->ops[0]);
-    u32 b = exec_read_operand(cpu, insn, &insn->ops[1]);
-    // set the carry flag based on the result of the comparison
-    bool r = a & (1u << b);
-    flags_set(cpu, EFLAGS_CF, r); 
+    calc_bt(cpu, insn, BT_ACTION_NONE);
 }
 /* Bit test and reset. Stores bit test to CF then store 0 in the bit */
 void op_bts(CPU *cpu, X86Insn *insn) {
-    op_bt(cpu, insn);
-    // Store 0 in the BIT(src1, src2);
-    // a is the base while b is the bit offset
-    u32 a = exec_read_operand(cpu, insn, &insn->ops[0]);
-    u32 b = exec_read_operand(cpu, insn, &insn->ops[1]);
-    exec_write_operand(cpu, insn, &insn->ops[0], a & ~(1u << b));
+    calc_bt(cpu, insn, BT_ACTION_SET);
 }
 /* Bit test and set. Stores bit test to CF then store 1 in the bit */
 void op_btr(CPU *cpu, X86Insn *insn) {
-    op_bt(cpu, insn);
-    // Store 1 in the BIT(src1, src2);
-    // a is the base while b is the bit offset
-    u32 a = exec_read_operand(cpu, insn, &insn->ops[0]);
-    u32 b = exec_read_operand(cpu, insn, &insn->ops[1]);
-    exec_write_operand(cpu, insn, &insn->ops[0], a | (1u << b));
+    calc_bt(cpu, insn, BT_ACTION_RESET);
 }
 /* Bit test and complement. It saves the value indicated by base and bit offset into carry flag then complements the bit*/
 void op_btc(CPU *cpu, X86Insn *insn) {
-    op_bt(cpu, insn);
-    bool cf = flags_get(cpu, EFLAGS_CF);
-    flags_set(cpu, EFLAGS_CF, !cf);
+    calc_bt(cpu, insn, BT_ACTION_COMPLEMENT);
 }
 /* Bit scan forward */
 void op_bsf(CPU *cpu, X86Insn *insn) {
