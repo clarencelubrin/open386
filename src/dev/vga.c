@@ -394,13 +394,14 @@ static u32 crtc_address(const VGA *vga, const VGAGeometry *g, u32 ma, u8 row_sca
     u32 a = 0;  // converted address
     switch(g->addr) {
         case ADDR_BYTE:  a = ma; break;
-        case ADDR_WORD:
+        case ADDR_WORD: {
             // AW=0, CGA mode and wrap at 16 KiB
             // AW=1, VGA mode and use all 64 KiB
             bool mode = vga->crtc[VGA_CRTC_MODE_CTRL] & 0x20;
             a = (ma << 1) |                       // each step skips 2 bytes
                 ((ma >> (mode ? 15 : 13)) & 1);   // wrap if in CGA mode
             break;
+        }
         case ADDR_DWORD: 
             a = (ma << 2) |         // each step skips 4 bytes
                 ((ma >> 14) & 3);
