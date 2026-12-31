@@ -260,6 +260,133 @@ TEST_CASE(a_failed_attach_leaves_no_disk) {
     remove(first);
     path[0] = '\0';
 }
+/* a sector whose bytes depend on seed and their offset, so a misplaced sector shows */
+static void fill_sector(u8 *sector, u8 seed) {
+    for(u32 i=0; i<512; i++)
+        sector[i] = (u8) (seed + i);
+}
+/* true if sector lba of the host file holds the bytes fill_sector makes from seed */
+static bool file_holds(u32 lba, u8 seed) {
+    u8 sector[512], want[512];
+    fill_sector(want, seed);
+    FILE *f = fopen(path, "rb");
+    fseek(f, (long) lba * 512, SEEK_SET);
+    size_t n = fread(sector, 1, 512, f);
+    fclose(f);
+    return n == 512 && memcmp(sector, want, 512) == 0;
+}
+TEST_CASE(read_returns_the_sector_at_the_lba) {
+    // Initial values
+    make_image(65536);
+    u8 sector[512], got[512];
+    fill_sector(sector, 0x40);
+    poke_image(5 * 512, sector, 512);
+    hd_attach(&hd, path);
+
+    // Expected
+    TEST_ASSERT_EQ_U32(hd_read_sectors(&hd, 5, 1, got), HD_OK);
+    TEST_ASSERT(memcmp(got, sector, 512) == 0);
+    TEST_ASSERT_EQ_U32(hd_read_sectors(&hd, 4, 1, got), HD_OK);
+    TEST_ASSERT_EQ_U32(got[0] | got[511], 0x00);    // the sector before is still zeroes
+    remove_image();
+}
+TEST_CASE(read_moves_a_run_of_sectors) {
+    make_image(65536);
+    u8 sector[512], got[3 * 512];
+    for(u8 i=0; i<3; i++) {
+        fill_sector(sector, 0x10 * (i + 1));
+        poke_image((100 + i) * 512, sector, 512);
+    }
+    hd_attach(&hd, path);
+    TEST_ASSERT_EQ_U32(hd_read_sectors(&hd, 100, 3, got), HD_OK);
+    TEST_ASSERT_EQ_U32(got[0], 0x10);
+    TEST_ASSERT_EQ_U32(got[512], 0x20);
+    TEST_ASSERT_EQ_U32(got[1024], 0x30);
+    remove_image();
+}
+TEST_CASE(write_reaches_the_host_file) {
+    make_image(65536);
+    hd_attach(&hd, path);
+    u8 sector[512];
+    fill_sector(sector, 0x77);
+    TEST_ASSERT_EQ_U32(hd_write_sectors(&hd, 9, 1, sector), HD_OK);
+
+    // Expected: flushed, so another reader of the file sees it already
+    TEST_ASSERT(file_holds(9, 0x77));
+    remove_image();
+}
+TEST_CASE(write_then_read_gives_the_same_bytes) {
+    make_image(65536);
+    hd_attach(&hd, path);
+    u8 sector[512], got[512];
+    fill_sector(sector, 0x99);
+    hd_write_sectors(&hd, 1234, 1, sector);
+    TEST_ASSERT_EQ_U32(hd_read_sectors(&hd, 1234, 1, got), HD_OK);
+    TEST_ASSERT(memcmp(got, sector, 512) == 0);
+    remove_image();
+}
+TEST_CASE(a_run_past_the_last_sector_is_refused) {
+    // Initial values
+    make_image(65536);                              // 65520 sectors in reach, 16 more in the file
+    hd_attach(&hd, path);
+    u8 two[2 * 512] = {0};
+    u32 last = hd.total_sectors - 1;
+
+    // Expected
+    TEST_ASSERT_EQ_U32(hd_read_sectors(&hd, last, 1, two), HD_OK);
+    TEST_ASSERT_EQ_U32(hd_read_sectors(&hd, last, 2, two), HD_BAD_ADDRESS);
+    TEST_ASSERT_EQ_U32(hd_read_sectors(&hd, last + 1, 1, two), HD_BAD_ADDRESS);    // in the file, out of reach
+    TEST_ASSERT_EQ_U32(hd_write_sectors(&hd, last, 2, two), HD_BAD_ADDRESS);
+    TEST_ASSERT_EQ_U32(hd_write_sectors(&hd, last + 1, 1, two), HD_BAD_ADDRESS);
+    TEST_ASSERT_EQ_U32(hd_read_sectors(&hd, 0xFFFFFFFF, 2, two), HD_BAD_ADDRESS); // the sum does not wrap
+    remove_image();
+}
+TEST_CASE(a_count_of_zero_succeeds_and_moves_nothing) {
+    make_image(65536);
+    hd_attach(&hd, path);
+    u8 sector[512];
+    memset(sector, 0xEE, 512);
+    TEST_ASSERT_EQ_U32(hd_read_sectors(&hd, 0, 0, sector), HD_OK);
+    TEST_ASSERT_EQ_U32(sector[0], 0xEE);
+    TEST_ASSERT_EQ_U32(hd_write_sectors(&hd, 0, 0, sector), HD_OK);
+    TEST_ASSERT_EQ_U32(hd_read_sectors(&hd, 0, 1, sector), HD_OK);
+    TEST_ASSERT_EQ_U32(sector[0], 0x00);
+    remove_image();
+}
+TEST_CASE(access_without_an_image_reports_no_disk) {
+    memset(&hd, 0, sizeof hd);
+    u8 sector[512] = {0};
+    TEST_ASSERT_EQ_U32(hd_read_sectors(&hd, 0, 1, sector), HD_NO_DISK);
+    TEST_ASSERT_EQ_U32(hd_write_sectors(&hd, 0, 1, sector), HD_NO_DISK);
+}
+TEST_CASE(write_refuses_a_protected_image) {
+    make_image(65536);
+    hd_attach(&hd, path);
+    hd.write_protected = true;                      // as attach leaves it when the file opens for reading only
+    u8 sector[512], got[512];
+    fill_sector(sector, 0x55);
+    TEST_ASSERT_EQ_U32(hd_write_sectors(&hd, 3, 1, sector), HD_PROTECTED);
+    TEST_ASSERT_EQ_U32(hd_read_sectors(&hd, 3, 1, got), HD_OK);     // reading still works
+    TEST_ASSERT_EQ_U32(got[0] | got[511], 0x00);
+    remove_image();
+}
+TEST_CASE(sectors_past_4_gib_are_their_own) {
+    // Initial values
+    make_image(10000000);                           // 4.7 GiB, sparse
+    hd_attach(&hd, path);
+    u8 sector[512], got[512];
+    fill_sector(sector, 0xA0);
+    u32 lba = 9000000;                              // byte offset 4608000000, past 32 bits
+
+    TEST_ASSERT_EQ_U32(hd_write_sectors(&hd, lba, 1, sector), HD_OK);
+
+    // Expected: a 32 bit offset would have landed 8388608 sectors lower
+    TEST_ASSERT_EQ_U32(hd_read_sectors(&hd, lba, 1, got), HD_OK);
+    TEST_ASSERT(memcmp(got, sector, 512) == 0);
+    TEST_ASSERT_EQ_U32(hd_read_sectors(&hd, lba - 8388608, 1, got), HD_OK);
+    TEST_ASSERT_EQ_U32(got[0] | got[511], 0x00);
+    remove_image();
+}
 
 TEST_MAIN_BEGIN("hard disk image")
     TEST_RUN(attach_gives_a_small_image_16_heads);
@@ -279,4 +406,13 @@ TEST_MAIN_BEGIN("hard disk image")
     TEST_RUN(detach_closes_and_clears);
     TEST_RUN(attach_replaces_the_image_before_it);
     TEST_RUN(a_failed_attach_leaves_no_disk);
+    TEST_RUN(read_returns_the_sector_at_the_lba);
+    TEST_RUN(read_moves_a_run_of_sectors);
+    TEST_RUN(write_reaches_the_host_file);
+    TEST_RUN(write_then_read_gives_the_same_bytes);
+    TEST_RUN(a_run_past_the_last_sector_is_refused);
+    TEST_RUN(a_count_of_zero_succeeds_and_moves_nothing);
+    TEST_RUN(access_without_an_image_reports_no_disk);
+    TEST_RUN(write_refuses_a_protected_image);
+    TEST_RUN(sectors_past_4_gib_are_their_own);
 TEST_MAIN_END()
