@@ -2,7 +2,8 @@
  * @file test_machine.c
  * @author Lubrin, Clarence, U.
  * @details Run loop tests: the cycle-limited run a frame-driven host uses, a halted guest inside it,
- *          the ways the machine stops, the cached deadline of the timer queue, and a changed core clock.
+ *          the ways the machine stops, the cached deadline of the timer queue, a changed core clock,
+ *          and the skip over a guest that only polls the BIOS clock.
  */
 #include "test.h"
 #include "machine/machine.h"
@@ -22,11 +23,16 @@ static void place_code(const u8 *code, u32 length) {
     m.cpu.halted = false;
     machine_start(&m);
 }
+static bool fixture_idle_skip;      // the next machine is built with -idle-skip
+
 /* a headless machine after POST, in real mode, about to execute `code` at 0000:1000 */
 static void machine_with_code(const u8 *code, u32 length) {
     Config cfg;
     config_set_defaults(&cfg);
     cfg.display = DISPLAY_NONE;
+    cfg.idle_skip = fixture_idle_skip;
+    fixture_idle_skip = false;
+    cfg.max_instructions = 1ull << 62;      // never reached, it is there so that m.executed counts
 
     memset(&m, 0, sizeof m);
     if(machine_create(&m, &cfg) != 0) {
@@ -417,6 +423,85 @@ TEST_CASE(clock_runs_on_after_a_core_mhz_change) {
     machine_destroy(&m);
 }
 
+// sti ; again: mov ah, 0 ; int 1Ah ; jmp again
+static const u8 poll_loop[] = { 0xFB, 0xB4, 0x00, 0xCD, 0x1A, 0xEB, 0xFA };
+
+TEST_CASE(polling_guest_skips_to_its_tick) {
+    fixture_idle_skip = true;
+    machine_with_code(poll_loop, sizeof poll_loop);
+
+    // one guest second
+    u32 ticks = bios_ticks_in_a_second();
+
+    // every tick arrived, and the time between them cost next to nothing
+    TEST_ASSERT_EQ_U32(ticks, 18);
+    TEST_ASSERT(m.executed < 2000);
+    machine_destroy(&m);
+}
+TEST_CASE(polling_guest_is_not_skipped_by_default) {
+    machine_with_code(poll_loop, sizeof poll_loop);
+
+    machine_run_cycles(&m, 500000);
+
+    TEST_ASSERT(m.executed == 500000);
+    TEST_ASSERT(!m.idle_wait);
+    machine_destroy(&m);
+}
+TEST_CASE(idle_skip_stops_at_the_run_limit) {
+    fixture_idle_skip = true;
+    machine_with_code(poll_loop, sizeof poll_loop);
+    u64 start = m.clock;
+
+    // shorter than the way to the next tick: the skip ends where the run ends
+    TEST_ASSERT(machine_run_cycles(&m, 1000));
+    TEST_ASSERT(m.clock == start + 1000);
+    TEST_ASSERT(m.executed < 1000);
+
+    // and the next run carries on from there
+    TEST_ASSERT(machine_run_cycles(&m, 1000));
+    TEST_ASSERT(m.clock == start + 2000);
+    machine_destroy(&m);
+}
+TEST_CASE(idle_skip_leaves_a_guest_with_interrupts_off) {
+    // cli ; again: mov ah, 0 ; int 1Ah ; jmp again
+    static const u8 code[] = { 0xFA, 0xB4, 0x00, 0xCD, 0x1A, 0xEB, 0xFA };
+    fixture_idle_skip = true;
+    machine_with_code(code, sizeof code);
+
+    // its tick can never come, so time must not race ahead of it
+    machine_run_cycles(&m, 100000);
+
+    TEST_ASSERT(m.executed == 100000);
+    machine_destroy(&m);
+}
+TEST_CASE(idle_skip_leaves_a_loop_that_does_work) {
+    // sti ; again: mov cx, 100 ; loop $ ; mov ah, 0 ; int 1Ah ; jmp again
+    static const u8 code[] = { 0xFB, 0xB9, 0x64, 0x00, 0xE2, 0xFE, 0xB4, 0x00, 0xCD, 0x1A, 0xEB, 0xF5 };
+    fixture_idle_skip = true;
+    machine_with_code(code, sizeof code);
+
+    machine_run_cycles(&m, 100000);
+
+    // no cycle was skipped: the clock moved only by what ran
+    TEST_ASSERT(m.executed == 100000);
+    machine_destroy(&m);
+}
+TEST_CASE(idle_skip_gives_the_guest_each_tick_once) {
+    // sti ; xor bx, bx ; again: mov ah, 0 ; int 1Ah ; cmp dx, si ; je again ; mov si, dx ; inc bx ; jmp again
+    static const u8 code[] = { 0xFB, 0x31, 0xDB, 0xB4, 0x00, 0xCD, 0x1A, 0x39, 0xF2, 0x74, 0xF8,
+                               0x89, 0xD6, 0x43, 0xEB, 0xF3 };
+    fixture_idle_skip = true;
+    machine_with_code(code, sizeof code);
+    m.cpu.gpr[REG_ESI] = mem_read16(&m.mem, 0x46C);     // the count the guest starts from
+
+    // ten guest seconds
+    machine_run_cycles(&m, (u64) m.core_hz * 10);
+
+    // BX counted the changes the guest saw: 18.2 a second
+    TEST_ASSERT_EQ_U32(m.cpu.gpr[REG_EBX] & 0xFFFF, 182);
+    machine_destroy(&m);
+}
+
 TEST_MAIN_BEGIN("machine")
 TEST_RUN(run_cycles_returns_at_the_limit);
 TEST_RUN(run_cycles_continues_where_it_stopped);
@@ -440,4 +525,10 @@ TEST_RUN(core_mhz_reaches_the_timed_devices);
 TEST_RUN(lower_core_mhz_brings_the_timer_sooner);
 TEST_RUN(guest_second_has_the_same_ticks_at_any_core_mhz);
 TEST_RUN(clock_runs_on_after_a_core_mhz_change);
+TEST_RUN(polling_guest_skips_to_its_tick);
+TEST_RUN(polling_guest_is_not_skipped_by_default);
+TEST_RUN(idle_skip_stops_at_the_run_limit);
+TEST_RUN(idle_skip_leaves_a_guest_with_interrupts_off);
+TEST_RUN(idle_skip_leaves_a_loop_that_does_work);
+TEST_RUN(idle_skip_gives_the_guest_each_tick_once);
 TEST_MAIN_END()

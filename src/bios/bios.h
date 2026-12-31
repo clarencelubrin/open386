@@ -154,6 +154,8 @@ typedef struct bios {
     u8   boot_order[2];       // drive numbers to try
     BIOSVideo video;
     u64  tick_base_cycle;
+    u32  poll_ticks;          // tick count the last INT 1Ah read returned, and the cycle it was asked at:
+    u64  poll_cycle;          // two reads close together with the same answer are a guest that only waits
     bool int13_extensions;    // report EDD support? GRUB falls back to CHS when false
     bool skip_iret;
     u32  services_handled;

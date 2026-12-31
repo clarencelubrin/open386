@@ -86,6 +86,7 @@ typedef struct machine {
     bool running;
     bool reset_requested;
     bool shutdown_requested;
+    bool idle_wait;             // the BIOS saw the guest only waiting for the next tick (-idle-skip)
     int  exit_code;
 } Machine;
 

@@ -213,6 +213,7 @@ void machine_reset(Machine *m) {
 
     bios_post(&m->bios);
     m->reset_requested = false;
+    m->idle_wait = false;
 }
 /*
  * Change how many cycles make one guest second, for the machine and for the devices that keep their own copy.
@@ -235,6 +236,21 @@ static void machine_ui_poll(Machine *m) {
     }
     kbd_tick(&m->kbd, m->clock);    // queued scan codes reach port 60h and raise IRQ1
     display_render(m->display, &m->vga);
+}
+/*
+ * The guest is in a loop that only waits for the timer tick (see INT 1Ah): jump to the next timer event
+ * in place of running the loop until then, the way a halted guest sleeps. Never past stop_clock.
+ */
+static void machine_idle_wait(Machine *m, u64 stop_clock) {
+    m->idle_wait = false;
+    // With interrupts off the tick it waits for cannot arrive, skipping would only make time race
+    if(!flags_get(&m->cpu, EFLAGS_IF)) return;
+    u64 d = machine_next_deadline(m);
+    if(d == UINT64_MAX) return;         // no timer is armed, nothing to jump to
+    if(d > stop_clock) d = stop_clock;
+    if(d <= m->clock) return;
+    m->clock = d;
+    machine_process_timers(m);
 }
 /* Run the machine until a set amount of time is reached */
 static bool machine_run_until(Machine *m, u64 stop_clock) {
@@ -287,6 +303,8 @@ static bool machine_run_until(Machine *m, u64 stop_clock) {
             m->running = false;
             break;
         }
+        if(m->idle_wait)
+            machine_idle_wait(m, stop_clock);
         if(m->clock >= m->next_ui_poll)
             machine_ui_poll(m);
     }

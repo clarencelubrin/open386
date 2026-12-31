@@ -7,6 +7,8 @@
 #include "bios/bios.h"
 #include "machine/machine.h"
 
+#define BIOS_IDLE_POLL_GAP  64      // most cycles between two tick reads of a loop that does nothing but wait
+
 /* Read one CMOS register through the index/data ports */
 static u8 cmos_read(BIOS *bios, u8 reg) {
     Machine *m = bios->m;
@@ -38,6 +40,19 @@ void bios_int1a_time(BIOS *bios, CPU *cpu) {
             cpu_set_reg(cpu, REG_AL,  SIZE_BYTE, rolled);   // non-zero if midnight passed
             bios_bda_write8(bios, BDA_TIMER_OVERFLOW, 0);   // reading clears the flag
             bios_set_carry(cpu, false);
+
+            // A guest that only waits
+            // The same count as a few instructions ago means a loop that asks again and again until the
+            // tick changes. Nothing else happens in it, so the machine may jump to the next timer event.
+            // A loop that does real work between two reads takes longer than the gap and is left alone.
+            Machine *m = bios->m;
+            if(m->cfg.idle_skip) {
+                u32 ticks = ((u32) high << 16) | low;
+                if(ticks == bios->poll_ticks && m->clock - bios->poll_cycle <= BIOS_IDLE_POLL_GAP)
+                    m->idle_wait = true;
+                bios->poll_ticks = ticks;
+                bios->poll_cycle = m->clock;
+            }
             break;
         }
 
