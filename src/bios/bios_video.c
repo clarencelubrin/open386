@@ -11,11 +11,12 @@ typedef enum {
     SCROLL_UP, SCROLL_DOWN
 } ScrollDirection;
 
-/* helper: store the cursor for a page in the BDA and, for the visible page, in the CRTC */
+/* Store the cursor for a page in the BDA and, for the visible page, in the CRTC */
 static void set_cursor(BIOS *bios, u8 page, u8 row, u8 col) {
     Machine *m = bios->m;
     bios_bda_write16(bios, BDA_CURSOR_POS + page * 2, (row << 8) | col);   // column low byte, row high byte
     if(page == bios_bda_read8(bios, BDA_VIDEO_PAGE)) {
+        u16 start = bios_bda_read16(bios, BDA_VIDEO_PAGE_OFF / 2);  // bytes to cell
         u32 pos = row * 80 + col;
         io_write(&m->io, 0x3D4, 1, 0x0E);  
         io_write(&m->io, 0x3D5, 1, pos >> 8);
@@ -29,7 +30,7 @@ static u32 find_cell(BIOS *bios, u8 page) {
     u8 col = pos & 0xFF;
     return (u32)row * 80 + col; // cell
 }
-/* INT 10h: text-mode services (mode, cursor, character output). */
+/* Text-mode services (mode, cursor, character output). */
 void bios_int10_video(BIOS *bios, CPU *cpu) {
     Machine *m = bios->m;
 
@@ -108,6 +109,26 @@ void bios_int10_video(BIOS *bios, CPU *cpu) {
             cpu_set_reg(cpu, REG_ECX, SIZE_WORD, shape);    // CH = start, CL = end
             break;
         }
+        // Select page
+        case 0x05: {
+            u8 page = al;
+            // No change, no warning needed
+            if(page > 7) break;
+
+            u16 size = bios_bda_read16(bios, BDA_VIDEO_PAGE_SIZE);  // 1000h bytes
+            u16 offset = page * size;       // bytes from B8000h
+            u16 start = offset / 2;         // cells
+
+            bios_bda_write8(bios, BDA_VIDEO_PAGE, page);
+            bios_bda_write16(bios, BDA_VIDEO_PAGE_OFF, offset);
+            io_write(&m->io, 0x3D4, 1, 0x0C);  
+            io_write(&m->io, 0x3D5, 1, start >> 8);
+            io_write(&m->io, 0x3D4, 1, 0x0D);  
+            io_write(&m->io, 0x3D5, 1, start & 0xFF);
+
+            u16 pos = bios_bda_read16(bios, BDA_CURSOR_POS + page * 2);
+            set_cursor(bios, page, pos >> 8, pos & 0xFF);
+        }
         // Scroll Up
         case 0x06: {
             bios_scroll_window(bios, al, bh, ch, cl, dh, dl, SCROLL_UP);
@@ -176,6 +197,15 @@ void bios_int10_video(BIOS *bios, CPU *cpu) {
                     break;
             }
             break;
+        }
+        // Write character only at cursor position
+        case 0x0A: {
+            u8 page = bh & 0x07;
+            u32 cell = find_cell(bios, page);
+            u32 base = 0xB8000 + (u32)page * bios_bda_read16(bios, BDA_VIDEO_PAGE_SIZE);
+
+            for(u16 i=0; i<cx && cell < 80*25; i++, cell++) 
+                mem_write8(cpu->mem, base + cell * 2, al);    // attribute byte untouched
         }
         // teletype output
         case 0x0E:
