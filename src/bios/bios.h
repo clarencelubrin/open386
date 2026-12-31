@@ -28,7 +28,7 @@
 #define BIOS_TICKS_PER_DAY  0x1800B0u
 
 #define BIOS_STUB_BASE          0xE100
-#define BIOS_STUB_COUNT         16
+#define BIOS_STUB_COUNT         23
 #define BIOS_DISKETTE_TABLE     0xEFC7
 #define BIOS_FONT_8X16          0xD000
 #define RESET_TARGET            0xE05B
@@ -71,9 +71,15 @@ enum bda_offset {
 
 enum bios_vector {
     BIOS_INT_DIVIDE         = 0x00,
+    BIOS_INT_INVALID_OP     = 0x06,
+    BIOS_INT_NO_FPU         = 0x07,
     BIOS_INT_TIMER_IRQ0     = 0x08,
     BIOS_INT_KBD_IRQ1       = 0x09,
+    BIOS_INT_IRQ3           = 0x0B,
+    BIOS_INT_IRQ4           = 0x0C,          // also the stack fault
+    BIOS_INT_IRQ5           = 0x0D,          // also general protection
     BIOS_INT_FLOPPY_IRQ6    = 0x0E,
+    BIOS_INT_IRQ7           = 0x0F,
     BIOS_INT_VIDEO          = 0x10,
     BIOS_INT_EQUIPMENT      = 0x11,
     BIOS_INT_MEMSIZE        = 0x12,
@@ -162,6 +168,8 @@ bool bios_is_entry_point(const BIOS *bios, u32 phys_addr);
 void bios_trap(BIOS *bios, u32 phys_addr);
 bool bios_vector_hooked(BIOS *bios, u8 vector);  /* true if the guest replaced the BIOS entry of a vector */
 void bios_call_guest(BIOS *bios, CPU *cpu, u8 vector, u8 resume);  /* run a guest vector, then trap at a resume stub */
+void bios_fault(BIOS *bios, CPU *cpu, u8 vector);           /* report a CPU fault and halt */
+void bios_unexpected_irq(BIOS *bios, CPU *cpu, u8 vector);  /* mask and acknowledge, or treat as a fault */
 void bios_set_disk(BIOS *bios, u8 index, const BIOSDisk *disk);
 
 /* Service handlers. Each returns with the frame's CF set/cleared via bios_set_carry(). */

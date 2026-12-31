@@ -8,7 +8,6 @@
 #include "machine/machine.h"
 #include <string.h>
 
-
 /* One-time setup: link to the machine and fill in the tables that never change. */
 int bios_init(BIOS *bios, Machine *m) {
     // zero the struct and store machine m
@@ -40,6 +39,7 @@ void bios_build_rom(BIOS *bios) {
 
     // Trap stubs, one byte each and IRET (0xCF)
     static const u8 implemented[BIOS_STUB_COUNT] = { 
+        0x00, 0x06, 0x07, 0x0B, 0x0C, 0x0D, 0x0F,
         0x08, 0x09, 0x0E,    // IRQ0, IRQ1, IRQ6
         0x10, 0x11, 0x12, 0x13, 0x15, 0x16, 0x19, 0x1A,
         0x1B, 0x1C, BIOS_RESUME_IRQ0, BIOS_RESUME_IRQ1_KEY, BIOS_RESUME_IRQ1_BRK,
@@ -187,6 +187,62 @@ void bios_call_guest(BIOS *bios, CPU *cpu, u8 vector, u8 resume) {
     cpu_deliver_real_mode(cpu, vector); // pushes FLAGS, CS, IP, and jumps through the IVT
     bios->skip_iret = true;
 }
+/* A CPU fault with no guest handler, report where it happened and stop the machine. */
+void bios_fault(BIOS *bios, CPU *cpu, u8 vector) {
+    // IP, CS, FLAGS of the faulting instruction
+    u32 frame = cpu->seg[SEG_SS].base + cpu_get_reg(cpu, REG_ESP, SIZE_WORD);   
+    u16 ip    = mem_read16(&bios->m->mem, frame + 0);
+    u16 cs    = mem_read16(&bios->m->mem, frame + 2);
+    u16 ax    = cpu_get_reg(cpu, REG_EAX, SIZE_WORD);
+    u16 bx    = cpu_get_reg(cpu, REG_EBX, SIZE_WORD);
+    u16 cx    = cpu_get_reg(cpu, REG_ECX, SIZE_WORD);
+    u16 dx    = cpu_get_reg(cpu, REG_EDX, SIZE_WORD);
+    const char *name = "";
+    switch(vector) {
+        case BIOS_INT_DIVIDE:     name = "divide error";       break;
+        case BIOS_INT_INVALID_OP: name = "invalid opcode";     break;
+        case BIOS_INT_NO_FPU:     name = "no coprocessor";     break;
+        case BIOS_INT_IRQ4:       name = "stack fault";        break;
+        case BIOS_INT_IRQ5:       name = "general protection"; break;
+    }
+    LOG(LOG_ERROR, LOGC_BIOS,
+        "CPU exception %02Xh (%s) at %04X:%04X, AX=%04Xh BX=%04Xh CX=%04Xh DX=%04Xh, halted",
+        vector, name, cs, ip, ax, bx, cx, dx);
+    // No IRET, the saved flags would turn interrupts back on and a tick would run the fault again
+    cpu->halted     = true;
+    bios->skip_iret = true;
+}
+/* In-service register of the master PIC, one bit per line being handled */
+static u8 pic_in_service(Machine *m) {
+    io_write(&m->io, 0x20, SIZE_BYTE, 0x0B);    // next read of port 20h gives the in-service register
+    u8 isr = io_read(&m->io, 0x20, SIZE_BYTE);
+    io_write(&m->io, 0x20, SIZE_BYTE, 0x0A);    // back to the request register
+    return isr;
+}
+/* Vectors 0Bh to 0Fh without a service, an unhandled interrupt, a CPU fault or a spurious one. */
+void bios_unexpected_irq(BIOS *bios, CPU *cpu, u8 vector) {
+    u8 line = vector - 0x08;    // 3, 4, 5 or 7
+    u8 bit  = 1 << line;
+    u8 isr  = pic_in_service(bios->m);
+
+    // a real interrupt nobody handles
+    if(isr & bit) {                             
+        u8 mask = io_read(&bios->m->io, 0x21, SIZE_BYTE);
+        io_write(&bios->m->io, 0x21, SIZE_BYTE, mask | bit);    // do not let it fire again
+        io_write(&bios->m->io, 0x20, SIZE_BYTE, 0x60 | line);   // specific end-of-interrupt for this line
+        LOG(LOG_WARN, LOGC_BIOS, "unexpected IRQ%d masked", line);
+        return;
+    }
+
+    // not from the PIC, so from the CPU
+    if(vector == 0x0C || vector == 0x0D) { 
+        bios_fault(bios, cpu, vector);
+        return;
+    }
+    
+    // 0Bh or 0Fh with nothing in service
+    LOG(LOG_WARN, LOGC_BIOS, "spurious IRQ%d", line);    
+}
 /* Run the C handler for the stub at phys_addr, then return to the caller with IRET. */
 void bios_trap(BIOS *bios, u32 phys_addr) {
     CPU *cpu = &bios->m->cpu;
@@ -221,6 +277,12 @@ void bios_trap(BIOS *bios, u32 phys_addr) {
         case BIOS_RESUME_IRQ0:     bios_irq0_resume(bios, cpu);         break;
         case BIOS_RESUME_IRQ1_KEY: bios_irq1_key_resume(bios, cpu);     break;
         case BIOS_RESUME_IRQ1_BRK: bios_irq1_break_resume(bios, cpu);   break;
+        case 0x00: case 0x06: case 0x07:        
+            bios_fault(bios, cpu, vector);
+            break;
+        case 0x0B: case 0x0C: case 0x0D: case 0x0F:  
+            bios_unexpected_irq(bios, cpu, vector);
+            break;
         default:    
             // the catch-all stub
             // bios_unhandled counts services_unhandled itself
