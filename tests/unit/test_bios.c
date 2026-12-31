@@ -49,11 +49,14 @@ static u8  crtc[256], crtc_index;
 static u8  rtc[128],  rtc_index;
 static u8  scan_queue[16];
 static int scan_n, scan_pos;
+static u8  pic_isr, pic_mask;               // what the fake master PIC answers on ports 20h and 21h
 
 static u32 fake_io_read(void *ctx, u16 port, u8 size) {
     (void) ctx;
     (void) size;
     switch(port) {
+        case 0x20:  return pic_isr;
+        case 0x21:  return pic_mask;
         case 0x60:  return scan_pos < scan_n ? scan_queue[scan_pos++] : 0x00;
         case 0x71:  return rtc[rtc_index & 0x7F];
         case 0x3D5: return crtc[crtc_index];
@@ -231,6 +234,8 @@ static void fresh(void) {
     memset(rtc, 0, sizeof rtc);
     port_log_n = scan_n = scan_pos = 0;
     crtc_index = rtc_index = 0;
+    pic_isr  = 0x00;                                // nothing in service
+    pic_mask = 0xB8;                                // as POST leaves it
     image_path[0] = '\0';
     stub = 0;
 
@@ -367,7 +372,7 @@ TEST_CASE(post_builds_the_vector_table) {
                        m.bios.entry_points[BIOS_INT_TIMER_IRQ0]);
     // every other vector points at the catch-all, first and last included
     u32 catch_all = m.bios.entry_points[BIOS_INT_UNHANDLED];
-    TEST_ASSERT_EQ_U32(BIOS_ROM_BASE + mem_read16(&m.mem, 0x00 * 4), catch_all);
+    TEST_ASSERT_EQ_U32(BIOS_ROM_BASE + mem_read16(&m.mem, 0x01 * 4), catch_all);
     TEST_ASSERT_EQ_U32(BIOS_ROM_BASE + mem_read16(&m.mem, 0x21 * 4), catch_all);
     TEST_ASSERT_EQ_U32(BIOS_ROM_BASE + mem_read16(&m.mem, 0xFF * 4), catch_all);
     TEST_ASSERT_EQ_U32(mem_read16(&m.mem, 0xFF * 4 + 2), BIOS_ROM_SEGMENT);
@@ -493,6 +498,128 @@ TEST_CASE(unhandled_vector_changes_nothing) {
     TEST_ASSERT_EQ_U32(m.bios.services_unhandled, 1);
     TEST_ASSERT_EQ_U32(m.bios.services_handled, 0);
     TEST_ASSERT_EQ_U32(eoi_count(), 0);
+}
+/* true if the CPU is halted on the stub of vector with the faulting frame still on the stack */
+static bool parked_on(u8 vector) {
+    return m.cpu.halted && pc() == m.bios.entry_points[vector] && get16(REG_ESP) == CALLER_SP - 6;
+}
+TEST_CASE(divide_error_reports_and_halts) {
+    fresh_ready();
+    set32(REG_EAX, 0x12345678);
+    TEST_ASSERT(call(BIOS_INT_DIVIDE));
+    // Expected
+    TEST_ASSERT(m.cpu.halted);
+    TEST_ASSERT_EQ_U32(pc(), m.bios.entry_points[BIOS_INT_DIVIDE]);     // no return to the faulting instruction
+    TEST_ASSERT_EQ_U32(get16(REG_ESP), CALLER_SP - 6);                  // its frame is still there
+    TEST_ASSERT_EQ_U32(mem_read16(&m.mem, (CALLER_SS << 4) + CALLER_SP - 6), CALLER_IP);
+    TEST_ASSERT(!flag(EFLAGS_IF));                                      // so no tick can wake it
+    TEST_ASSERT_EQ_U32(get32(REG_EAX), 0x12345678);
+    TEST_ASSERT_EQ_U32(m.bios.services_unhandled, 0);                   // its own stub, not the catch-all
+    TEST_ASSERT_EQ_U32(writes_to(0x20), 0);                             // a fault never talks to the PIC
+}
+TEST_CASE(fault_stays_parked_when_trapped_again) {
+    fresh_ready();
+    call(BIOS_INT_DIVIDE);
+    bios_trap(&m.bios, pc());
+    bios_trap(&m.bios, pc());
+    // Expected
+    TEST_ASSERT(parked_on(BIOS_INT_DIVIDE));
+}
+TEST_CASE(invalid_opcode_and_no_fpu_halt_too) {
+    u8 vectors[2] = {BIOS_INT_INVALID_OP, BIOS_INT_NO_FPU};
+    int count_wrong = 0;
+    for(u8 i=0; i<2; i++) {
+        fresh_ready();
+        call(vectors[i]);
+        if(!parked_on(vectors[i])) count_wrong++;
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+}
+TEST_CASE(traps_and_bound_still_return) {
+    fresh_ready();
+    u8 vectors[5] = {0x01, 0x02, 0x03, 0x04, 0x05}; // single step, NMI, breakpoint, overflow, BOUND
+    int count_wrong = 0;
+    for(u8 i=0; i<5; i++) {
+        call(vectors[i]);
+        if(stub != m.bios.entry_points[BIOS_INT_UNHANDLED]) count_wrong++;
+        if(!at_caller() || m.cpu.halted) count_wrong++;
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    TEST_ASSERT_EQ_U32(m.bios.services_unhandled, 5);
+}
+TEST_CASE(irq5_in_service_is_masked_and_acknowledged) {
+    fresh_ready();
+    // Initial values
+    pic_isr  = 0x20;                                // IRQ5 is being serviced
+    pic_mask = 0x98;                                // the guest had unmasked it
+    TEST_ASSERT(call(BIOS_INT_IRQ5));
+    // Expected
+    TEST_ASSERT(!m.cpu.halted);                     // an interrupt, not general protection
+    TEST_ASSERT(at_caller());
+    TEST_ASSERT_EQ_U32(writes_to(0x21), 1);
+    TEST_ASSERT_EQ_U32(nth_write(0x21, 0), 0xB8);   // IRQ5 masked, the rest as it was
+    TEST_ASSERT_EQ_U32(nth_write(0x20, 2), 0x65);   // specific end-of-interrupt for line 5
+    TEST_ASSERT_EQ_U32(eoi_count(), 0);             // never the non-specific one
+}
+TEST_CASE(unexpected_irq_masks_only_its_own_line) {
+    u8 lines[4] = {3, 4, 5, 7};
+    int count_wrong = 0;
+    for(u8 i=0; i<4; i++) {
+        fresh_ready();
+        pic_isr  = 0xFF;                            // every line in service
+        pic_mask = 0x00;
+        call(0x08 + lines[i]);
+        if(nth_write(0x21, 0) != (1 << lines[i])) count_wrong++;
+        if(nth_write(0x20, 2) != (0x60 | lines[i])) count_wrong++;
+        if(!at_caller() || m.cpu.halted) count_wrong++;
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+}
+TEST_CASE(vector_0d_without_irq5_is_a_fault) {
+    fresh_ready();
+    pic_isr = 0x00;
+    TEST_ASSERT(call(BIOS_INT_IRQ5));
+    // Expected
+    TEST_ASSERT(parked_on(BIOS_INT_IRQ5));          // general protection
+    TEST_ASSERT_EQ_U32(writes_to(0x21), 0);         // the mask is not touched
+    TEST_ASSERT_EQ_U32(writes_to(0x20), 2);         // only the two that read the register
+}
+TEST_CASE(vector_0c_without_irq4_is_a_fault) {
+    fresh_ready();
+    pic_isr = 0x22;                                 // other lines in service do not count
+    TEST_ASSERT(call(BIOS_INT_IRQ4));
+    // Expected
+    TEST_ASSERT(parked_on(BIOS_INT_IRQ4));          // stack fault
+    TEST_ASSERT_EQ_U32(writes_to(0x21), 0);
+}
+TEST_CASE(spurious_irq_sends_no_eoi) {
+    u8 vectors[2] = {BIOS_INT_IRQ3, BIOS_INT_IRQ7};
+    int count_wrong = 0;
+    for(u8 i=0; i<2; i++) {
+        fresh_ready();
+        pic_isr = 0x02;                             // the keyboard handler is in service, this line is not
+        call(vectors[i]);
+        if(!at_caller() || m.cpu.halted) count_wrong++;
+        if(writes_to(0x20) != 2) count_wrong++;     // nothing that could end the keyboard interrupt
+        if(writes_to(0x21) != 0) count_wrong++;
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+}
+TEST_CASE(in_service_read_restores_the_request_register) {
+    fresh_ready();
+    call(BIOS_INT_IRQ7);
+    // Expected
+    TEST_ASSERT_EQ_U32(nth_write(0x20, 0), 0x0B);   // port 20h reads the in-service register
+    TEST_ASSERT_EQ_U32(nth_write(0x20, 1), 0x0A);   // and then the request register again
+}
+TEST_CASE(cascade_and_slave_vectors_reach_the_catch_all) {
+    fresh_ready();
+    u16 catch_all = m.bios.entry_points[BIOS_INT_UNHANDLED] - BIOS_ROM_BASE;
+    int count_wrong = 0;
+    if(mem_read16(&m.mem, 0x0A * 4) != catch_all) count_wrong++;        // IRQ2 only carries the slave
+    for(u16 v=0x70; v<=0x77; v++)
+        if(mem_read16(&m.mem, v * 4) != catch_all) count_wrong++;
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
 }
 TEST_CASE(carry_and_zero_live_in_the_stacked_flags) {
     fresh_ready();
@@ -2922,6 +3049,17 @@ TEST_RUN(post_boots_the_floppy);
 TEST_RUN(post_refuses_a_disk_without_signature);
 TEST_RUN(trap_returns_to_the_caller);
 TEST_RUN(unhandled_vector_changes_nothing);
+TEST_RUN(divide_error_reports_and_halts);
+TEST_RUN(fault_stays_parked_when_trapped_again);
+TEST_RUN(invalid_opcode_and_no_fpu_halt_too);
+TEST_RUN(traps_and_bound_still_return);
+TEST_RUN(irq5_in_service_is_masked_and_acknowledged);
+TEST_RUN(unexpected_irq_masks_only_its_own_line);
+TEST_RUN(vector_0d_without_irq5_is_a_fault);
+TEST_RUN(vector_0c_without_irq4_is_a_fault);
+TEST_RUN(spurious_irq_sends_no_eoi);
+TEST_RUN(in_service_read_restores_the_request_register);
+TEST_RUN(cascade_and_slave_vectors_reach_the_catch_all);
 TEST_RUN(carry_and_zero_live_in_the_stacked_flags);
 TEST_RUN(bda_helpers_address_0040_0000);
 TEST_RUN(int11_returns_the_equipment_word);
