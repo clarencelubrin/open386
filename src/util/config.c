@@ -180,6 +180,8 @@ int config_parse_args(Config *cfg, int argc, char **argv) {
             cfg->idle_skip = true;
         } else if (!strcmp(a, "-vga-dump")) {       // Dump vga output to a file
             NEED_ARG(); cfg->vga_dump_path = argv[i];
+        } else if (!strcmp(a, "-int13-ext")) {      // LBA access to the hard disk through INT 13h
+            cfg->int13_extensions = true;
         } else if (!strcmp(a, "-boot")) {           // Set boot floppy 
             NEED_ARG();
             if (!strcmp(argv[i], "a"))      cfg->boot_from_floppy = true;
@@ -211,6 +213,7 @@ void config_print_usage(const char *argv0) {
         "                    repeat -fda to queue more disks for drive A, the swap key puts the next one in\n"
         "                    (Ctrl+Alt+F in the sdl window, Ctrl+\\ in the terminal)\n"
         "  -hda FILE         hard disk image, through the BIOS only\n"
+        "  -int13-ext        INT 13h extensions for the hard disk (LBA access past the CHS limit)\n"
         "  -bios FILE        real BIOS ROM instead of the built-in HLE BIOS (M6+)\n"
         "  -m MB             RAM in MiB (default 64; '64M' accepted)\n"
         "  -cpu MODEL[,+f,-f]  i386dx | i386-icsos (default) | i486dx | pentium, with feature overrides\n"

@@ -163,6 +163,7 @@ int machine_create(Machine *m, const Config *cfg) {
         m->bios.boot_order[0] = 0x80;
         m->bios.boot_order[1] = 0x00;
     }
+    m->bios.int13_extensions = cfg->int13_extensions;
     
     if(cfg->floppy_a_path)
         if(machine_attach_floppy(m, 0, cfg->floppy_a_path) != 0)
