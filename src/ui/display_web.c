@@ -4,7 +4,7 @@
  * @author Lubrin, Clarence, U.
  * @details Front end of the web build (-Dopen386_WEB_SUPPORT), where the emulator runs in a worker of the
  *          page: frames go to the page's canvas through web/library.js, and the keys and mouse motion the
- *          page collects come in through open386_web_key and open386_web_mouse.
+ *          page collects come in through open386_web_key, open386_web_char and open386_web_mouse.
  *          In every other build init fails cleanly.
  */
 #include "ui/display.h"
@@ -23,10 +23,17 @@
 /* Implemented by the page's worker (web/library.js): draw width x height pixels of 4 bytes, R G B A */
 extern void open386_web_show_frame(const u32 *pixels, int width, int height);
 
+enum web_event_kind {
+    WEB_EVENT_KEY,              // a key of a real keyboard, by its position
+    WEB_EVENT_CODES,            // half of a typed character, already as scan code bytes
+    WEB_EVENT_MOUSE
+};
 typedef struct {
-    bool mouse;                 // a mouse event, otherwise a key
+    u8   kind;                  // enum web_event_kind
     bool pressed;               // key: pressed or released
     u16  key;                   // key: scan code set 1 make code, with KEY_EXTENDED
+    u8   codes[4];              // codes: the bytes to hand to the 8042
+    u8   count;                 // codes: how many of them
     s32  dx, dy;                // mouse: motion since the event before, host Y grows downwards
     u8   buttons;               // mouse: bit 0 left, bit 1 right, bit 2 middle
 } WebEvent;
@@ -45,21 +52,36 @@ static u32      web_event_count;
 /* Called by the page: a key went down or up. `key` is its scan code set 1 make code, with KEY_EXTENDED. */
 EMSCRIPTEN_KEEPALIVE void open386_web_key(int key, int pressed) {
     if(web_event_count >= WEB_EVENT_MAX) return;
-    web_events[web_event_count++] = (WebEvent) { .mouse = false, .key = (u16) key, .pressed = pressed != 0 };
+    web_events[web_event_count++] = (WebEvent) { .kind = WEB_EVENT_KEY, .key = (u16) key, .pressed = pressed != 0 };
+}
+/*
+ * Called by the page: a character was typed on an on-screen keyboard, which reports what was written and
+ * not which key did it. `ch` is its ASCII code, 08h for Backspace and 0Dh or 0Ah for Enter.
+ * The key that produces it is pressed and released at once, with Shift around it when it needs one.
+ */
+EMSCRIPTEN_KEEPALIVE void open386_web_char(int ch) {
+    for(int pressed = 1; pressed >= 0; pressed--) {
+        if(web_event_count >= WEB_EVENT_MAX) return;
+        WebEvent e = { .kind = WEB_EVENT_CODES };
+        int n = display_key_to_scancode(ch, pressed != 0, e.codes, sizeof(e.codes));
+        if(n <= 0) return;              // nothing on a PC/AT keyboard produces this character
+        e.count = (u8) n;
+        web_events[web_event_count++] = e;
+    }
 }
 /* Called by the page while it holds the pointer for the guest: motion, or a button that changed. */
 EMSCRIPTEN_KEEPALIVE void open386_web_mouse(int dx, int dy, int buttons) {
     // Motion with the same buttons joins the event before it, a fast mouse cannot fill the queue
     if(web_event_count > 0) {
         WebEvent *last = &web_events[web_event_count - 1];
-        if(last->mouse && last->buttons == (u8) buttons) {
+        if(last->kind == WEB_EVENT_MOUSE && last->buttons == (u8) buttons) {
             last->dx += dx;
             last->dy += dy;
             return;
         }
     }
     if(web_event_count >= WEB_EVENT_MAX) return;
-    web_events[web_event_count++] = (WebEvent) { .mouse = true, .dx = dx, .dy = dy, .buttons = (u8) buttons };
+    web_events[web_event_count++] = (WebEvent) { .kind = WEB_EVENT_MOUSE, .dx = dx, .dy = dy, .buttons = (u8) buttons };
 }
 
 /* helper: draw the current VGA frame on the canvas, used for text and graphics modes alike */
@@ -120,8 +142,13 @@ static void web_render_graphics(Display *d, const VGA *vga) {
 static bool web_poll_input(Display *d, KBD8042 *kbd) {
     for(u32 i = 0; i < web_event_count; i++) {
         const WebEvent *e = &web_events[i];
-        if(e->mouse) {
+        if(e->kind == WEB_EVENT_MOUSE) {
             kbd_mouse_event(kbd, e->dx, e->dy, e->buttons);     // flips Y for PS/2
+            continue;
+        }
+        if(e->kind == WEB_EVENT_CODES) {
+            for(u8 c = 0; c < e->count; c++)
+                kbd_push_scancode(kbd, e->codes[c]);
             continue;
         }
         // A release is the make code with bit 7 set
