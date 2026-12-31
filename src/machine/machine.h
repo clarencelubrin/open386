@@ -80,11 +80,13 @@ typedef struct machine {
     u64  clock;                 // virtual cycles
     u32  core_hz;
     MachineTimer timers[MACHINE_MAX_TIMERS];
+    u64  next_deadline;         // earliest deadline of the active timers, UINT64_MAX when none is active
     u64  next_ui_poll;
     u64  executed;              // instructions run since the machine was started, for -max-insn
     bool running;
     bool reset_requested;
     bool shutdown_requested;
+    bool idle_wait;             // the BIOS saw the guest only waiting for the next tick (-idle-skip)
     int  exit_code;
 } Machine;
 
@@ -98,6 +100,8 @@ enum machine_exit {
 int machine_create(Machine *m, const Config *cfg);
 void machine_destroy(Machine *m);
 void machine_reset(Machine *m);                  /* power-on: CPU reset + devices + BIOS POST */
+/* Change the virtual core clock of a machine that exists. Follow it with machine_reset. */
+void machine_set_core_mhz(Machine *m, u32 mhz);
 int machine_run(Machine *m);                    /* until shutdown; returns exit code */
 /* For a host that owns the loop and calls back once per frame (a browser), instead of machine_run. */
 void machine_start(Machine *m);                     /* once, before the first frame */

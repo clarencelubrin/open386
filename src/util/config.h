@@ -12,7 +12,8 @@
 enum display_kind {
     DISPLAY_NONE = 0, // headless; VGA text buffer can still be dumped
     DISPLAY_TERM,     // curses text console
-    DISPLAY_SDL       // SDL2 window, text + graphics modes (optional build)
+    DISPLAY_SDL,      // SDL2 window, text + graphics modes (optional build)
+    DISPLAY_WEB       // canvas of the web build's page
 };
 
 typedef struct config {
@@ -32,6 +33,7 @@ typedef struct config {
     u64         max_instructions;    // 0 = unlimited; used by tests
     const char *vga_dump_path;       // headless: dump VGA text buffer here on exit
     bool        boot_from_floppy;    // INT 19h order: true = A: first (QEMU `-boot a`)
+    bool        idle_skip;           // skip the time a guest spends only polling the BIOS clock
 } Config;
 
 void config_set_defaults(Config *cfg);

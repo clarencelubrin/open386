@@ -104,6 +104,10 @@ body.captured #navbar {
 .icon-button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .icon-button:disabled { opacity: 0.35; cursor: default; }
 .icon-button[aria-pressed="true"] { color: var(--accent); background: rgba(108, 180, 255, 0.12); }
+/* A button that shows its value as text in place of an icon */
+.icon-button.text { width: auto; padding: 0 10px; font: 600 12px/1 system-ui, sans-serif; white-space: nowrap; }
+.icon-button[aria-expanded="true"] { color: var(--accent); background: rgba(108, 180, 255, 0.12); }
+.icon-button[aria-expanded="true"]::after { display: none; }     /* its menu is open in that place */
 /* The button's name, shown above it on hover or keyboard focus */
 .icon-button::after {
   content: attr(data-tip);
@@ -123,6 +127,38 @@ body.captured #navbar {
   pointer-events: none;
 }
 .icon-button:hover::after, .icon-button:focus-visible::after { opacity: 1; transform: translate(-50%, 0); }
+
+/* Speed menu: opens above its button */
+.menu-anchor { position: relative; }
+#speed-menu {
+  position: absolute;
+  bottom: calc(100% + 14px);
+  left: 50%;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 232px;
+  padding: 6px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel);
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.5);
+  transform: translate(-50%, 0);
+}
+#speed-menu button {
+  padding: 7px 10px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+#speed-menu button:hover { background: rgba(255, 255, 255, 0.08); }
+#speed-menu button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+#speed-menu button[aria-pressed="true"] { color: var(--accent); background: rgba(108, 180, 255, 0.12); }
+#speed-menu p { margin: 6px 10px 4px; color: var(--muted); font-size: 12px; line-height: 1.4; }
 
 /* Log panel: takes the right side, the monitor shrinks to stay whole */
 #log-panel {

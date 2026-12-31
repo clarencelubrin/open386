@@ -48,9 +48,8 @@ static void fdc_port_write(void *ctx, u16 port, u8 size, u32 value) {
 /* Wrapper I/O read for FDC */
 static u32 fdc_port_read(void *ctx, u16 port, u8 size) {
     Machine *m = ctx;
-    return fdc_io_read(&m->cmos, port, size);
+    return fdc_io_read(&m->fdc_timer, port, size);
 }
-
 static void pit_timer_fn(void *ctx, u64 now) {
     Machine *m = ctx;
     pit_tick(&m->pit, now);                                         // let the PIT advance and raise IRQ0
@@ -75,6 +74,7 @@ static void machine_trace_insn(void *ctx, const X86Insn *insn) {
 int machine_create(Machine *m, const Config *cfg) {
     memset(m, 0, sizeof *m);
     m->cfg = *cfg;
+    m->next_deadline = UINT64_MAX;  // no timer is armed yet
 
     // Trace writer, only when -trace asked for something. No -trace-file means stderr
     if(cfg->trace_mask) {
@@ -213,6 +213,19 @@ void machine_reset(Machine *m) {
 
     bios_post(&m->bios);
     m->reset_requested = false;
+    m->idle_wait = false;
+}
+/*
+ * Change how many cycles make one guest second, for the machine and for the devices that keep their own copy.
+ * The devices remember moments as cycle counts taken at the old speed, a running guest would see its
+ * timer and its clock jump. So the caller resets the machine next, which starts all of them again.
+ */
+void machine_set_core_mhz(Machine *m, u32 mhz) {
+    m->cfg.core_mhz = mhz;
+    m->core_hz      = mhz * 1000000;
+    m->pit.core_hz  = m->core_hz;
+    m->cmos.core_hz = m->core_hz;
+    m->vga.core_hz  = m->core_hz;
 }
 /* Host side of the loop: take input, move it into the 8042, show the frame. Clears running on quit. */
 static void machine_ui_poll(Machine *m) {
@@ -223,6 +236,21 @@ static void machine_ui_poll(Machine *m) {
     }
     kbd_tick(&m->kbd, m->clock);    // queued scan codes reach port 60h and raise IRQ1
     display_render(m->display, &m->vga);
+}
+/*
+ * The guest is in a loop that only waits for the timer tick (see INT 1Ah): jump to the next timer event
+ * in place of running the loop until then, the way a halted guest sleeps. Never past stop_clock.
+ */
+static void machine_idle_wait(Machine *m, u64 stop_clock) {
+    m->idle_wait = false;
+    // With interrupts off the tick it waits for cannot arrive, skipping would only make time race
+    if(!flags_get(&m->cpu, EFLAGS_IF)) return;
+    u64 d = machine_next_deadline(m);
+    if(d == UINT64_MAX) return;         // no timer is armed, nothing to jump to
+    if(d > stop_clock) d = stop_clock;
+    if(d <= m->clock) return;
+    m->clock = d;
+    machine_process_timers(m);
 }
 /* Run the machine until a set amount of time is reached */
 static bool machine_run_until(Machine *m, u64 stop_clock) {
@@ -275,6 +303,8 @@ static bool machine_run_until(Machine *m, u64 stop_clock) {
             m->running = false;
             break;
         }
+        if(m->idle_wait)
+            machine_idle_wait(m, stop_clock);
         if(m->clock >= m->next_ui_poll)
             machine_ui_poll(m);
     }
@@ -311,8 +341,9 @@ void machine_frame_end(Machine *m) {
 u32 machine_step(Machine *m) {
     u32 cycles = cpu_step(&m->cpu); // cpu step then update clock
     m->clock += cycles;
-    // Process timers if there is a deadline
-    if(m->clock >= machine_next_deadline(m))
+    // Process timers once the earliest deadline is reached
+    // This runs after every instruction, so it reads the cached deadline instead of searching the timers
+    if(m->clock >= m->next_deadline)
         machine_process_timers(m);
     return cycles;
 }
@@ -371,12 +402,27 @@ int machine_add_timer(Machine *m, machine_timer_fn fire, void *ctx, const char *
     }
     return -1;
 }
+/*
+ * Search the timers for the earliest deadline and keep it in next_deadline.
+ * Everything that arms or disarms a timer ends with this, so the run loop can compare against one value.
+ */
+static void machine_refresh_deadline(Machine *m) {
+    u64 best = UINT64_MAX;  // max means nothing is scheduled
+    for(int i = 0; i < MACHINE_MAX_TIMERS; i++) {
+        if(m->timers[i].active && m->timers[i].deadline < best)
+            best = m->timers[i].deadline;
+    }
+    m->next_deadline = best;
+}
 void machine_arm_timer(Machine *m, int id, u64 deadline) {
     m->timers[id].deadline = deadline;
     m->timers[id].active = true;
+    // A full search, not "keep the smaller": re-arming the earliest timer later must move the value up
+    machine_refresh_deadline(m);
 }
 void machine_cancel_timer(Machine *m, int id) {
     m->timers[id].active = false;
+    machine_refresh_deadline(m);
 }
 void machine_process_timers(Machine *m) {
     for(int i = 0; i < MACHINE_MAX_TIMERS; i++) {
@@ -386,14 +432,11 @@ void machine_process_timers(Machine *m) {
             t->fire(t->ctx, m->clock);  // then call
         }
     }
+    // A timer that fired without arming itself again was disarmed above, behind the back of arm and cancel
+    machine_refresh_deadline(m);
 }
 u64 machine_next_deadline(const Machine *m) {
-    u64 best = UINT64_MAX;  // max means nothing is scheduled
-    for(int i = 0; i < MACHINE_MAX_TIMERS; i++) {
-        if(m->timers[i].active && m->timers[i].deadline < best)
-            best = m->timers[i].deadline;
-    }
-    return best;
+    return m->next_deadline;
 }
 u64 machine_cycles_from_ns(const Machine *m, u64 ns) {
     const u64 NS_PER_SEC = 1000000000ull;

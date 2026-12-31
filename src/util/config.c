@@ -140,8 +140,9 @@ int config_parse_args(Config *cfg, int argc, char **argv) {
             if (!strcmp(argv[i], "none"))      cfg->display = DISPLAY_NONE;     // Run in headless
             else if (!strcmp(argv[i], "term")) cfg->display = DISPLAY_TERM;     
             else if (!strcmp(argv[i], "sdl"))  cfg->display = DISPLAY_SDL;      // Run using SDL library
+            else if (!strcmp(argv[i], "web"))  cfg->display = DISPLAY_WEB;      // The page's canvas, web build only
             else {
-                fprintf(stderr, "open386: unknown display '%s' (none|term|sdl)\n", argv[i]);
+                fprintf(stderr, "open386: unknown display '%s' (none|term|sdl|web)\n", argv[i]);
                 return -1;
             }
         } else if (!strcmp(a, "-nographic")) {      // Set the display to headless mode
@@ -169,6 +170,8 @@ int config_parse_args(Config *cfg, int argc, char **argv) {
                 return -1;
             }
             cfg->max_instructions = n;
+        } else if (!strcmp(a, "-idle-skip")) {      // Skip the waits of a guest that polls the BIOS clock
+            cfg->idle_skip = true;
         } else if (!strcmp(a, "-vga-dump")) {       // Dump vga output to a file
             NEED_ARG(); cfg->vga_dump_path = argv[i];
         } else if (!strcmp(a, "-boot")) {           // Set boot floppy 
@@ -205,10 +208,13 @@ void config_print_usage(const char *argv0) {
         "  -cpu MODEL[,+f,-f]  i386dx | i386-icsos (default) | i486dx | pentium, with feature overrides\n"
         "  -mhz N            virtual core clock in MHz (default 33)\n"
         "  -display KIND     none | term (default) | sdl      -nographic  same as -display none\n"
+        "                    (and web, the page's canvas in the web build)\n"
         "  -boot a|c         boot order: floppy first (default) or disk first\n"
         "  -s                GDB stub on port 1234            -gdb PORT   GDB stub on PORT\n"
         "  -S                start stopped; wait for the debugger\n"
         "  -trace LIST       cpu,regs,int,io,pf,task,bios,dev,mode,all   -trace-file FILE\n"
+        "  -idle-skip        skip ahead while the guest only polls the BIOS clock, for a host that\n"
+        "                    holds guest time to real time (the web build). Elsewhere such a guest races.\n"
         "  -max-insn N       stop after N instructions (tests)\n"
         "  -vga-dump FILE    headless: write the VGA text buffer here on exit\n"
         "  -log LEVEL        error | warn | info (default) | debug | trace\n"
