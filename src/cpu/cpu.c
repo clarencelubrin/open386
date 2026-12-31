@@ -117,11 +117,11 @@ u32 cpu_step(CPU *cpu) {
         if(!cpu->halted) {
             // Decode the instruction at CS:EIP
             // It implicitly increments eip via cpu_fetch8/16/32
-            decode_instruction(cpu, &cpu->cur);
+            X86Insn *insn = decode_next(cpu);
             // Trace line, while the registers still hold the state the instruction starts from
-            if(cpu->hooks.trace_insn) cpu->hooks.trace_insn(cpu->hooks.ctx, &cpu->cur);
+            if(cpu->hooks.trace_insn) cpu->hooks.trace_insn(cpu->hooks.ctx, insn);
             // Execute handler
-            exec_instruction(cpu, &cpu->cur);
+            exec_instruction(cpu, insn);
         }
     } else {                         // Caught path (nonzero)
         switch(exception_class_of(cpu->exc.vector)) {   // Check exception_class_off(exc.vector)
@@ -143,7 +143,7 @@ u32 cpu_step(CPU *cpu) {
 
     if(cpu->inhibit_interrupts) {
         cpu->inhibit_interrupts = 0;        // used up, protects exactly one
-    } else {
+    } else if(cpu->nmi_pending || cpu->intr_line) {
         // debug_deliver_pending_traps      (later)
         cpu_service_pending_events(cpu);    // (IRQ/NMI, honoring IF)
     }

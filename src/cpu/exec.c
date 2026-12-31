@@ -20,7 +20,12 @@ void exec_instruction(CPU *cpu, X86Insn *insn) {
 }
 void exec_precheck(CPU *cpu, const X86Insn *insn) {
     u8 f = insn->entry->required_feature;
-    u32 iopl = IOPL(cpu_get_eflags(cpu));
+    // Nearly every instruction runs on every model in every mode, and has nothing to check
+    if(f == CPUF_NONE && !(insn->entry->flags & (OPF_REAL_UD | OPF_PRIVILEGED | OPF_IOPL_SENSITIVE | OPF_V86_SENSITIVE)))
+        return;
+    // IOPL is never one of the lazy flags, so it is read in place. Going through cpu_get_eflags here
+    // would work the status flags out before every instruction, used or not.
+    u32 iopl = IOPL(cpu->eflags);
     if(f != CPUF_NONE && !cpu_has_feature(cpu, f))  
         cpu_raise_exception(cpu, EXC_UD, 0);
     if(insn->entry->flags & OPF_REAL_UD && cpu_get_mode(cpu) == CPU_MODE_REAL)
