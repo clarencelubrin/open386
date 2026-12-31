@@ -66,6 +66,7 @@ enum bda_offset {
     BDA_TIMER_OVERFLOW  = 0x70,
     BDA_BREAK_FLAG      = 0x71,
     BDA_RESET_FLAG      = 0x72,
+    BDA_HD_STATUS       = 0x74,
     BDA_HD_COUNT        = 0x75, // number of fixed disks
     BDA_VIDEO_ROWS      = 0x84,
     BDA_CHAR_HEIGHT     = 0x85,

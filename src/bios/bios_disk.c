@@ -155,6 +155,149 @@ static u32 disk_format(BIOS *bios, CPU *cpu, FDCDrive *disk) {
     }
     return 0x00;
 }
+static u8 fixed_status(int code) {
+    switch(code) {
+        case HD_OK:           return 0x00;
+        case HD_NO_DISK:      return 0xAA;      // drive not ready
+        case HD_BAD_ADDRESS:  return 0x04;      // sector not found
+        case HD_PROTECTED:    return 0x03;      // write protected
+        case HD_IO:           return 0x20;      // controller failure
+        default:              return 0xFF;
+    }
+}
+/* Perform read, write, and verify for hard disk drive */
+static u32 fixed_transfer(BIOS *bios, CPU *cpu, u8 op) {
+    Machine *m = bios->m;
+    HDImage *hd = &m->hd;
+
+    u8 count    = cpu_get_reg(cpu, REG_AL, SIZE_BYTE);
+    u8 cl       = cpu_get_reg(cpu, REG_CL, SIZE_BYTE);
+    u8 sector   = cl & 0x3F;
+    u16 cylinder = cpu_get_reg(cpu, REG_CH, SIZE_BYTE) | ((cl & 0xC0) << 2);    // CL bits 7-6 are cylinder bits 9-8
+    u8 head     = cpu_get_reg(cpu, REG_DH, SIZE_BYTE);
+    u16 bx      = cpu_get_reg(cpu, REG_EBX, SIZE_WORD);
+
+    u32 status = 0x00;
+    u8 done = 0;
+
+    if(count == 0 || count > 128)
+        status = 0x01;
+    else if(cylinder >= hd->cylinders || head >= hd->heads || sector == 0 || sector > hd->sectors)
+        status = 0x04;
+    else if(bx + count * 512 > 0x10000)
+        status = 0x09;
+    else {
+        u32 lba = ((u32)cylinder * hd->heads + head) * hd->sectors + sector - 1;
+        // Perform the direct read, write or verify of the sectors
+        // using the cylinder, head, sector parameters from the registers
+        // one sector at a time until the desired count is done.
+        while(done < count) {
+            u8 buffer[512];
+            u32 addr = cpu->seg[SEG_ES].base + ((bx + done * 512) & 0xFFFF);
+            int code = HD_OK;
+
+            switch(op) {
+                // Read disk sector
+                case 0x02: {
+                    code = hd_read_sectors(hd, lba + done, 1, buffer);
+                    if(code == HD_OK)
+                        mem_write_block(&m->mem, addr, buffer, 512);
+                    break;
+                }
+                // Write disk sector
+                case 0x03: {
+                    mem_read_block(&m->mem, addr, buffer, 512);
+                    code = hd_write_sectors(hd, lba + done, 1, buffer);
+                    break;
+                }
+                // Verify disk sector
+                case 0x04: {
+                    code = lba + done < hd->total_sectors ? HD_OK : HD_BAD_ADDRESS;
+                    break;
+                }
+            }
+            // Stop at the first sector that fails, AL reports the ones before it
+            if(code != HD_OK) {
+                status = fixed_status(code);
+                break;
+            }
+            done++;
+        }
+    }
+    cpu_set_reg(cpu, REG_AL, SIZE_BYTE, done);   // sectors actually transferred
+    return status;
+}
+/* INT 13h for drive 80h and up, the hard disk image */
+static void disk_fixed(BIOS *bios, CPU *cpu) {
+    Machine *m = bios->m;
+    HDImage *hd = &m->hd;
+
+    u8 ah = cpu_get_reg(cpu, REG_AH, SIZE_BYTE);
+    u8 dl = cpu_get_reg(cpu, REG_DL, SIZE_BYTE);
+    u8 cl = cpu_get_reg(cpu, REG_CL, SIZE_BYTE);
+    u8 ch = cpu_get_reg(cpu, REG_CH, SIZE_BYTE);
+    u8 dh = cpu_get_reg(cpu, REG_DH, SIZE_BYTE);
+
+    u32 status = 0x00;
+    bool exists = dl == 0x80 && hd->present;
+
+    // AH represents the answer, not the status
+    if(ah == 0x15) {
+        bios_bda_write8(bios, BDA_HD_STATUS, 0x00);
+        if(exists) {
+            cpu_set_reg(cpu, REG_AH, SIZE_BYTE, 0x03);
+            cpu_set_reg(cpu, REG_ECX, SIZE_WORD, hd->total_sectors >> 16);
+            cpu_set_reg(cpu, REG_EDX, SIZE_WORD, hd->total_sectors & 0xFFFF);
+        }
+        else {
+            cpu_set_reg(cpu, REG_AH, SIZE_BYTE, 0x00);  // no such drive
+        }
+        bios_set_carry(cpu, false);
+        return;
+    }
+
+    if(!exists)
+        status = 0x01;
+    else {
+        switch(ah) {
+            case 0x00: case 0x0D:               // reset, nothing to do
+            case 0x10: case 0x11: case 0x14:    // ready, recalibrate, diagnostic
+                break;
+            case 0x01:
+                status = bios_bda_read8(bios, BDA_HD_STATUS);
+                break;
+            case 0x02: case 0x03: case 0x04:
+                status = fixed_transfer(bios, cpu, ah);
+                break;
+            case 0x08: {
+                u16 last = hd->cylinders - 1;
+                cpu_set_reg(cpu, REG_AL, SIZE_BYTE, 0);
+                cpu_set_reg(cpu, REG_CH, SIZE_BYTE, last & 0xFF);
+                cpu_set_reg(cpu, REG_CL, SIZE_BYTE, hd->sectors | ((last >> 8) << 6));
+                cpu_set_reg(cpu, REG_DH, SIZE_BYTE, hd->heads - 1);
+                cpu_set_reg(cpu, REG_DL, SIZE_BYTE, 1);             // number of fixed disks
+                break;
+            }
+            case 0x0C: {    // seek
+                u16 cylinder = ch | ((cl & 0xC0) << 2);
+                if (cylinder >= hd->cylinders || dh >= hd->heads)
+                    status = 0x04;
+                break;
+            }
+            case 0x41:      // no extensions for now... :)
+                status = 0x01;  
+                break;
+            default:
+                LOG(LOG_WARN, LOGC_BIOS, "INT 13h: unsupported fixed disk function %02Xh", ah);
+                status = 0x01;
+        }
+    }
+
+    // Write the status and error code if any
+    bios_bda_write8(bios, BDA_HD_STATUS, status);
+    cpu_set_reg(cpu, REG_AH, SIZE_BYTE, status);
+    bios_set_carry(cpu, status != 0);
+}
 /* INT 13h: diskette reset, status, CHS read, parameters, extensions check. */
 void bios_int13_disk(BIOS *bios, CPU *cpu) {
     // BIOS Interrupt 13h: Diskette
@@ -167,6 +310,12 @@ void bios_int13_disk(BIOS *bios, CPU *cpu) {
     u8 dl = cpu_get_reg(cpu, REG_DL, SIZE_BYTE);
     u8 ch = cpu_get_reg(cpu, REG_CH, SIZE_BYTE);
     u8 cl = cpu_get_reg(cpu, REG_CL, SIZE_BYTE);
+
+    // Route to hard disk interrupt handling
+    if(dl >= 0x80) {
+        disk_fixed(bios, cpu);
+        return;
+    }
 
     // Find the drive DL refers to
     FDCDrive *disk = NULL;
@@ -184,9 +333,7 @@ void bios_int13_disk(BIOS *bios, CPU *cpu) {
     switch(ah) {
         // Reset disk system
         case 0x00:
-            if(disk == NULL && dl >= 0x80)
-                status = 0x01;              // no hard disks here
-            else if(disk != NULL)
+            if(disk != NULL)
                 disk->disk_changed = false; // only when a disk is in the drive
             break;
         // Read the status of the last operation

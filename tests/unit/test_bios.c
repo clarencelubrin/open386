@@ -2888,17 +2888,18 @@ TEST_CASE(int13_00_01_reset_and_last_status) {
     TEST_ASSERT(!flag(EFLAGS_CF));
     TEST_ASSERT(at_caller());
 
-    // there is no hard disk: resetting drive 80h fails, and 01h hands that status back
+    // there is no hard disk: resetting drive 80h fails, and that status stays out of the floppy byte
     set16(REG_EAX, 0x0000);
     set8(REG_DL, 0x80);
     call(BIOS_INT_DISK);
     TEST_ASSERT(flag(EFLAGS_CF));
     TEST_ASSERT_EQ_U32(get8(REG_AH), 0x01);
-    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_FLOPPY_STATUS), 0x01);
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_HD_STATUS), 0x01);
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_FLOPPY_STATUS), 0x00);
     set16(REG_EAX, 0x0100);
     set8(REG_DL, 0x00);
     call(BIOS_INT_DISK);
-    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x01);
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x00);
     eject_disk();
 }
 TEST_CASE(int13_02_reads_one_sector) {
@@ -3103,7 +3104,7 @@ TEST_CASE(int13_15_follows_the_cmos_drive_types) {
 TEST_CASE(int13_15_leaves_success_as_the_last_status) {
     // Initial values
     fresh_ready();
-    disk_call(0x00, 0x80);                          // no hard disk: leaves status 01h
+    disk_call(0x41, 0x00);                          // no extensions: leaves status 01h
     TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_FLOPPY_STATUS), 0x01);
     disk_call(0x15, 0x00);
 
@@ -3159,7 +3160,7 @@ TEST_CASE(int13_16_reports_a_missing_drive) {
     // Initial values
     fresh_ready();
     insert_disk(SIZE_144M, false);
-    u8 dl_values[4] = {0x01, 0x02, 0x80, 0xFF};
+    u8 dl_values[4] = {0x01, 0x02, 0x03, 0x7F};     // 80h and up are fixed disks, which have no change line
 
     int count_wrong = 0;
     for(u8 i=0; i<4; i++) {
@@ -3773,6 +3774,338 @@ TEST_CASE(int13_18_needs_a_disk_and_a_drive) {
     disk_call(0x18, 0x01);                          // no drive B
     TEST_ASSERT_EQ_U32(get8(REG_AH), 0x01);
 }
+/* ---------------------------------------------------------------- INT 13h, fixed disk */
+
+#define HD_SMALL    65520u                          // 65 cylinders of 16 heads and 63 sectors
+#define HD_WIDE     302400u                         // 300 cylinders, more than CH alone can count
+
+/* give sector lba of the hard disk file the same pattern insert_disk uses */
+static void hd_put(u32 lba) {
+    u8 sector[512];
+    for(u32 i=0; i<512; i++)
+        sector[i] = pattern(lba, i);
+    FILE *f = fopen(hd_path, "r+b");
+    fseek(f, (long) lba * 512, SEEK_SET);
+    fwrite(sector, 1, 512, f);
+    fclose(f);
+}
+/* true if sector lba of the hard disk file holds value in every byte */
+static bool hd_holds(u32 lba, u8 value) {
+    u8 sector[512];
+    FILE *f = fopen(hd_path, "rb");
+    fseek(f, (long) lba * 512, SEEK_SET);
+    size_t n = fread(sector, 1, 512, f);
+    fclose(f);
+    for(u32 i=0; i<512; i++)
+        if(n != 512 || sector[i] != value) return false;
+    return true;
+}
+/* INT 13h on drive 80h with a CHS address, count sectors and a buffer at ES:BX */
+static bool hd_call(u8 ah, u16 cyl, u8 head, u8 sector, u8 count, u16 es, u16 bx) {
+    segment_load_real_mode(&m.cpu, SEG_ES, es);
+    set16(REG_EBX, bx);
+    set8(REG_AH, ah);
+    set8(REG_AL, count);
+    set8(REG_CH, cyl & 0xFF);
+    set8(REG_CL, (u8) (sector | ((cyl >> 8) << 6)));
+    set8(REG_DH, head);
+    set8(REG_DL, 0x80);
+    return call(BIOS_INT_DISK);
+}
+TEST_CASE(int13_fixed_02_reads_by_chs) {
+    // Initial values
+    fresh_ready();
+    insert_hard_disk(HD_SMALL);
+    hd_put(63);
+    set_flag(EFLAGS_CF, true);
+
+    TEST_ASSERT(hd_call(0x02, 0, 1, 1, 1, 0x1000, 0x0000));     // cylinder 0 head 1 sector 1 is LBA 63
+
+    // Expected
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x00);
+    TEST_ASSERT_EQ_U32(get8(REG_AL), 1);
+    TEST_ASSERT(memory_holds_sector(0x10000, 63));
+    TEST_ASSERT(at_caller());
+    eject_hard_disk();
+}
+TEST_CASE(int13_fixed_02_runs_over_heads_and_cylinders) {
+    // Initial values
+    fresh_ready();
+    insert_hard_disk(HD_SMALL);
+    for(u32 lba = 61; lba <= 64; lba++)
+        hd_put(lba);
+    hd_put(1007);
+    hd_put(1008);
+
+    // Expected: sector 63 is followed by sector 1 of the next head
+    hd_call(0x02, 0, 0, 62, 4, 0x1000, 0x0000);
+    TEST_ASSERT_EQ_U32(get8(REG_AL), 4);
+    u32 count_wrong = 0;
+    for(u8 i=0; i<4; i++)
+        if(!memory_holds_sector(0x10000 + i * 512, 61 + i))
+            count_wrong++;
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+
+    // and the last head by head 0 of the next cylinder
+    hd_call(0x02, 0, 15, 63, 2, 0x2000, 0x0000);
+    TEST_ASSERT(memory_holds_sector(0x20000, 1007));
+    TEST_ASSERT(memory_holds_sector(0x20200, 1008));
+    eject_hard_disk();
+}
+TEST_CASE(int13_fixed_02_takes_ten_bits_of_cylinder) {
+    fresh_ready();
+    insert_hard_disk(HD_WIDE);
+    hd_put(0);
+    hd_put(258048);                                 // cylinder 256 head 0 sector 1
+    hd_call(0x02, 256, 0, 1, 1, 0x1000, 0x0000);
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT(memory_holds_sector(0x10000, 258048));  // not cylinder 0
+    eject_hard_disk();
+}
+TEST_CASE(int13_fixed_02_moves_128_sectors_at_most) {
+    fresh_ready();
+    insert_hard_disk(HD_SMALL);
+    hd_put(127);
+    hd_call(0x02, 0, 0, 1, 128, 0x1000, 0x0000);    // exactly one segment
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AL), 128);
+    TEST_ASSERT(memory_holds_sector(0x10000 + 127 * 512, 127));
+    hd_call(0x02, 0, 0, 1, 129, 0x1000, 0x0000);
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x01);
+    TEST_ASSERT_EQ_U32(get8(REG_AL), 0);
+    eject_hard_disk();
+}
+TEST_CASE(int13_fixed_02_stops_at_the_end_of_the_disk) {
+    fresh_ready();
+    insert_hard_disk(HD_SMALL);
+    hd_put(HD_SMALL - 1);
+    hd_call(0x02, 64, 15, 63, 2, 0x1000, 0x0000);   // the last sector and one more
+
+    // Expected: what was read is reported
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x04);
+    TEST_ASSERT_EQ_U32(get8(REG_AL), 1);
+    TEST_ASSERT(memory_holds_sector(0x10000, HD_SMALL - 1));
+    eject_hard_disk();
+}
+TEST_CASE(int13_fixed_03_writes_to_the_image) {
+    // Initial values
+    fresh_ready();
+    insert_hard_disk(HD_SMALL);
+    fill_memory(0x10200, 0xE5);
+    set_flag(EFLAGS_CF, true);
+
+    TEST_ASSERT(hd_call(0x03, 1, 2, 3, 1, 0x1000, 0x0200));     // LBA 1008 + 126 + 2
+
+    // Expected
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x00);
+    TEST_ASSERT_EQ_U32(get8(REG_AL), 1);
+    TEST_ASSERT(hd_holds(1136, 0xE5));
+    TEST_ASSERT(hd_holds(1135, 0x00));
+    TEST_ASSERT(hd_holds(1137, 0x00));
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_HD_STATUS), 0x00);
+    eject_hard_disk();
+}
+TEST_CASE(int13_fixed_03_refuses_a_protected_image) {
+    // Initial values
+    fresh_ready();
+    insert_hard_disk(HD_SMALL);
+    m.hd.write_protected = true;                    // as an image that opens for reading only
+    fill_memory(0x10000, 0xE5);
+
+    hd_call(0x03, 0, 0, 2, 1, 0x1000, 0x0000);
+
+    // Expected
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x03);
+    TEST_ASSERT_EQ_U32(get8(REG_AL), 0);            // no sector was moved
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_HD_STATUS), 0x03);
+    TEST_ASSERT(hd_holds(1, 0x00));
+    eject_hard_disk();
+}
+TEST_CASE(int13_fixed_04_verifies_without_moving_data) {
+    fresh_ready();
+    insert_hard_disk(HD_SMALL);
+    hd_put(0);
+    fill_memory(0x10000, 0xE5);
+    hd_call(0x04, 0, 0, 1, 3, 0x1000, 0x0000);
+
+    // Expected: neither the memory nor the image changes
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AL), 3);
+    TEST_ASSERT_EQ_U32(mem_read8(&m.mem, 0x10000), 0xE5);
+    TEST_ASSERT(hd_holds(1, 0x00));
+    hd_call(0x04, 64, 15, 63, 2, 0x1000, 0x0000);   // runs off the disk
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x04);
+    TEST_ASSERT_EQ_U32(get8(REG_AL), 1);
+    eject_hard_disk();
+}
+TEST_CASE(int13_fixed_transfer_reports_errors) {
+    // Initial values
+    fresh_ready();
+    insert_hard_disk(HD_SMALL);
+    u16 bad[6][5] = {       // cylinder, head, sector, count, expected status
+        {0, 0, 1, 0, 0x01},     // zero sectors
+        {65, 0, 1, 1, 0x04},    // cylinder past the last
+        {0, 16, 1, 1, 0x04},    // head past the last
+        {0, 0, 0, 1, 0x04},     // sectors count from 1
+        {0, 0, 64, 1, 0x04},    // sector past the track
+        {256, 0, 1, 1, 0x04},   // cylinder bits in CL are not dropped
+    };
+
+    u32 count_wrong = 0;
+    for(u8 i=0; i<6; i++) {
+        hd_call(0x02, bad[i][0], (u8) bad[i][1], (u8) bad[i][2], (u8) bad[i][3], 0x1000, 0x0000);
+        if(!flag(EFLAGS_CF) || get8(REG_AH) != bad[i][4] || get8(REG_AL) != 0)
+            count_wrong++;
+    }
+
+    // Expected
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    hd_call(0x02, 0, 0, 1, 2, 0x1000, 0xFE00);      // the buffer passes the segment end
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x09);
+    eject_hard_disk();
+}
+TEST_CASE(int13_fixed_08_reports_the_last_chs) {
+    // Initial values
+    fresh_ready();
+    insert_hard_disk(HD_SMALL);
+    segment_load_real_mode(&m.cpu, SEG_ES, 0x1234);
+    set16(REG_EBX, 0x5678);
+    set16(REG_EDI, 0x9ABC);
+    set_flag(EFLAGS_CF, true);
+    TEST_ASSERT(disk_call(0x08, 0x80));
+
+    // Expected: the highest numbers, not the counts
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x00);
+    TEST_ASSERT_EQ_U32(get8(REG_CH), 64);
+    TEST_ASSERT_EQ_U32(get8(REG_CL), 63);
+    TEST_ASSERT_EQ_U32(get8(REG_DH), 15);
+    TEST_ASSERT_EQ_U32(get8(REG_DL), 1);            // one fixed disk
+    TEST_ASSERT_EQ_U32(get16(REG_EBX), 0x5678);     // the drive type is a floppy answer
+    TEST_ASSERT_EQ_U32(m.cpu.seg[SEG_ES].base, 0x12340);
+    TEST_ASSERT_EQ_U32(get16(REG_EDI), 0x9ABC);
+    TEST_ASSERT(at_caller());
+    eject_hard_disk();
+}
+TEST_CASE(int13_fixed_08_packs_the_high_cylinder_bits) {
+    fresh_ready();
+    insert_hard_disk(HD_WIDE);
+    disk_call(0x08, 0x80);
+    TEST_ASSERT_EQ_U32(get8(REG_CH), 0x2B);         // last cylinder 299 is 12Bh
+    TEST_ASSERT_EQ_U32(get8(REG_CL), 0x40 | 63);
+    eject_hard_disk();
+}
+TEST_CASE(int13_fixed_15_reports_a_fixed_disk_and_size) {
+    fresh_ready();
+    insert_hard_disk(HD_WIDE);
+    set_flag(EFLAGS_CF, true);
+    TEST_ASSERT(disk_call(0x15, 0x80));
+
+    // Expected: AH is the type, the sector count is in CX and DX
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x03);
+    TEST_ASSERT_EQ_U32(((u32) get16(REG_ECX) << 16) | get16(REG_EDX), HD_WIDE);
+    eject_hard_disk();
+}
+TEST_CASE(int13_fixed_15_reports_no_drive) {
+    fresh_ready();
+    set_flag(EFLAGS_CF, true);
+    disk_call(0x15, 0x80);                          // nothing attached
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x00);
+    insert_hard_disk(HD_SMALL);
+    disk_call(0x15, 0x81);                          // no second disk
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x00);
+    eject_hard_disk();
+}
+TEST_CASE(int13_fixed_housekeeping_calls_succeed) {
+    fresh_ready();
+    insert_hard_disk(HD_SMALL);
+    u8 functions[5] = {0x00, 0x0D, 0x10, 0x11, 0x14};   // reset, reset, ready, recalibrate, diagnostic
+
+    u32 count_wrong = 0;
+    for(u8 i=0; i<5; i++) {
+        set_flag(EFLAGS_CF, true);
+        disk_call(functions[i], 0x80);
+        if(flag(EFLAGS_CF) || get8(REG_AH) != 0x00)
+            count_wrong++;
+    }
+
+    // Expected
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    TEST_ASSERT(at_caller());
+    eject_hard_disk();
+}
+TEST_CASE(int13_fixed_0c_checks_the_cylinder_and_head) {
+    fresh_ready();
+    insert_hard_disk(HD_SMALL);
+    hd_call(0x0C, 64, 15, 1, 0, 0x0000, 0x0000);
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x00);
+    hd_call(0x0C, 65, 0, 1, 0, 0x0000, 0x0000);
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x04);
+    hd_call(0x0C, 0, 16, 1, 0, 0x0000, 0x0000);
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x04);
+    eject_hard_disk();
+}
+TEST_CASE(int13_fixed_keeps_its_own_status_byte) {
+    // Initial values
+    fresh_ready();
+    insert_hard_disk(HD_SMALL);
+    hd_call(0x02, 65, 0, 1, 1, 0x1000, 0x0000);     // fails with sector not found
+
+    // Expected: the floppy status is not disturbed
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_HD_STATUS), 0x04);
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_FLOPPY_STATUS), 0x00);
+    disk_call(0x01, 0x00);
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x00);
+    disk_call(0x01, 0x80);
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x04);
+    eject_hard_disk();
+}
+TEST_CASE(int13_fixed_needs_the_drive_to_exist) {
+    fresh_ready();
+    hd_call(0x02, 0, 0, 1, 1, 0x1000, 0x0000);      // nothing attached
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x01);
+    insert_hard_disk(HD_SMALL);
+    disk_call(0x08, 0x81);                          // no second disk
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x01);
+    eject_hard_disk();
+}
+TEST_CASE(int13_fixed_unknown_function_fails) {
+    fresh_ready();
+    insert_hard_disk(HD_SMALL);
+    disk_call(0x41, 0x80);                          // no extensions
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x01);
+    disk_call(0x05, 0x80);                          // no format of a fixed disk
+    TEST_ASSERT(flag(EFLAGS_CF));
+    TEST_ASSERT_EQ_U32(get8(REG_AH), 0x01);
+    eject_hard_disk();
+}
+TEST_CASE(int13_floppy_is_as_before_beside_a_hard_disk) {
+    fresh_ready();
+    insert_disk(SIZE_144M, false);
+    insert_hard_disk(HD_SMALL);
+    read_sectors(0, 0, 3, 1, 0x1000, 0x0000);       // floppy LBA 2
+    TEST_ASSERT(!flag(EFLAGS_CF));
+    TEST_ASSERT(memory_holds_sector(0x10000, 2));
+    disk_call(0x08, 0x00);
+    TEST_ASSERT_EQ_U32(get8(REG_BL), 4);            // still the 1.44 MB drive
+    TEST_ASSERT_EQ_U32(get8(REG_CL), 18);
+    eject_hard_disk();
+    eject_disk();
+}
 
 TEST_MAIN_BEGIN("bios")
 TEST_RUN(init_leaves_the_rest_of_the_machine_alone);
@@ -3971,5 +4304,24 @@ TEST_RUN(int13_18_accepts_the_geometry_of_the_image);
 TEST_RUN(int13_18_refuses_another_geometry);
 TEST_RUN(int13_18_follows_a_720k_image);
 TEST_RUN(int13_18_needs_a_disk_and_a_drive);
+TEST_RUN(int13_fixed_02_reads_by_chs);
+TEST_RUN(int13_fixed_02_runs_over_heads_and_cylinders);
+TEST_RUN(int13_fixed_02_takes_ten_bits_of_cylinder);
+TEST_RUN(int13_fixed_02_moves_128_sectors_at_most);
+TEST_RUN(int13_fixed_02_stops_at_the_end_of_the_disk);
+TEST_RUN(int13_fixed_03_writes_to_the_image);
+TEST_RUN(int13_fixed_03_refuses_a_protected_image);
+TEST_RUN(int13_fixed_04_verifies_without_moving_data);
+TEST_RUN(int13_fixed_transfer_reports_errors);
+TEST_RUN(int13_fixed_08_reports_the_last_chs);
+TEST_RUN(int13_fixed_08_packs_the_high_cylinder_bits);
+TEST_RUN(int13_fixed_15_reports_a_fixed_disk_and_size);
+TEST_RUN(int13_fixed_15_reports_no_drive);
+TEST_RUN(int13_fixed_housekeeping_calls_succeed);
+TEST_RUN(int13_fixed_0c_checks_the_cylinder_and_head);
+TEST_RUN(int13_fixed_keeps_its_own_status_byte);
+TEST_RUN(int13_fixed_needs_the_drive_to_exist);
+TEST_RUN(int13_fixed_unknown_function_fails);
+TEST_RUN(int13_floppy_is_as_before_beside_a_hard_disk);
 if(m.mem.ram) mem_destroy(&m.mem);
 TEST_MAIN_END()
