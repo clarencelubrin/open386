@@ -4106,6 +4106,155 @@ TEST_CASE(int13_floppy_is_as_before_beside_a_hard_disk) {
     eject_hard_disk();
     eject_disk();
 }
+/* ---------------------------------------------------------------- boot order */
+
+/* byte i of sector 0 of the hard disk made below, never what the floppy holds there */
+static u8 hd_boot_byte(u32 i) {
+    return (u8) ~pattern(0, i);
+}
+/* a hard disk whose sector 0 has code bytes and an empty partition table, a bootable one ends with 55h AAh */
+static void insert_boot_hard_disk(bool bootable) {
+    insert_hard_disk(HD_SMALL);
+    hd_detach(&m.hd);                               // written while closed, so no stale buffer is read back
+    u8 sector[512] = {0};
+    for(u32 i=0; i<0x1BE; i++)
+        sector[i] = hd_boot_byte(i);
+    sector[510] = bootable ? 0x55 : 0x00;
+    sector[511] = bootable ? 0xAA : 0x00;
+    FILE *f = fopen(hd_path, "r+b");
+    fwrite(sector, 1, 512, f);
+    fclose(f);
+    hd_attach(&m.hd, hd_path);
+}
+static void boot_order(u8 first, u8 second) {
+    m.bios.boot_order[0] = first;
+    m.bios.boot_order[1] = second;
+}
+/* true if the CPU was handed to a boot sector at 0000h 7C00h */
+static bool handed_over(void) {
+    return !m.cpu.halted && m.cpu.seg[SEG_CS].selector == BIOS_BOOT_SEGMENT && m.cpu.eip == BIOS_BOOT_OFFSET &&
+           mem_read16(&m.mem, 0x7DFE) == BIOS_BOOT_SIGNATURE;
+}
+TEST_CASE(boot_order_defaults_to_floppy_then_disk) {
+    fresh();
+    TEST_ASSERT_EQ_U32(m.bios.boot_order[0], 0x00);
+    TEST_ASSERT_EQ_U32(m.bios.boot_order[1], 0x80);
+}
+TEST_CASE(post_boots_the_hard_disk_without_a_floppy) {
+    // Initial values
+    fresh();
+    insert_boot_hard_disk(true);
+    bios_post(&m.bios);
+
+    // Expected: sector 0 of the disk is at 0000h 7C00h and DL names the disk
+    TEST_ASSERT(handed_over());
+    u32 count_wrong = 0;
+    for(u32 i=0; i<0x1BE; i++)
+        if(mem_read8(&m.mem, 0x7C00 + i) != hd_boot_byte(i))
+            count_wrong++;
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    TEST_ASSERT_EQ_U32(get8(REG_DL), 0x80);
+    TEST_ASSERT_EQ_U32(m.cpu.seg[SEG_SS].selector, 0x0000);
+    TEST_ASSERT(get16(REG_ESP) != 0);
+    TEST_ASSERT(flag(EFLAGS_IF));
+    eject_hard_disk();
+}
+TEST_CASE(boot_read_leaves_the_status_bytes) {
+    fresh();
+    insert_boot_hard_disk(true);
+    bios_post(&m.bios);
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_HD_STATUS), 0x00);       // the sector did not come through INT 13h
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_FLOPPY_STATUS), 0x00);
+    eject_hard_disk();
+}
+TEST_CASE(post_prefers_the_floppy_by_default) {
+    fresh();
+    insert_disk(SIZE_144M, true);
+    insert_boot_hard_disk(true);
+    bios_post(&m.bios);
+    TEST_ASSERT(handed_over());
+    TEST_ASSERT_EQ_U32(get8(REG_DL), 0x00);
+    TEST_ASSERT_EQ_U32(mem_read8(&m.mem, 0x7C00 + 100), pattern(0, 100));
+    eject_hard_disk();
+    eject_disk();
+}
+TEST_CASE(post_falls_back_from_an_unsigned_floppy) {
+    fresh();
+    insert_disk(SIZE_144M, false);
+    insert_boot_hard_disk(true);
+    bios_post(&m.bios);
+    TEST_ASSERT(handed_over());
+    TEST_ASSERT_EQ_U32(get8(REG_DL), 0x80);
+    TEST_ASSERT_EQ_U32(mem_read8(&m.mem, 0x7C00 + 100), hd_boot_byte(100));
+    eject_hard_disk();
+    eject_disk();
+}
+TEST_CASE(post_boots_the_disk_first_when_ordered) {
+    fresh();
+    insert_disk(SIZE_144M, true);
+    insert_boot_hard_disk(true);
+    boot_order(0x80, 0x00);
+    bios_post(&m.bios);
+    TEST_ASSERT(handed_over());
+    TEST_ASSERT_EQ_U32(get8(REG_DL), 0x80);
+    TEST_ASSERT_EQ_U32(mem_read8(&m.mem, 0x7C00 + 100), hd_boot_byte(100));
+    eject_hard_disk();
+    eject_disk();
+}
+TEST_CASE(post_falls_back_from_a_blank_hard_disk) {
+    fresh();
+    insert_disk(SIZE_144M, true);
+    insert_hard_disk(HD_SMALL);                     // all zeroes, as a new image is
+    boot_order(0x80, 0x00);
+    bios_post(&m.bios);
+    TEST_ASSERT(handed_over());
+    TEST_ASSERT_EQ_U32(get8(REG_DL), 0x00);
+    TEST_ASSERT_EQ_U32(mem_read8(&m.mem, 0x7C00 + 100), pattern(0, 100));
+    eject_hard_disk();
+    eject_disk();
+}
+TEST_CASE(post_halts_when_neither_device_boots) {
+    fresh();
+    insert_disk(SIZE_144M, false);
+    insert_boot_hard_disk(false);                   // code bytes but no signature
+    boot_order(0x80, 0x00);
+    bios_post(&m.bios);
+
+    // Expected
+    TEST_ASSERT(m.cpu.halted);
+    TEST_ASSERT(screen_shows(0, 0, "No bootable device."));
+    TEST_ASSERT_EQ_U32(mem_read8(&m.mem, 0x7C01), 0x00);    // neither sector was copied
+    eject_hard_disk();
+    eject_disk();
+}
+TEST_CASE(post_halts_with_only_a_blank_hard_disk) {
+    fresh();
+    insert_hard_disk(HD_SMALL);
+    boot_order(0x80, 0x00);
+    bios_post(&m.bios);
+    TEST_ASSERT(m.cpu.halted);
+    TEST_ASSERT(screen_shows(0, 0, "No bootable device."));
+    eject_hard_disk();
+}
+TEST_CASE(boot_skips_a_drive_number_that_does_not_exist) {
+    fresh();
+    insert_boot_hard_disk(true);
+    boot_order(0x81, 0x80);                         // there is no second hard disk
+    bios_post(&m.bios);
+    TEST_ASSERT(handed_over());
+    TEST_ASSERT_EQ_U32(get8(REG_DL), 0x80);
+    eject_hard_disk();
+}
+TEST_CASE(int19_from_a_guest_boots_the_hard_disk) {
+    fresh_ready();
+    insert_boot_hard_disk(true);
+    set8(REG_DL, 0x55);
+    TEST_ASSERT(call(BIOS_INT_BOOTSTRAP));
+    TEST_ASSERT(handed_over());                     // no IRET back to the caller
+    TEST_ASSERT_EQ_U32(get8(REG_DL), 0x80);
+    TEST_ASSERT_EQ_U32(mem_read8(&m.mem, 0x7C00 + 100), hd_boot_byte(100));
+    eject_hard_disk();
+}
 
 TEST_MAIN_BEGIN("bios")
 TEST_RUN(init_leaves_the_rest_of_the_machine_alone);
@@ -4323,5 +4472,16 @@ TEST_RUN(int13_fixed_keeps_its_own_status_byte);
 TEST_RUN(int13_fixed_needs_the_drive_to_exist);
 TEST_RUN(int13_fixed_unknown_function_fails);
 TEST_RUN(int13_floppy_is_as_before_beside_a_hard_disk);
+TEST_RUN(boot_order_defaults_to_floppy_then_disk);
+TEST_RUN(post_boots_the_hard_disk_without_a_floppy);
+TEST_RUN(boot_read_leaves_the_status_bytes);
+TEST_RUN(post_prefers_the_floppy_by_default);
+TEST_RUN(post_falls_back_from_an_unsigned_floppy);
+TEST_RUN(post_boots_the_disk_first_when_ordered);
+TEST_RUN(post_falls_back_from_a_blank_hard_disk);
+TEST_RUN(post_halts_when_neither_device_boots);
+TEST_RUN(post_halts_with_only_a_blank_hard_disk);
+TEST_RUN(boot_skips_a_drive_number_that_does_not_exist);
+TEST_RUN(int19_from_a_guest_boots_the_hard_disk);
 if(m.mem.ram) mem_destroy(&m.mem);
 TEST_MAIN_END()
