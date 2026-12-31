@@ -49,11 +49,12 @@ WEB_OPT     ?= -O3 -flto
 WEB_DIR     := $(BIN_DIR)/web
 WEB_OBJ_DIR := $(OBJ_DIR)/web
 WEB_OBJS    := $(patsubst src/%.c,$(WEB_OBJ_DIR)/%.o,$(SRCS) src/main.c)
-# Wanted both when compiling and when linking: the SDL2 port, and setjmp/longjmp done by the wasm engine itself
-WEB_FLAGS   := -sUSE_SDL=2 -sSUPPORT_LONGJMP=wasm
-WEB_CFLAGS  := $(CSTD) $(WARN) $(WEB_OPT) -Isrc -D_POSIX_C_SOURCE=200809L -Dopen386_WEB_SUPPORT -Dopen386_WITH_SDL $(WEB_FLAGS)
+# Wanted both when compiling and when linking: setjmp/longjmp done by the wasm engine itself
+WEB_FLAGS   := -sSUPPORT_LONGJMP=wasm
+WEB_CFLAGS  := $(CSTD) $(WARN) $(WEB_OPT) -Isrc -D_POSIX_C_SOURCE=200809L -Dopen386_WEB_SUPPORT $(WEB_FLAGS)
 # Guest RAM is one large allocation, so the heap must be able to grow. main is started by the page, not on load.
-WEB_LDFLAGS := $(WEB_OPT) $(WEB_FLAGS) -sALLOW_MEMORY_GROWTH -sINVOKE_RUN=0 -sENVIRONMENT=web \
+# The emulator is loaded by web/worker.js, on a thread of its own, never by the page itself.
+WEB_LDFLAGS := $(WEB_OPT) $(WEB_FLAGS) -sALLOW_MEMORY_GROWTH -sINVOKE_RUN=0 -sENVIRONMENT=worker \
                -sEXPORTED_RUNTIME_METHODS=callMain,FS,ccall --js-library web/library.js
 
 .PHONY: all test clean tests dirs web
@@ -86,7 +87,7 @@ test: tests
 test-asm: $(BIN_DIR)/run_asm $(ASM_BINS)
 > @set -e; for t in $(ASM_BINS); do echo "== $$t"; $(BIN_DIR)/run_asm $$t; done
 
-WEB_PAGE    := index.html style.css app.js      # copied as they are, next to the emulator
+WEB_PAGE    := index.html style.css app.js worker.js    # copied as they are, next to the emulator
 
 web: $(WEB_DIR)/open386.js $(addprefix $(WEB_DIR)/,$(WEB_PAGE))
 

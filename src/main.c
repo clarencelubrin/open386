@@ -17,8 +17,11 @@
 #include <emscripten.h>
 
 #define WEB_MAX_FRAME_NS    50000000ull     // most guest time one frame may ask for, 50 ms
-#define WEB_WORK_MS         10.0            // host time one frame may spend running the guest, out of 16.7 at 60 Hz
-#define WEB_CHUNK_CYCLES    20000u          // guest cycles between two looks at the host clock
+// Host time one frame may spend running the guest, out of 16.7 at 60 Hz
+// The emulator has a worker thread to itself, so no page waits on this. The rest of the frame is for
+// drawing it (about 3 ms for a full text screen) and for taking the page's messages: keys, mouse, a new disk.
+#define WEB_WORK_MS         12.0
+#define WEB_CHUNK_CYCLES    5000u           // guest cycles between two looks at the host clock, under 1 ms of work
 #define WEB_MAX_MHZ         10000           // the same limit -mhz has
 
 /* Implemented by the page (web/library.js) */

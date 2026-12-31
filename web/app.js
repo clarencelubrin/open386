@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// The page side of the web build: mounting images, the navbar, the log panel and alerts.
-// library.js is the other direction, the calls the emulator makes into this file.
+// The page side of the web build: mounting images, the navbar, the log panel, alerts, keyboard and mouse.
+// The emulator itself runs in a worker (worker.js) on a thread of its own, this file talks to it in messages.
 'use strict';
 const LOG_MAX_LINES = 1000;           // emulator messages kept for the log panel
 const ALERT_LOG_LINES = 6;            // how many of the latest ones an alert quotes
@@ -22,11 +22,9 @@ const logBox    = document.getElementById('log');
 const alertBox  = document.getElementById('alert');
 
 let ready = false;                    // the emulator is loaded and can take an image
-let machineStarted = false;           // set by the emulator once a machine is running
+let machineStarted = false;           // a machine is running in the worker, or was until it stopped
 let crashed = false;                  // the emulator itself failed, only a reload helps
 let imageName = null;                 // name of the mounted file, reused for the download
-let imagePath = null;                 // where that image is in the emulator's in-memory file system
-let imageSerial = 0;                  // every mounted image gets a path of its own
 let waitingFile = null;               // a file given before the emulator finished loading
 let mhz = DEFAULT_MHZ;                // clock speed of the machine, or of the next one
 const logLines = [];
@@ -71,42 +69,66 @@ function setDropTitle(text, busy) {
   dropzone.classList.toggle('busy', busy);
 }
 
-// The emulator's loader (open386.js) reads this object when it starts
-var Module = {
-  canvas,
-  print: log,
-  printErr: log,
-  onRuntimeInitialized() {
-    ready = true;
-    setDropTitle('Drop a floppy image here, or click to choose one', false);
-    if (waitingFile) mount(waitingFile);
-  },
-  // The next two are called from src/main.c, through web/library.js
-  onMachineStarted() {
-    machineStarted = true;
-  },
-  onMachineStopped(code) {
-    // The last frame stays on screen behind the alert, the disk can still be downloaded
-    showAlert('Machine stopped', stopReason(code) + ' Mount a floppy image to start again.', false);
-  },
-  onAbort(reason) {
-    crashed = true;
-    showAlert('The emulator crashed', String(reason || 'It stopped unexpectedly.') + ' Reload the page to start again.', true);
-  },
+// The emulator's worker. Its messages are listed at the top of worker.js.
+const worker = new Worker('worker.js');
+const pending = new Map();            // requests the worker has not answered yet, by id
+let requestSerial = 0;
+
+// Ask the worker for one of its requests and wait for the answer. Buffers in `transfer` are handed over, not copied.
+function ask(type, fields, transfer) {
+  return new Promise((resolve, reject) => {
+    const id = ++requestSerial;
+    pending.set(id, { resolve, reject });
+    worker.postMessage(Object.assign({ type, id }, fields), transfer || []);
+  });
+}
+function emulatorCrashed(reason) {
+  crashed = true;
+  for (const request of pending.values()) request.reject(new Error(reason));    // no answer will come
+  pending.clear();
+  showAlert('The emulator crashed', reason + ' Reload the page to start again.', true);
+}
+worker.onmessage = event => {
+  const message = event.data;
+  switch (message.type) {
+    case 'ready':
+      ready = true;
+      setDropTitle('Drop a floppy image here, or click to choose one', false);
+      if (waitingFile) mount(waitingFile);
+      break;
+    case 'log':
+      log(message.line);
+      break;
+    case 'stopped':
+      // The last frame stays on screen behind the alert, the disk can still be downloaded
+      showAlert('Machine stopped', stopReason(message.code) + ' Mount a floppy image to start again.', false);
+      break;
+    case 'crashed':
+      emulatorCrashed(message.reason || 'It stopped unexpectedly.');
+      break;
+    case 'reply': {
+      const request = pending.get(message.id);
+      if (!request) break;            // already given up on, the emulator crashed meanwhile
+      pending.delete(message.id);
+      if (message.error) request.reject(new Error(message.error));
+      else request.resolve(message);
+      break;
+    }
+  }
+};
+// The worker's script failed outside the emulator's own abort path, or could not be loaded at all
+worker.onerror = event => {
+  event.preventDefault();
+  emulatorCrashed(event.message || 'The emulator could not be loaded.');
 };
 
-// Copy a file into the emulator's file system, which is where it opens images from
-async function storeImage(file) {
-  const path = '/floppy' + (++imageSerial) + '.img';
-  Module.FS.writeFile(path, new Uint8Array(await file.arrayBuffer()));
-  return path;
-}
-function imageMounted(file, path) {
-  if (imagePath) Module.FS.unlink(imagePath);     // the previous disk is gone with its unsaved changes
-  imagePath = path;
-  imageName = file.name;
-  download.disabled = false;
-  document.title = file.name + ' - open386';
+// The worker draws the monitor itself: the canvas is handed over once, and its pixels are the worker's from then on
+if (canvas.transferControlToOffscreen) {
+  const monitor = canvas.transferControlToOffscreen();
+  worker.postMessage({ type: 'canvas', canvas: monitor }, [monitor]);
+} else {
+  crashed = true;
+  showAlert('This browser cannot run the emulator', 'It draws its screen from a worker thread, which this browser does not support. A current Chrome, Edge, Firefox or Safari does.', false);
 }
 
 // Give the emulator a floppy image: the first one boots the machine, a later one replaces what is running:
@@ -123,27 +145,27 @@ async function mount(file) {
   }
   waitingFile = null;
   logMark = logTotal;
-  if (!machineStarted) setDropTitle('Starting "' + file.name + '"…', true);
-  const path = await storeImage(file);
+  const first = !machineStarted;
+  if (first) setDropTitle('Starting "' + file.name + '"…', true);
+  // The worker copies the image into the emulator's file system, which is where it opens images from
+  const bytes = await file.arrayBuffer();
+  const answer = await ask('mount', { bytes, mhz }, [bytes]);
 
-  if (!machineStarted) {
-    // main either reports a running machine through onMachineStarted, or gives up and says why in the log
-    Module.callMain(['-fda', path, '-display', 'sdl', '-mhz', String(mhz)]);
-    if (!machineStarted) {
-      Module.FS.unlink(path);
-      setDropTitle('Drop a floppy image here, or click to choose one', false);
-      showAlert('Could not start', '"' + file.name + '" was not accepted as a floppy image. Try another one.', false);
-      return;
-    }
-    dropzone.hidden = true;           // from here on the stage is the guest's monitor
-  } else if (Module.ccall('open386_web_mount', 'number', ['string', 'number'], [path, 1]) !== 0) {
-    // Refused: the drive is empty now, so put the disk that was in it back, without restarting
-    Module.FS.unlink(path);
-    Module.ccall('open386_web_mount', 'number', ['string', 'number'], [imagePath, 0]);
+  if (!answer.ok && !machineStarted) {
+    setDropTitle('Drop a floppy image here, or click to choose one', false);
+    showAlert('Could not start', '"' + file.name + '" was not accepted as a floppy image. Try another one.', false);
+    return;
+  }
+  if (!answer.ok) {
+    // The worker has put the disk that was in the drive back, without restarting
     showAlert('Could not mount', '"' + file.name + '" was not accepted as a floppy image. "' + imageName + '" is still in the drive.', false);
     return;
   }
-  imageMounted(file, path);
+  machineStarted = true;
+  dropzone.hidden = true;             // from here on the stage is the guest's monitor
+  imageName = file.name;
+  download.disabled = false;
+  document.title = file.name + ' - open386';
   if (alertBox.open) alertBox.close();    // a "machine stopped" alert is answered by the new disk
 }
 
@@ -180,10 +202,10 @@ picker.addEventListener('change', () => {
   if (file) mount(file);
 });
 
-download.addEventListener('click', () => {
+download.addEventListener('click', async () => {
   download.blur();
   // The current state of the disk, with everything the guest has written so far
-  const bytes = Module.FS.readFile(imagePath);
+  const { bytes } = await ask('download');
   const url = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }));
   const link = document.createElement('a');
   link.href = url;
@@ -205,11 +227,12 @@ function setSpeedMenuOpen(open) {
   if (open) speedChoices.find(choice => Number(choice.dataset.mhz) === mhz).focus();
   else if (document.activeElement) document.activeElement.blur();   // or keys typed for the guest would press it again
 }
-function setSpeed(value) {
+async function setSpeed(value) {
   if (value === mhz) return;
   if (machineStarted && !crashed) {
     logMark = logTotal;
-    if (Module.ccall('open386_web_set_mhz', 'number', ['number'], [value]) !== 0) {
+    const answer = await ask('speed', { mhz: value });
+    if (!answer.ok) {
       showAlert('Could not change the speed', 'The emulator did not accept ' + value + ' MHz.', false);
       return;
     }
@@ -244,7 +267,7 @@ document.addEventListener('keydown', event => {
   if (event.key === 'Escape' && !speedMenu.hidden) setSpeedMenuOpen(false);
 });
 
-// Log panel. The monitor's box changes with it, and the emulator only re-measures on a window resize.
+// Log panel. The monitor's box shrinks to make room, the frame is stretched into whatever size that is.
 function setLogOpen(open) {
   logPanel.hidden = !open;
   document.body.classList.toggle('log-open', open);
@@ -253,7 +276,6 @@ function setLogOpen(open) {
   logToggle.dataset.tip = tip;
   logToggle.setAttribute('aria-label', tip);
   if (open) renderLog();
-  window.dispatchEvent(new Event('resize'));
 }
 logToggle.addEventListener('click', () => {
   logToggle.blur();
@@ -261,10 +283,131 @@ logToggle.addEventListener('click', () => {
 });
 document.getElementById('log-close').addEventListener('click', () => setLogOpen(false));
 
-// Navbar: always there, except while the guest holds the pointer (a click on the monitor gives it, Esc takes it back)
+// Keyboard. A key travels to the worker as its scan code set 1 make code, the number a PC keyboard sends
+// for that position, whatever letter the visitor's layout prints on it. KEY_EXTENDED marks the keys the
+// enhanced keyboard added, which send an E0h prefix first.
+const KEY_EXTENDED = 0x100;
+const KEYS = {
+  Escape: 0x01,
+  Digit1: 0x02, Digit2: 0x03, Digit3: 0x04, Digit4: 0x05, Digit5: 0x06,
+  Digit6: 0x07, Digit7: 0x08, Digit8: 0x09, Digit9: 0x0A, Digit0: 0x0B,
+  Minus: 0x0C, Equal: 0x0D, Backspace: 0x0E, Tab: 0x0F,
+  KeyQ: 0x10, KeyW: 0x11, KeyE: 0x12, KeyR: 0x13, KeyT: 0x14,
+  KeyY: 0x15, KeyU: 0x16, KeyI: 0x17, KeyO: 0x18, KeyP: 0x19,
+  BracketLeft: 0x1A, BracketRight: 0x1B, Enter: 0x1C, ControlLeft: 0x1D,
+  KeyA: 0x1E, KeyS: 0x1F, KeyD: 0x20, KeyF: 0x21, KeyG: 0x22,
+  KeyH: 0x23, KeyJ: 0x24, KeyK: 0x25, KeyL: 0x26,
+  Semicolon: 0x27, Quote: 0x28, Backquote: 0x29, ShiftLeft: 0x2A, Backslash: 0x2B,
+  KeyZ: 0x2C, KeyX: 0x2D, KeyC: 0x2E, KeyV: 0x2F, KeyB: 0x30, KeyN: 0x31, KeyM: 0x32,
+  Comma: 0x33, Period: 0x34, Slash: 0x35, ShiftRight: 0x36, NumpadMultiply: 0x37,
+  AltLeft: 0x38, Space: 0x39, CapsLock: 0x3A,
+  F1: 0x3B, F2: 0x3C, F3: 0x3D, F4: 0x3E, F5: 0x3F, F6: 0x40, F7: 0x41, F8: 0x42, F9: 0x43, F10: 0x44,
+  NumLock: 0x45, ScrollLock: 0x46,
+  Numpad7: 0x47, Numpad8: 0x48, Numpad9: 0x49, NumpadSubtract: 0x4A,
+  Numpad4: 0x4B, Numpad5: 0x4C, Numpad6: 0x4D, NumpadAdd: 0x4E,
+  Numpad1: 0x4F, Numpad2: 0x50, Numpad3: 0x51, Numpad0: 0x52, NumpadDecimal: 0x53,
+  IntlBackslash: 0x56, F11: 0x57, F12: 0x58,
+  NumpadEnter: KEY_EXTENDED | 0x1C, ControlRight: KEY_EXTENDED | 0x1D,
+  NumpadDivide: KEY_EXTENDED | 0x35, AltRight: KEY_EXTENDED | 0x38,
+  Home: KEY_EXTENDED | 0x47, ArrowUp: KEY_EXTENDED | 0x48, PageUp: KEY_EXTENDED | 0x49,
+  ArrowLeft: KEY_EXTENDED | 0x4B, ArrowRight: KEY_EXTENDED | 0x4D, End: KEY_EXTENDED | 0x4F,
+  ArrowDown: KEY_EXTENDED | 0x50, PageDown: KEY_EXTENDED | 0x51,
+  Insert: KEY_EXTENDED | 0x52, Delete: KEY_EXTENDED | 0x53,
+};
+const heldKeys = new Set();           // codes of the keys that are down in the guest
+
+function onKey(event) {
+  const key = KEYS[event.code];
+  if (!key || !machineStarted || crashed) return;
+  const pressed = event.type === 'keydown';
+  if (pressed) {
+    // A press belongs to the page while an alert or the speed menu is open, or one of its buttons has focus
+    if (alertBox.open || !speedMenu.hidden) return;
+    if (event.target instanceof Element && event.target.closest('button, input, dialog')) return;
+    // Ctrl+Alt+G gives the pointer to the guest or takes it back, and is not seen by the guest
+    if (event.code === 'KeyG' && event.ctrlKey && event.altKey) {
+      event.preventDefault();
+      if (!event.repeat) setPointerCaptured(document.pointerLockElement !== canvas);
+      return;
+    }
+    heldKeys.add(event.code);
+  } else if (!heldKeys.delete(event.code)) {
+    return;                           // a release whose press the guest never saw
+  }
+  // The key is the guest's: F5 must not reload the page, nor Tab leave the monitor.
+  // F11, F12 and the Windows / Command key keep their meaning in the browser as well.
+  if (!event.metaKey && event.code !== 'F11' && event.code !== 'F12') event.preventDefault();
+  worker.postMessage({ type: 'key', key, pressed });
+}
+window.addEventListener('keydown', onKey);
+window.addEventListener('keyup', onKey);
+// The releases of keys held while the window loses focus never arrive here, so make them up
+window.addEventListener('blur', () => {
+  for (const code of heldKeys) worker.postMessage({ type: 'key', key: KEYS[code], pressed: false });
+  heldKeys.clear();
+});
+
+// Mouse. The guest has a PS/2 mouse, which reports motion and not a position, so the page first takes hold
+// of the pointer: a click on the monitor gives it to the guest, Esc or Ctrl+Alt+G takes it back.
+let mouseButtons = 0;                 // bit 0 left, bit 1 right, bit 2 middle: the browser and PS/2 count alike
+let mouseX = 0, mouseY = 0;           // motion not sent to the worker yet
+let mouseWaiting = false;             // a send is already planned for the next frame
+
+function setPointerCaptured(capture) {
+  if (!capture) {
+    document.exitPointerLock();
+    return;
+  }
+  const asked = canvas.requestPointerLock();
+  if (asked) asked.catch(() => {});   // refused, say right after an Esc: the next click asks again
+}
+function sendMouse() {
+  worker.postMessage({ type: 'mouse', dx: mouseX, dy: mouseY, buttons: mouseButtons });
+  mouseX = 0;
+  mouseY = 0;
+}
+canvas.addEventListener('mousedown', event => {
+  if (!machineStarted || crashed) return;
+  event.preventDefault();
+  // The click that gives the pointer away is not sent to the guest
+  if (document.pointerLockElement !== canvas) {
+    setPointerCaptured(true);
+    return;
+  }
+  mouseButtons = event.buttons & 7;
+  sendMouse();
+});
+canvas.addEventListener('mouseup', event => {
+  if (document.pointerLockElement !== canvas) return;
+  mouseButtons = event.buttons & 7;
+  sendMouse();
+});
+canvas.addEventListener('mousemove', event => {
+  if (document.pointerLockElement !== canvas) return;
+  mouseX += event.movementX;
+  mouseY += event.movementY;
+  // One message a frame, however often the mouse reports
+  if (mouseWaiting) return;
+  mouseWaiting = true;
+  requestAnimationFrame(() => {
+    mouseWaiting = false;
+    if (document.pointerLockElement === canvas && (mouseX !== 0 || mouseY !== 0)) sendMouse();
+  });
+});
+canvas.addEventListener('contextmenu', event => event.preventDefault());    // the right button is the guest's
+
+// Navbar: always there, except while the guest holds the pointer
 document.addEventListener('pointerlockchange', () => {
-  document.body.classList.toggle('captured', document.pointerLockElement !== null);
-  if (document.pointerLockElement && !speedMenu.hidden) setSpeedMenuOpen(false);
+  const captured = document.pointerLockElement === canvas;
+  document.body.classList.toggle('captured', captured);
+  if (captured && !speedMenu.hidden) setSpeedMenuOpen(false);
+  if (!captured && machineStarted && !crashed) {
+    // Forget held buttons, their release will never arrive here
+    mouseButtons = 0;
+    mouseX = 0;
+    mouseY = 0;
+    sendMouse();
+  }
 });
 
 document.getElementById('alert-reload').addEventListener('click', () => location.reload());
@@ -273,5 +416,6 @@ window.addEventListener('error', event => {
   if (event.message) showAlert('Something went wrong', event.message, machineStarted);
 });
 window.addEventListener('unhandledrejection', event => {
+  if (crashed) return;                // the crash alert is up already, this is a request it cut short
   showAlert('Something went wrong', String(event.reason), machineStarted);
 });
