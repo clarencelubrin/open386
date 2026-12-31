@@ -214,13 +214,13 @@ void bios_int10_video(BIOS *bios, CPU *cpu) {
             u32 es_base = cpu->seg[SEG_ES].base;
 
             if(al > 3) break;
-            if(dl >= 25 || dl >= 80) break;
+            if(dh >= 25 || dl >= 80) break;
             if(page != bios_bda_read8(bios, BDA_VIDEO_PAGE)) {
                 LOG(LOG_WARN, LOGC_BIOS, "INT 10h: write string to inactive page %02Xh", page);
                 break;
             }
 
-            u8 saved = bios_bda_read16(bios, BDA_CURSOR_POS + page * 2);
+            u16 saved = bios_bda_read16(bios, BDA_CURSOR_POS + page * 2);
             set_cursor(bios, page, dh, dl);
 
             for(u16 i=0; i<cx; i++) {

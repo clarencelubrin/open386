@@ -50,6 +50,8 @@ static u8  rtc[128],  rtc_index;
 static u8  scan_queue[16];
 static int scan_n, scan_pos;
 static u8  pic_isr, pic_mask;               // what the fake master PIC answers on ports 20h and 21h
+static u8  ac[32], ac_index;                // the fake attribute controller behind ports 3C0h and 3C1h
+static bool ac_data;                        // the next write to 3C0h is data, not an index
 
 static u32 fake_io_read(void *ctx, u16 port, u8 size) {
     (void) ctx;
@@ -59,7 +61,9 @@ static u32 fake_io_read(void *ctx, u16 port, u8 size) {
         case 0x21:  return pic_mask;
         case 0x60:  return scan_pos < scan_n ? scan_queue[scan_pos++] : 0x00;
         case 0x71:  return rtc[rtc_index & 0x7F];
+        case 0x3C1: return ac[ac_index];
         case 0x3D5: return crtc[crtc_index];
+        case 0x3DA: ac_data = false; return 0x00;   // reading the status resets the flip flop
         default:    return 0xFF;
     }
 }
@@ -73,6 +77,11 @@ static void fake_io_write(void *ctx, u16 port, u8 size, u32 value) {
     }
     switch(port) {
         case 0x70:  rtc_index  = (u8) value;        break;
+        case 0x3C0:
+            if(ac_data) ac[ac_index] = (u8) value;
+            else        ac_index = (u8) value & 0x1F;
+            ac_data = !ac_data;
+            break;
         case 0x3D4: crtc_index = (u8) value;        break;
         case 0x3D5: crtc[crtc_index] = (u8) value;  break;
         default:    break;
@@ -236,6 +245,10 @@ static void fresh(void) {
     crtc_index = rtc_index = 0;
     pic_isr  = 0x00;                                // nothing in service
     pic_mask = 0xB8;                                // as POST leaves it
+    memset(ac, 0, sizeof ac);
+    ac[0x10] = 0x0C;                                // mode 03h, line graphics and blink
+    ac_index = 0;
+    ac_data  = false;
     image_path[0] = '\0';
     stub = 0;
 
@@ -1381,6 +1394,337 @@ TEST_CASE(int10_11_unknown_subfunction_changes_nothing) {
     TEST_ASSERT_EQ_U32(changed_outside(1, 1, 0, 0), 0);
     TEST_ASSERT_EQ_U32(m.vga.vram[2]['A' * VGA_FONT_STRIDE + 7], 0xAA);     // plane 2 keeps the guest bytes
     TEST_ASSERT(at_caller());
+}
+
+/* ---------------------------------------------------------------- INT 10h probes and pages */
+
+#define STRING_AT   0x0700                          // where the write string cases keep their bytes
+
+/* INT 10h with AH and AL, the other registers as the case left them */
+static bool video(u8 ah, u8 al) {
+    set8(REG_AH, ah);
+    set8(REG_AL, al);
+    return call(BIOS_INT_VIDEO);
+}
+/* the cell at row, col of a page */
+static u16 page_cell(u8 page, u8 row, u8 col) {
+    return mem_read16(&m.mem, TEXT_BASE + (u32) page * 0x1000 + ((u32) row * 80 + col) * 2);
+}
+/* the BDA cursor of a page, row high byte, column low byte */
+static u16 page_cursor(u8 page) {
+    return bios_bda_read16(&m.bios, BDA_CURSOR_POS + page * 2);
+}
+static u16 crtc_start(void) {
+    return ((u16) crtc[0x0C] << 8) | crtc[0x0D];
+}
+/* INT 10h AH=13h on page 0 with n bytes of s copied to guest memory, cx is the character count */
+static bool write_string(u8 al, u8 attr, u8 row, u8 col, const char *s, u8 n, u16 cx) {
+    for(u8 i=0; i<n; i++)
+        mem_write8(&m.mem, STRING_AT + i, (u8) s[i]);
+    set8(REG_BH, 0);
+    set8(REG_BL, attr);
+    set16(REG_ECX, cx);
+    set8(REG_DH, row);
+    set8(REG_DL, col);
+    set16(REG_EBP, STRING_AT);                      // ES is 0000h
+    return video(0x13, al);
+}
+TEST_CASE(post_records_the_mode_control_byte) {
+    fresh_ready();
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_VIDEO_MODE_REG), 0x29);  // text, 80 columns, blink
+}
+TEST_CASE(int10_05_selects_the_page_and_start_address) {
+    fresh_ready();
+    TEST_ASSERT(video(0x05, 1));
+
+    // Expected: a page is 1000h bytes, which is 800h cells
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_VIDEO_PAGE), 1);
+    TEST_ASSERT_EQ_U32(bios_bda_read16(&m.bios, BDA_VIDEO_PAGE_OFF), 0x1000);
+    TEST_ASSERT_EQ_U32(crtc_start(), 0x0800);
+    video(0x0F, 0);
+    TEST_ASSERT_EQ_U32(get8(REG_BH), 1);            // the mode query reports it
+    TEST_ASSERT(at_caller());
+}
+TEST_CASE(int10_05_brings_the_cursor_of_the_new_page) {
+    // Initial values
+    fresh_ready();
+    place_cursor(1, 1);
+    set8(REG_BH, 1);
+    set8(REG_DH, 2);
+    set8(REG_DL, 5);
+    video(0x02, 0);                                 // page 1 is hidden, its cursor is only remembered
+    TEST_ASSERT_EQ_U32(page_cursor(1), 0x0205);
+    TEST_ASSERT_EQ_U32(writes_to(0x3D5), 0);
+
+    // Expected: the hardware cursor counts cells from the start of video memory
+    video(0x05, 1);
+    TEST_ASSERT_EQ_U32(crtc_cursor(), 0x0800 + 2 * 80 + 5);
+    video(0x05, 0);
+    TEST_ASSERT_EQ_U32(crtc_cursor(), 1 * 80 + 1);
+    TEST_ASSERT_EQ_U32(page_cursor(1), 0x0205);     // each page keeps its own
+}
+TEST_CASE(int10_05_ignores_a_page_past_7) {
+    fresh_ready();
+    video(0x05, 3);
+    port_log_n = 0;
+
+    video(0x05, 8);
+
+    // Expected
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_VIDEO_PAGE), 3);
+    TEST_ASSERT_EQ_U32(bios_bda_read16(&m.bios, BDA_VIDEO_PAGE_OFF), 0x3000);
+    TEST_ASSERT_EQ_U32(port_log_n, 0);              // nothing reached the CRTC
+}
+TEST_CASE(int10_02_on_the_visible_page_adds_its_start) {
+    fresh_ready();
+    video(0x05, 2);
+    set8(REG_BH, 2);
+    set8(REG_DH, 3);
+    set8(REG_DL, 4);
+    video(0x02, 0);
+    TEST_ASSERT_EQ_U32(page_cursor(2), 0x0304);
+    TEST_ASSERT_EQ_U32(crtc_cursor(), 0x1000 + 3 * 80 + 4);
+}
+TEST_CASE(teletype_follows_the_visible_page) {
+    fresh_ready();
+    video(0x05, 1);
+    set8(REG_BL, 0x07);
+    video(0x0E, 'A');
+
+    // Expected: drawn on page 1, page 0 is as it was
+    TEST_ASSERT_EQ_U32(page_cell(1, 0, 0) & 0xFF, 'A');
+    TEST_ASSERT_EQ_U32(cell(0, 0), BLANK);
+    TEST_ASSERT_EQ_U32(page_cursor(1), 0x0001);
+    TEST_ASSERT_EQ_U32(cursor(), 0x0000);
+    TEST_ASSERT_EQ_U32(crtc_cursor(), 0x0800 + 1);
+}
+TEST_CASE(int10_00_goes_back_to_page_0) {
+    fresh_ready();
+    video(0x05, 2);
+    video(0x00, 0x03);
+
+    // Expected
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_VIDEO_PAGE), 0);
+    TEST_ASSERT_EQ_U32(bios_bda_read16(&m.bios, BDA_VIDEO_PAGE_OFF), 0);
+    TEST_ASSERT_EQ_U32(crtc_cursor(), 0);           // not left at the start of page 2
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_VIDEO_MODE_REG), 0x29);
+}
+TEST_CASE(int10_0a_writes_the_character_only) {
+    // Initial values
+    fresh_ready();
+    place_cursor(2, 4);
+    poke_cell(2, 5, 0x1F41);                        // a cell with its own colours
+    set8(REG_BH, 0);
+    set8(REG_BL, 0x4E);                             // ignored in text mode
+    set16(REG_ECX, 3);
+    TEST_ASSERT(video(0x0A, 'B'));
+
+    // Expected
+    TEST_ASSERT_EQ_U32(cell(2, 3), BLANK);
+    TEST_ASSERT_EQ_U32(cell(2, 4), 0x0742);
+    TEST_ASSERT_EQ_U32(cell(2, 5), 0x1F42);         // attribute kept
+    TEST_ASSERT_EQ_U32(cell(2, 6), 0x0742);
+    TEST_ASSERT_EQ_U32(cell(2, 7), BLANK);
+    TEST_ASSERT_EQ_U32(cursor(), 0x0204);           // the cursor does not move
+}
+TEST_CASE(int10_0a_writes_to_the_page_in_bh) {
+    fresh_ready();
+    bios_bda_write16(&m.bios, BDA_CURSOR_POS + 2, 0x0102);  // page 1 cursor at row 1, column 2
+    set8(REG_BH, 1);
+    set16(REG_ECX, 1);
+    video(0x0A, 'Z');
+    TEST_ASSERT_EQ_U32(page_cell(1, 1, 2) & 0xFF, 'Z');
+    TEST_ASSERT_EQ_U32(cell(1, 2), BLANK);
+}
+TEST_CASE(int10_13_writes_with_the_attribute_in_bl) {
+    fresh_ready();
+    TEST_ASSERT(write_string(0x01, 0x1F, 5, 40, "AB", 2, 2));
+
+    // Expected
+    TEST_ASSERT_EQ_U32(cell(5, 40), 0x1F41);
+    TEST_ASSERT_EQ_U32(cell(5, 41), 0x1F42);
+    TEST_ASSERT_EQ_U32(cell(5, 42), BLANK);
+    TEST_ASSERT_EQ_U32(cursor(), 0x052A);           // left after the string
+    TEST_ASSERT_EQ_U32(crtc_cursor(), 5 * 80 + 42);
+    TEST_ASSERT(at_caller());
+}
+TEST_CASE(int10_13_obeys_control_codes) {
+    fresh_ready();
+    write_string(0x01, 0x07, 5, 10, "A\r\nB", 4, 4);
+
+    // Expected: CR and LF move, they are not drawn
+    TEST_ASSERT_EQ_U32(cell(5, 10) & 0xFF, 'A');
+    TEST_ASSERT_EQ_U32(cell(5, 11), BLANK);
+    TEST_ASSERT_EQ_U32(cell(6, 0) & 0xFF, 'B');
+    TEST_ASSERT_EQ_U32(cursor(), 0x0601);
+}
+TEST_CASE(int10_13_al_0_puts_the_cursor_back) {
+    fresh_ready();
+    place_cursor(9, 3);
+    write_string(0x00, 0x07, 5, 10, "AB", 2, 2);
+
+    // Expected: back where it was before the call, not at DH and DL
+    TEST_ASSERT(screen_shows(5, 10, "AB"));
+    TEST_ASSERT_EQ_U32(cursor(), 0x0903);
+    TEST_ASSERT_EQ_U32(crtc_cursor(), 9 * 80 + 3);
+}
+TEST_CASE(int10_13_reads_attribute_pairs) {
+    fresh_ready();
+    write_string(0x03, 0x70, 0, 0, "A\x1F" "B\x2E", 4, 2);   // CX counts characters, not bytes
+
+    // Expected: BL is not used
+    TEST_ASSERT_EQ_U32(cell(0, 0), 0x1F41);
+    TEST_ASSERT_EQ_U32(cell(0, 1), 0x2E42);
+    TEST_ASSERT_EQ_U32(cell(0, 2), BLANK);
+    TEST_ASSERT_EQ_U32(cursor(), 0x0002);
+}
+TEST_CASE(int10_13_scrolls_past_the_last_row) {
+    fresh_ready();
+    poke_cell(1, 0, 0x0758);                        // 'X' on row 1
+    write_string(0x01, 0x07, 24, 79, "AB", 2, 2);
+
+    // Expected: A filled the last cell, the screen moved up, B starts the new last row
+    TEST_ASSERT_EQ_U32(cell(0, 0) & 0xFF, 'X');
+    TEST_ASSERT_EQ_U32(cell(23, 79) & 0xFF, 'A');
+    TEST_ASSERT_EQ_U32(cell(24, 0) & 0xFF, 'B');
+    TEST_ASSERT_EQ_U32(cursor(), 0x1801);
+}
+TEST_CASE(int10_13_rejects_a_bad_mode_or_position) {
+    // Initial values
+    fresh_ready();
+    fill_screen();
+    place_cursor(9, 3);
+    u8 bad[3][3] = {{0x04, 5, 10}, {0x01, 25, 0}, {0x01, 5, 80}};   // AL, row, column
+
+    u32 count_wrong = 0;
+    for(u8 i=0; i<3; i++) {
+        write_string(bad[i][0], 0x1F, bad[i][1], bad[i][2], "AB", 2, 2);
+        if(cursor() != 0x0903 || changed_outside(1, 1, 0, 0) != 0)
+            count_wrong++;
+    }
+
+    // Expected
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+}
+TEST_CASE(int10_13_skips_a_page_that_is_not_shown) {
+    fresh_ready();
+    fill_screen();
+    write_string(0x01, 0x1F, 5, 10, "AB", 2, 2);    // sets BH to 0, replaced below
+    fill_screen();
+    place_cursor(9, 3);
+    set8(REG_BH, 1);
+    set16(REG_ECX, 2);
+    set8(REG_DH, 5);
+    set8(REG_DL, 10);
+    video(0x13, 0x01);
+
+    // Expected: neither page is written, neither cursor moves
+    TEST_ASSERT_EQ_U32(changed_outside(1, 1, 0, 0), 0);
+    TEST_ASSERT_EQ_U32(page_cell(1, 5, 10), 0x0000);
+    TEST_ASSERT_EQ_U32(cursor(), 0x0903);
+    TEST_ASSERT_EQ_U32(page_cursor(1), 0x0000);
+}
+TEST_CASE(int10_1210_reports_a_colour_vga_with_256k) {
+    fresh_ready();
+    set16(REG_EBX, 0xFF10);
+    set16(REG_ECX, 0xFFFF);
+    TEST_ASSERT(video(0x12, 0x00));
+
+    // Expected
+    TEST_ASSERT_EQ_U32(get8(REG_BH), 0x00);         // colour
+    TEST_ASSERT_EQ_U32(get8(REG_BL), 0x03);         // 256K, anything but 10h means EGA or better
+    TEST_ASSERT_EQ_U32(get16(REG_ECX), 0x0009);
+    TEST_ASSERT_EQ_U32(get16(REG_EAX), 0x1200);
+    TEST_ASSERT(at_caller());
+}
+TEST_CASE(int10_12_unknown_subfunction_changes_nothing) {
+    fresh_ready();
+    u8 subfunctions[4] = {0x00, 0x20, 0x30, 0x36};
+
+    u32 count_wrong = 0;
+    for(u8 i=0; i<4; i++) {
+        set16(REG_EBX, 0x5500 | subfunctions[i]);
+        set16(REG_ECX, 0x1234);
+        video(0x12, 0x02);
+        if(get16(REG_EAX) != 0x1202 || get16(REG_EBX) != (0x5500 | subfunctions[i]) || get16(REG_ECX) != 0x1234)
+            count_wrong++;
+    }
+
+    // Expected
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+}
+TEST_CASE(int10_1a00_reports_a_colour_vga) {
+    fresh_ready();
+    set16(REG_EBX, 0xFFFF);
+    TEST_ASSERT(video(0x1A, 0x00));
+
+    // Expected
+    TEST_ASSERT_EQ_U32(get16(REG_EAX), 0x1A1A);     // AL = 1Ah says the function exists
+    TEST_ASSERT_EQ_U32(get8(REG_BL), 0x08);         // active display
+    TEST_ASSERT_EQ_U32(get8(REG_BH), 0x00);         // no second display
+}
+TEST_CASE(int10_1a01_is_accepted_and_stores_nothing) {
+    fresh_ready();
+    set16(REG_EBX, 0x0001);                         // ask for a monochrome display
+    video(0x1A, 0x01);
+    TEST_ASSERT_EQ_U32(get8(REG_AL), 0x1A);
+    TEST_ASSERT_EQ_U32(get16(REG_EBX), 0x0001);
+
+    video(0x1A, 0x00);
+    TEST_ASSERT_EQ_U32(get16(REG_EBX), 0x0008);     // still the colour VGA
+}
+TEST_CASE(int10_1a_unknown_subfunction_changes_nothing) {
+    fresh_ready();
+    set16(REG_EBX, 0x1234);
+    video(0x1A, 0x02);
+    TEST_ASSERT_EQ_U32(get16(REG_EAX), 0x1A02);     // AL is not 1Ah
+    TEST_ASSERT_EQ_U32(get16(REG_EBX), 0x1234);
+}
+TEST_CASE(int10_1003_bl_0_gives_sixteen_backgrounds) {
+    fresh_ready();
+    set8(REG_BL, 0x00);
+    TEST_ASSERT(video(0x10, 0x03));
+
+    // Expected: only the blink bit changes, in the register and in its BDA copy
+    TEST_ASSERT_EQ_U32(ac[0x10], 0x04);
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_VIDEO_MODE_REG), 0x09);
+    TEST_ASSERT_EQ_U32(nth_write(0x3C0, 0), 0x30);  // the index keeps the display on
+    TEST_ASSERT_EQ_U32(writes_to(0x3C0), 2);
+    TEST_ASSERT_EQ_U32(get16(REG_EAX), 0x1003);
+}
+TEST_CASE(int10_1003_bl_1_turns_blink_back_on) {
+    fresh_ready();
+    set8(REG_BL, 0x00);
+    video(0x10, 0x03);
+    set8(REG_BL, 0x01);
+    video(0x10, 0x03);
+    TEST_ASSERT_EQ_U32(ac[0x10], 0x0C);
+    TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_VIDEO_MODE_REG), 0x29);
+}
+TEST_CASE(int10_1003_works_with_the_flip_flop_on_data) {
+    fresh_ready();
+    ac_data = true;                                 // a guest left the port half way
+    set8(REG_BL, 0x00);
+    video(0x10, 0x03);
+    TEST_ASSERT_EQ_U32(ac[0x10], 0x04);
+    TEST_ASSERT_EQ_U32(ac[0x00], 0x00);             // the mode byte did not land in another register
+}
+TEST_CASE(int10_10_unknown_subfunction_changes_nothing) {
+    fresh_ready();
+    u8 subfunctions[4] = {0x00, 0x02, 0x10, 0x12};
+
+    u32 count_wrong = 0;
+    for(u8 i=0; i<4; i++) {
+        set16(REG_EBX, 0x1234);
+        video(0x10, subfunctions[i]);
+        if(get16(REG_EBX) != 0x1234 || get8(REG_AL) != subfunctions[i])
+            count_wrong++;
+    }
+
+    // Expected
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    TEST_ASSERT_EQ_U32(writes_to(0x3C0), 0);
+    TEST_ASSERT_EQ_U32(ac[0x10], 0x0C);
 }
 
 /* ---------------------------------------------------------------- keyboard */
@@ -3098,6 +3442,31 @@ TEST_RUN(int10_1130_points_at_the_rom_font);
 TEST_RUN(int10_1130_reports_the_bda_height_and_rows);
 TEST_RUN(int10_1130_unknown_pointer_changes_nothing);
 TEST_RUN(int10_11_unknown_subfunction_changes_nothing);
+TEST_RUN(post_records_the_mode_control_byte);
+TEST_RUN(int10_05_selects_the_page_and_start_address);
+TEST_RUN(int10_05_brings_the_cursor_of_the_new_page);
+TEST_RUN(int10_05_ignores_a_page_past_7);
+TEST_RUN(int10_02_on_the_visible_page_adds_its_start);
+TEST_RUN(teletype_follows_the_visible_page);
+TEST_RUN(int10_00_goes_back_to_page_0);
+TEST_RUN(int10_0a_writes_the_character_only);
+TEST_RUN(int10_0a_writes_to_the_page_in_bh);
+TEST_RUN(int10_13_writes_with_the_attribute_in_bl);
+TEST_RUN(int10_13_obeys_control_codes);
+TEST_RUN(int10_13_al_0_puts_the_cursor_back);
+TEST_RUN(int10_13_reads_attribute_pairs);
+TEST_RUN(int10_13_scrolls_past_the_last_row);
+TEST_RUN(int10_13_rejects_a_bad_mode_or_position);
+TEST_RUN(int10_13_skips_a_page_that_is_not_shown);
+TEST_RUN(int10_1210_reports_a_colour_vga_with_256k);
+TEST_RUN(int10_12_unknown_subfunction_changes_nothing);
+TEST_RUN(int10_1a00_reports_a_colour_vga);
+TEST_RUN(int10_1a01_is_accepted_and_stores_nothing);
+TEST_RUN(int10_1a_unknown_subfunction_changes_nothing);
+TEST_RUN(int10_1003_bl_0_gives_sixteen_backgrounds);
+TEST_RUN(int10_1003_bl_1_turns_blink_back_on);
+TEST_RUN(int10_1003_works_with_the_flip_flop_on_data);
+TEST_RUN(int10_10_unknown_subfunction_changes_nothing);
 TEST_RUN(kbd_buffer_holds_15_keys_in_order);
 TEST_RUN(kbd_buffer_peek_leaves_the_key);
 TEST_RUN(irq1_queues_scan_code_and_ascii);
