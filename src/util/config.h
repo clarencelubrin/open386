@@ -16,8 +16,12 @@ enum display_kind {
     DISPLAY_WEB       // canvas of the web build's page
 };
 
+#define CONFIG_MAX_FLOPPIES 16  // images one drive can be given, -fda once for each
+
 typedef struct config {
-    const char *floppy_a_path;
+    const char *floppy_a_path;       // the image in drive A at power on, the first -fda
+    const char *floppy_a_list[CONFIG_MAX_FLOPPIES];  // every -fda in order, the swap key steps through them
+    u8          floppy_a_count;
     const char *floppy_b_path;
     const char *hd_path;             // optional IDE image (M7+)
     const char *bios_rom_path;       // NULL = built-in HLE BIOS

@@ -97,7 +97,13 @@ int config_parse_args(Config *cfg, int argc, char **argv) {
             exit(EXIT_SUCCESS);
         } else if (!strcmp(a, "-fda")) {    // Set floppy file for a
             NEED_ARG();                     // Return an error if there is no arguments passed in the flag
-            cfg->floppy_a_path = argv[i];
+            if (cfg->floppy_a_count == CONFIG_MAX_FLOPPIES) {
+                fprintf(stderr, "open386: too many -fda images (at most %d)\n", CONFIG_MAX_FLOPPIES);
+                return -1;
+            }
+            // The first one starts in the drive, the rest wait for the swap key
+            cfg->floppy_a_list[cfg->floppy_a_count++] = argv[i];
+            if (!cfg->floppy_a_path) cfg->floppy_a_path = argv[i];
         } else if (!strcmp(a, "-fdb")) {    // Set floppy file for b
             NEED_ARG(); 
             cfg->floppy_b_path = argv[i];
@@ -202,6 +208,8 @@ void config_print_usage(const char *argv0) {
     fprintf(stderr,
         "usage: %s [options]\n"
         "  -fda FILE         floppy A image (1.44 MB)         -fdb FILE   floppy B image\n"
+        "                    repeat -fda to queue more disks for drive A, the swap key puts the next one in\n"
+        "                    (Ctrl+Alt+F in the sdl window, Ctrl+\\ in the terminal)\n"
         "  -hda FILE         hard disk image, through the BIOS only\n"
         "  -bios FILE        real BIOS ROM instead of the built-in HLE BIOS (M6+)\n"
         "  -m MB             RAM in MiB (default 64; '64M' accepted)\n"
