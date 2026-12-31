@@ -111,6 +111,54 @@ static u32 disk_transfer(BIOS *bios, CPU *cpu, u8 op) {
     cpu_set_reg(cpu, REG_AL, SIZE_BYTE, done);   // sectors actually transferred
     return status;
 }
+static u32 disk_format(BIOS *bios, CPU *cpu) {
+    Machine *m = bios->m;
+
+    u8 count    = cpu_get_reg(cpu, REG_AL, SIZE_BYTE);
+    u8 cylinder = cpu_get_reg(cpu, REG_CH, SIZE_BYTE);
+    u8 head     = cpu_get_reg(cpu, REG_DH, SIZE_BYTE);
+    u8 dl       = cpu_get_reg(cpu, REG_DL, SIZE_BYTE);
+    u16 bx      = cpu_get_reg(cpu, REG_EBX, SIZE_WORD);
+    u32 es_base = cpu->seg[SEG_ES].base;
+
+    // Set disk if dl<2 and drive is present
+    FDCDrive *disk = NULL;
+    if(dl < 2 && m->fdc.drives[dl].present)
+        disk = &m->fdc.drives[dl];
+
+    // Validate the disk to be formatted
+    if(dl >= 2)      return 0x01;    // floppy only, hard disk later
+    if(disk == NULL) return 0x80;
+    if(count == 0)   return 0x01;
+    if(cylinder >= disk->cylinders || head >= disk->heads) return 0x04;
+    if(count != disk->sectors)   return 0x04;   // the image has a fixed track length
+    if(bx + count * 4 > 0x10000) return 0x09;   // field buffer runs past the segment
+
+    // Write the geometry to the ES:BX address field buffer
+    for(u8 i=0; i<count; i++) {
+        u32 addr = es_base + ((bx + i * 4) & 0xFFFF);
+        u8 c = mem_read8(cpu->mem, addr + 0); // cylinder
+        u8 h = mem_read8(cpu->mem, addr + 1); // head
+        u8 r = mem_read8(cpu->mem, addr + 2); // sector number, 1-based
+        u8 n = mem_read8(cpu->mem, addr + 3); // size code, 02h is 512 bytes
+        if(c != cylinder || h != head || r == 0 || r > disk->sectors || n != 0x02)
+            return 0x04;
+    }
+
+    // Fill byte
+    u16 table_off = mem_read16(cpu->mem, 0x1E * 4);     // vector 1Eh is a data pointer
+    u16 table_seg = mem_read16(cpu->mem, 0x1E * 4 + 2);
+    u8 fill = mem_read8(cpu->mem, (u32)table_seg * 16 + ((table_off + 8) & 0xFFFF));
+
+    u8 buffer[512];
+    memset(buffer, fill, 512);
+    for(u8 sector = 1; sector <= disk->sectors; sector++) {
+        int code = fdc_write_sectors_direct(&m->fdc, dl, cylinder, head, sector, 1, buffer);
+        if(code != FDC_DIRECT_OK)
+            return disk_status(code);   // 03h on a protected disk
+    }
+    return 0x00;
+}
 /* INT 13h: diskette reset, status, CHS read, parameters, extensions check. */
 void bios_int13_disk(BIOS *bios, CPU *cpu) {
     // BIOS Interrupt 13h: Diskette
