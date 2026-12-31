@@ -3,7 +3,7 @@
  * @file display.c
  * @author Lubrin, Clarence, U.
  * @details Display front-end selection, frame pacing and the key translation shared by the front ends.
- *          The machine talks to this layer only: it picks one DisplayOps table (none, term or sdl) and
+ *          The machine talks to this layer only: it picks one DisplayOps table (none, term, sdl or web) and
  *          forwards render and input calls to it.
  */
 #include <string.h>
@@ -44,6 +44,7 @@ static const DisplayOps *ops_for(enum display_kind kind) {
     switch(kind) {
         case DISPLAY_TERM:  return &display_term_ops;
         case DISPLAY_SDL:   return &display_sdl_ops;
+        case DISPLAY_WEB:   return &display_web_ops;
         case DISPLAY_NONE:
         default:            return &display_null_ops;
     }

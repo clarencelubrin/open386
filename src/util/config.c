@@ -140,8 +140,9 @@ int config_parse_args(Config *cfg, int argc, char **argv) {
             if (!strcmp(argv[i], "none"))      cfg->display = DISPLAY_NONE;     // Run in headless
             else if (!strcmp(argv[i], "term")) cfg->display = DISPLAY_TERM;     
             else if (!strcmp(argv[i], "sdl"))  cfg->display = DISPLAY_SDL;      // Run using SDL library
+            else if (!strcmp(argv[i], "web"))  cfg->display = DISPLAY_WEB;      // The page's canvas, web build only
             else {
-                fprintf(stderr, "open386: unknown display '%s' (none|term|sdl)\n", argv[i]);
+                fprintf(stderr, "open386: unknown display '%s' (none|term|sdl|web)\n", argv[i]);
                 return -1;
             }
         } else if (!strcmp(a, "-nographic")) {      // Set the display to headless mode
@@ -207,6 +208,7 @@ void config_print_usage(const char *argv0) {
         "  -cpu MODEL[,+f,-f]  i386dx | i386-icsos (default) | i486dx | pentium, with feature overrides\n"
         "  -mhz N            virtual core clock in MHz (default 33)\n"
         "  -display KIND     none | term (default) | sdl      -nographic  same as -display none\n"
+        "                    (and web, the page's canvas in the web build)\n"
         "  -boot a|c         boot order: floppy first (default) or disk first\n"
         "  -s                GDB stub on port 1234            -gdb PORT   GDB stub on PORT\n"
         "  -S                start stopped; wait for the debugger\n"

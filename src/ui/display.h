@@ -61,6 +61,7 @@ enum display_key {
 extern const DisplayOps display_null_ops;  /* headless */
 extern const DisplayOps display_term_ops;  /* curses text console */
 extern const DisplayOps display_sdl_ops;   /* SDL2 (compile-time optional) */
+extern const DisplayOps display_web_ops;   /* canvas of the page (web build only) */
 
 int display_create(Display *d, enum display_kind kind, const Config *cfg);
 void display_destroy(Display *d);

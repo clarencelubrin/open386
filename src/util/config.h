@@ -12,7 +12,8 @@
 enum display_kind {
     DISPLAY_NONE = 0, // headless; VGA text buffer can still be dumped
     DISPLAY_TERM,     // curses text console
-    DISPLAY_SDL       // SDL2 window, text + graphics modes (optional build)
+    DISPLAY_SDL,      // SDL2 window, text + graphics modes (optional build)
+    DISPLAY_WEB       // canvas of the web build's page
 };
 
 typedef struct config {
