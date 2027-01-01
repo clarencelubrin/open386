@@ -67,9 +67,9 @@ WEB_OBJS    := $(patsubst src/%.c,$(WEB_OBJ_DIR)/%.o,$(SRCS) src/main.c)
 WEB_FLAGS   := -sSUPPORT_LONGJMP=wasm
 WEB_CFLAGS  := $(CSTD) $(WARN) $(WEB_OPT) -Isrc -D_POSIX_C_SOURCE=200809L -Dopen386_WEB_SUPPORT $(WEB_FLAGS)
 # Guest RAM is one large allocation, so the heap must be able to grow. main is started by the page, not on load.
-# The emulator is loaded by web/worker.js, on a thread of its own, never by the page itself.
+# The emulator is loaded by web/js/worker.js, on a thread of its own, never by the page itself.
 WEB_LDFLAGS := $(WEB_OPT) $(WEB_FLAGS) -sALLOW_MEMORY_GROWTH -sINVOKE_RUN=0 -sENVIRONMENT=worker \
-               -sEXPORTED_RUNTIME_METHODS=callMain,FS,ccall --js-library web/library.js
+               -sEXPORTED_RUNTIME_METHODS=callMain,FS,ccall --js-library web/js/library.js
 
 .PHONY: all test clean tests dirs web
 
@@ -101,15 +101,16 @@ test: tests
 test-asm: $(BIN_DIR)/run_asm$(EXE) $(ASM_BINS)
 > @set -e; for t in $(ASM_BINS); do echo "== $$t"; $(BIN_DIR)/run_asm$(EXE) $$t; done
 
-WEB_PAGE    := index.html style.css app.js worker.js    # copied as they are, next to the emulator
+# The page, copied as it is. The emulator (open386.js, open386.wasm) is written to js/, next to the worker that loads it.
+WEB_PAGE    := index.html css/style.css js/app.js js/worker.js
 
-web: $(WEB_DIR)/open386.js $(addprefix $(WEB_DIR)/,$(WEB_PAGE))
+web: $(WEB_DIR)/js/open386.js $(addprefix $(WEB_DIR)/,$(WEB_PAGE))
 
 $(WEB_OBJ_DIR)/%.o: src/%.c
 > @mkdir -p $(dir $@)
 > $(EMCC) $(WEB_CFLAGS) -MMD -MP -c -o $@ $<
 
-$(WEB_DIR)/open386.js: $(WEB_OBJS) web/library.js
+$(WEB_DIR)/js/open386.js: $(WEB_OBJS) web/js/library.js
 > @mkdir -p $(dir $@)
 > $(EMCC) $(WEB_LDFLAGS) -o $@ $(WEB_OBJS)
 

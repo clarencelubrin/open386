@@ -105,7 +105,7 @@ var Module = {
   onRuntimeInitialized() {
     postMessage({ type: 'ready' });
   },
-  // The next two are called from src/main.c, through web/library.js
+  // The next two are called from src/main.c, through web/js/library.js
   onMachineStarted() {
     started = true;
   },
@@ -220,4 +220,4 @@ onmessage = event => {
   }
 };
 
-importScripts('open386.js');
+importScripts('open386.js');          // next to this file, and it looks for open386.wasm there as well
