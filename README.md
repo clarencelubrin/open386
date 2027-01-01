@@ -12,7 +12,9 @@ https://github.com/user-attachments/assets/60e7365f-372c-4a02-82b6-1c287745c61f
 
 [![License: GPL v2](https://img.shields.io/badge/license-GPLv2-blue.svg)](LICENSE)
 ![Language: C](https://img.shields.io/badge/language-C-00599C.svg?logo=c)
-![Platform: Linux](https://img.shields.io/badge/platform-linux-lightgrey.svg)
+![Platform: Linux](https://img.shields.io/badge/platform-linux-E95420.svg?logo=linux&logoColor=white)
+![Platform: Windows](https://img.shields.io/badge/platform-windows-0078D4.svg)
+[![Platform: Web](https://img.shields.io/badge/platform-web-654FF0.svg?logo=webassembly&logoColor=white)](https://clarencelubrin.github.io/open386/)
 ![Status: WIP](https://img.shields.io/badge/status-work_in_progress-orange.svg)
 
 </div>
@@ -49,13 +51,17 @@ means comparing two logs instead of guessing.
 | Package | Needed for |
 |---|---|
 | GCC (or Clang) with C11, GNU make 4.0+ | building anything |
-| ncurses, wide-character build (`ncursesw`) | the terminal display, `-display term` (the default) |
-| SDL2 | the window display, `-display sdl` |
+| SDL2 | the window display, `-display sdl` (the default) |
+| ncurses, wide-character build (`ncursesw`) | the terminal display, `-display term` |
 | NASM | the assembly tests, `make test-asm` |
 
 The Makefile finds the display libraries through their config scripts, `ncursesw6-config`
 and `sdl2-config`. Both ship in the development packages, so the runtime library alone is
 not enough.
+
+Open386 builds on Linux (WSL included) and on Windows. On Windows the compiler, make and SDL2
+come from [MSYS2](https://www.msys2.org/). The terminal display is not available there, the
+window display is.
 
 ## Setup
 
@@ -86,6 +92,17 @@ make --version | head -1 && ncursesw6-config --version && sdl2-config --version
 make must be 4.0 or newer. If either config script is "not found", that display will be
 left out of the build.
 
+### Windows
+
+Install [MSYS2](https://www.msys2.org/), open **MSYS2 UCRT64** from the Start menu and install
+the packages there:
+
+```bash
+pacman -S --needed git make mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-SDL2
+```
+
+Use the UCRT64 shell for building, the plain MSYS shell has no compiler on its path.
+
 ## Build
 
 Optional: Clean previous builds
@@ -113,6 +130,41 @@ Clean the build files (if you want to rebuild from source).
 make clean
 ```
 
+## Building on Windows
+
+In the **MSYS2 UCRT64** shell the commands are the same:
+
+```bash
+make
+```
+
+This writes `bin/open386.exe` and the unit tests. The program is a single file: SDL2 is linked
+into it, so it needs no DLL beside it and can be copied to another Windows PC. It keeps its
+console, so the log and the usage text show in the terminal it was started from.
+
+```
+bin\open386.exe -fda <FLOPPY_IMAGE>
+```
+
+The terminal display needs ncurses and is left out on Windows.
+
+### From WSL
+
+With MSYS2 installed on the Windows side, the Windows program can be built without leaving WSL:
+
+```bash
+make windows
+```
+
+```bash
+make windows-test
+```
+
+`make windows` copies the sources to a folder inside MSYS2, builds them with its compiler and
+leaves the result at `bin/open386.exe`. `make windows-test` also runs the unit tests on Windows.
+MSYS2 is looked for at `/mnt/c/msys64`, set `WIN_MSYS` if it is somewhere else. A program built
+this way takes Windows paths for its images, such as `C:\images\dos.img`.
+
 ## Building without a display library
 
 Detection is automatic, but either display can be forced off:
@@ -129,26 +181,30 @@ make clean && make CURSES=0
 
 ```
 usage: open386 [options]
-  -fda FILE           floppy A image (1.44 MB)
-  -fdb FILE           floppy B image
-  -hda FILE           IDE disk image (M7+)
-  -bios FILE          real BIOS ROM instead of the built-in HLE BIOS (M6+)
-  -m MB               RAM in MiB (default 64; '64M' accepted)
+  -fda FILE         floppy A image (1.44 MB)         -fdb FILE   floppy B image
+                    repeat -fda to queue more disks for drive A, the swap key puts the next one in
+                    (Ctrl+Alt+F in the sdl window, Ctrl+\ in the terminal)
+  -hda FILE         hard disk image, through the BIOS only
+  -int13-ext        INT 13h extensions for the hard disk (LBA access past the CHS limit)
+  -bios FILE        real BIOS ROM instead of the built-in HLE BIOS (M6+)
+  -m MB             RAM in MiB (default 64; '64M' accepted)
   -cpu MODEL[,+f,-f]  i386dx | i386-icsos (default) | i486dx | pentium, with feature overrides
-  -mhz N              virtual core clock in MHz (default 33)
-  -display KIND       none | term (default) | sdl
-  -nographic          same as -display none
-  -boot a|c           boot order: floppy first (default) or disk first
-  -s                  GDB stub on port 1234
-  -gdb PORT           GDB stub on PORT
-  -S                  start stopped; wait for the debugger
-  -trace LIST         cpu,regs,int,io,pf,task,bios,dev,mode,all
-  -trace-file FILE    write the trace to FILE
-  -max-insn N         stop after N instructions (tests)
-  -vga-dump FILE      headless: write the VGA text buffer here on exit
-  -log LEVEL          error | warn | info (default) | debug | trace
-  -h                  show this help
+  -mhz N            virtual core clock in MHz (default 33)
+  -display KIND     none | term | sdl (default)      -nographic  same as -display none
+                    (and web, the page's canvas in the web build)
+  -boot a|c         boot order: floppy first (default) or disk first, the other is the fallback
+  -s                GDB stub on port 1234            -gdb PORT   GDB stub on PORT
+  -S                start stopped; wait for the debugger
+  -trace LIST       cpu,regs,int,io,pf,task,bios,dev,mode,all   -trace-file FILE
+  -idle-skip        skip ahead while the guest only polls the BIOS clock or the retrace, for a host that
+                    holds guest time to real time (the web build). Elsewhere such a guest races.
+  -max-insn N       stop after N instructions (tests)
+  -vga-dump FILE    headless: write the VGA text buffer here on exit
+  -log LEVEL        error | warn | info (default) | debug | trace
+  -h                this help
 ```
+
+In the sdl window a click captures the mouse for the guest and Ctrl+Alt+G gives it back.
 
 ## Tests
 
@@ -161,6 +217,9 @@ Each test binary is placed in `bin/tests/` and can also be run on its own.
 ```
 ./bin/tests/test_ioport
 ```
+
+The same tests build and run on Windows, with `make test` in the MSYS2 UCRT64 shell or
+`make windows-test` from WSL.
 
 Tests for features from later milestones are reported as skipped until those milestones are implemented.
 

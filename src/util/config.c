@@ -20,7 +20,7 @@ void config_set_defaults(Config *cfg) {
     cfg->ram_mb           = 64;
     cfg->cpu_model        = "i386-icsos";
     cfg->core_mhz         = 33;
-    cfg->display          = DISPLAY_TERM;
+    cfg->display          = DISPLAY_SDL;
     cfg->boot_from_floppy = true;
 }
 
@@ -218,7 +218,7 @@ void config_print_usage(const char *argv0) {
         "  -m MB             RAM in MiB (default 64; '64M' accepted)\n"
         "  -cpu MODEL[,+f,-f]  i386dx | i386-icsos (default) | i486dx | pentium, with feature overrides\n"
         "  -mhz N            virtual core clock in MHz (default 33)\n"
-        "  -display KIND     none | term (default) | sdl      -nographic  same as -display none\n"
+        "  -display KIND     none | term | sdl (default)      -nographic  same as -display none\n"
         "                    (and web, the page's canvas in the web build)\n"
         "  -boot a|c         boot order: floppy first (default) or disk first, the other is the fallback\n"
         "  -s                GDB stub on port 1234            -gdb PORT   GDB stub on PORT\n"
