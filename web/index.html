@@ -6,7 +6,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>open386</title>
 <link rel="icon" href="data:,">
-<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="css/style.css">
 </head>
 <body>
   <!-- The guest's monitor. app.js hands it to the emulator's worker, which draws every frame on it. -->
@@ -146,7 +146,7 @@
     </form>
   </dialog>
 
-<!-- app.js starts worker.js, and that loads the emulator (open386.js, open386.wasm) on a thread of its own -->
-<script src="app.js"></script>
+<!-- js/app.js starts js/worker.js, and that loads the emulator (js/open386.js, js/open386.wasm) on a thread of its own -->
+<script src="js/app.js"></script>
 </body>
 </html>

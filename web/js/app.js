@@ -131,7 +131,7 @@ document.addEventListener('keydown', event => {
 });
 
 // The emulator's worker. Its messages are listed at the top of worker.js.
-const worker = new Worker('worker.js');
+const worker = new Worker('js/worker.js');      // from the page's folder, not from this file's
 const pending = new Map();            // requests the worker has not answered yet, by id
 let requestSerial = 0;
 

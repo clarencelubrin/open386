@@ -3,7 +3,7 @@
  * @file display_web.c
  * @author Lubrin, Clarence, U.
  * @details Front end of the web build (-Dopen386_WEB_SUPPORT), where the emulator runs in a worker of the
- *          page: frames go to the page's canvas through web/library.js, and the keys and mouse motion the
+ *          page: frames go to the page's canvas through web/js/library.js, and the keys and mouse motion the
  *          page collects come in through open386_web_key, open386_web_char and open386_web_mouse.
  *          In every other build init fails cleanly.
  */
@@ -20,7 +20,7 @@
 #define WEB_EVENT_MAX   256     // input events kept between two frames, later ones are dropped
 #define KEY_EXTENDED    0x100   // flag on a key: the make code is sent after an E0h prefix
 
-/* Implemented by the page's worker (web/library.js): draw width x height pixels of 4 bytes, R G B A */
+/* Implemented by the page's worker (web/js/library.js): draw width x height pixels of 4 bytes, R G B A */
 extern void open386_web_show_frame(const u32 *pixels, int width, int height);
 
 enum web_event_kind {

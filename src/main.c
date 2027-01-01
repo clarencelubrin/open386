@@ -24,7 +24,7 @@
 #define WEB_CHUNK_CYCLES    5000u           // guest cycles between two looks at the host clock, under 1 ms of work
 #define WEB_MAX_MHZ         10000           // the same limit -mhz has
 
-/* Implemented by the page (web/library.js) */
+/* Implemented by the page (web/js/library.js) */
 extern void open386_web_started(void);              // the machine is built and about to run
 extern void open386_web_stopped(int exit_code);     // the machine stopped, until the page restarts it
 
