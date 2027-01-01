@@ -130,7 +130,7 @@ void bios_post(BIOS *bios) {
         bios_bda_write8(bios, BDA_HD_COUNT, 1);
     }
     // bit 0 floppy present, bit 1 coprocessor, bits 5-4 = 10b 80x25 colour
-    u16 equipment = 0x0021;
+    u16 equipment = 0x0025;
     if(cpu_has_feature(cpu, CPUF_FPU_387)) equipment |= 0x0002;
     bios_bda_write16(bios, BDA_EQUIPMENT, equipment);
 
