@@ -362,19 +362,8 @@ async function setHardDisk(file) {
   const what = file ? 'Attaching "' + file.name + '" as the hard disk restarts the machine.'
                     : 'Removing the hard disk restarts the machine, and discards what the guest wrote to "' + hardDisk.name + '".';
   if (!(await confirmRestart(what))) return;
-  let path = null;
-  if (file) {
-    diskName.textContent = 'Reading "' + file.name + '"…';
-    let bytes;
-    try {
-      bytes = await file.arrayBuffer();
-    } catch (error) {
-      render();
-      showAlert('Could not read', '"' + file.name + '" could not be read into memory, it may be too large for this tab.', false);
-      return;
-    }
-    path = (await ask('store', { bytes, kind: 'disk' }, [bytes])).path;
-  }
+  // The worker gets the file itself and reads it as the guest goes, so its size does not matter here
+  const path = file ? (await ask('store', { file, kind: 'disk' })).path : null;
   if (machineStarted) {
     const answer = await ask('disk', { path });
     if (!answer.ok) {
@@ -481,13 +470,13 @@ function images() {
   return list;
 }
 async function downloadImage(image) {
-  const { bytes } = await ask('download', { path: image.path });
-  const url = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }));
+  const { blob } = await ask('download', { path: image.path });
+  const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = url;
   link.download = image.name;
   link.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  setTimeout(() => URL.revokeObjectURL(url), 60000);     // a large image takes the browser a while to start saving
 }
 download.addEventListener('click', () => {
   const menu = menuOf(download);
