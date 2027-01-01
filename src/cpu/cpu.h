@@ -150,6 +150,9 @@ int cpu_init(CPU *cpu, const CPUModel *model, PhysicalMemory *mem, IOBus *io, co
 void cpu_reset(CPU *cpu);                      /* architectural reset + model-specific values */
 /* Execute one instruction (or deliver one pending event). Returns cycles consumed. */
 u32 cpu_step(CPU *cpu);
+/* The two halves of cpu_step, for a loop that calls setjmp(cpu->exc_jmp) once for many steps */
+u32 cpu_step_armed(CPU *cpu);                  /* a step whose faults jump to the caller's setjmp */
+u32 cpu_step_caught(CPU *cpu);                 /* finishes the step after such a jump */
 void cpu_set_intr(CPU *cpu, bool level);
 void cpu_raise_nmi(CPU *cpu);
 enum cpu_mode cpu_get_mode(const CPU *cpu);
