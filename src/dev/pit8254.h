@@ -43,6 +43,7 @@ typedef struct pit_channel {
     bool status_latched;    // Frozen flag. true means next read retuns the status byte instead of count
     
     u64  last_update_cycle;
+    u64  gate_low_cycle;    // when GATE went low, the count stands still from there
     u64  next_event_cycle;
 } PITChannel;
 
