@@ -98,6 +98,8 @@ u32 kbd_io_read(void *ctx, u16 port, u8 size);
 void kbd_io_write(void *ctx, u16 port, u8 size, u32 value);
 /* Host input: scan code set 1 bytes (make/break), mouse motion/buttons. */
 void kbd_push_scancode(KBD8042 *kbd, u8 scancode);
+/* One key of several bytes (prefix and code, or a longer sequence), queued whole or not at all. */
+bool kbd_push_key(KBD8042 *kbd, const u8 *bytes, u8 count);
 void kbd_mouse_event(KBD8042 *kbd, s32 dx, s32 dy, u8 buttons);
 /* Moves the next byte into output_buffer only when OBF is clear, then raises IRQ1 or IRQ12 */
 void kbd_tick(KBD8042 *kbd, u64 now_cycles);   

@@ -28,7 +28,7 @@
 #define BIOS_TICKS_PER_DAY  0x1800B0u
 
 #define BIOS_STUB_BASE          0xE100
-#define BIOS_STUB_COUNT         23
+#define BIOS_STUB_COUNT         25
 #define BIOS_DISKETTE_TABLE     0xEFC7
 #define BIOS_FIXED_DISK_TABLE   0xE401      // 16 bytes, filled by POST when a hard disk is attached
 #define BIOS_FONT_8X16          0xD000
@@ -107,6 +107,7 @@ enum bios_vector {
     BIOS_RESUME_IRQ0        = 0xF0, // IRQ0, after the INT 1Ch hook
     BIOS_RESUME_IRQ1_KEY    = 0xF1, // IRQ1, after the INT 15h AH=4Fh hook
     BIOS_RESUME_IRQ1_BRK    = 0xF2, // IRQ1, after the INT 1Bh hook
+    BIOS_RESUME_IRQ12       = 0xF3, // IRQ12, after the guest's mouse handler
     BIOS_INT_UNHANDLED      = 0xFF  // catch-all stub: IRET
 };
 
@@ -153,6 +154,10 @@ typedef struct bios {
     bool skip_iret;
     u32  services_handled;
     u32  services_unhandled;
+    u16  mouse_handler_seg;   // far pointer to the guest's mouse handler, 0:0 = none
+    u16  mouse_handler_off;
+    u8   mouse_packet[3];     // bytes of the packet being collected
+    u8   mouse_have;          // how many of them have arrived, 0 to 2
 } BIOS;
 
 int bios_init(BIOS *bios, Machine *m);
@@ -181,6 +186,8 @@ void bios_irq1_keyboard(BIOS *bios, CPU *cpu);   /* scan code -> BDA keyboard bu
 void bios_irq1_key_resume(BIOS *bios, CPU *cpu);     /* IRQ1 after the INT 15h AH=4Fh hook */
 void bios_irq1_break_resume(BIOS *bios, CPU *cpu);   /* IRQ1 after the INT 1Bh hook */
 void bios_irq6_floppy(BIOS *bios, CPU *cpu);
+void bios_irq12_mouse(BIOS *bios, CPU *cpu);     /* packet bytes -> the handler set by INT 15h AX=C207h */
+void bios_irq12_resume(BIOS *bios, CPU *cpu);    /* IRQ12 after the mouse handler, restores and sends the EOI */
 void bios_unhandled(BIOS *bios, CPU *cpu, u8 vector);
 
 /* Helpers operating on the trapped frame (FLAGS image at SS:SP+4 in real mode). */

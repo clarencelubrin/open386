@@ -74,6 +74,9 @@ static u32 period(PITChannel *ch) {
 }
 /* CPU cycles since the anchor, converted to PIT ticks (rounds down) */
 static u64 ticks_since(PIT8254 *pit, PITChannel *ch, u64 now) {
+    // A low GATE stops the count where it was, or at the anchor when the count was written after that
+    if(!ch->gate)
+        now = ch->gate_low_cycle > ch->last_update_cycle ? ch->gate_low_cycle : ch->last_update_cycle;
     u64 c = now - ch->last_update_cycle;
     u64 hz = pit->core_hz;
     return (c / hz) * PIT_FREQ_HZ + 
@@ -109,6 +112,7 @@ static void ch_reset(PITChannel *ch, int i) {
     ch->out = false;
     ch->null_count = true;
     ch->last_update_cycle = 0;
+    ch->gate_low_cycle = 0;
     // Channels 0 and 1 have GATE wired high,
     // Channel 2's gate is port 61h bit 0, which starts as off
     ch->gate = (i != 2);
@@ -118,15 +122,65 @@ void pit_reset(PIT8254 *pit) {
     for(int i=0; i<3; i++)
         ch_reset(&pit->ch[i], i);
 }
+/* Set who is told the level of channel 2's OUT pin */
 void pit_set_speaker_callback(PIT8254 *pit, void (*cb)(void *ctx, bool level), void *ctx) {
-    O386_STUB_TODO(M4);
+    pit->speaker_out = cb;
+    pit->speaker_ctx = ctx;
 }
+/* Drive the GATE pin of a channel. Only channel 2 has one that moves, port 61h bit 0. */
 void pit_set_gate(PIT8254 *pit, u8 channel, bool level) {
-    O386_STUB_TODO(M4);
+    if(channel > 2) return;
+    PITChannel *ch = &pit->ch[channel];
+    if(ch->gate == level) return;       // no edge, and no clock needed before the machine has set one
+    u64 now = *pit->clock;
+
+    if(!level) {
+        // Falling edge, the count stands still from here
+        ch->gate = false;
+        ch->gate_low_cycle = now;
+    } else {
+        // Rising edge
+        // Modes 2 and 3 load the count again and start a new period
+        // The other modes carry on from where they stopped, so the anchor moves by the time spent low
+        bool counted_before = ch->gate_low_cycle > ch->last_update_cycle;
+        if(ch->mode == 2 || ch->mode == 3 || !counted_before)
+            ch->last_update_cycle = now;
+        else
+            ch->last_update_cycle += now - ch->gate_low_cycle;
+        ch->gate = true;
+        if(!ch->null_count && ch->mode != 0)
+            ch->next_event_cycle = now + cycles_for(pit, period(ch));
+    }
+    if(channel == 2 && pit->speaker_out)
+        pit->speaker_out(pit->speaker_ctx, pit_get_out(pit, 2));
 }
+/* Level of the OUT pin of a channel now, worked out from the count so no timer has to run for it */
 bool pit_get_out(const PIT8254 *pit, u8 channel) {
-    O386_STUB_TODO(M1);
-    return false;
+    if(channel > 2) return false;
+    // The helpers take the PIT without const, they only read it
+    PIT8254 *p = (PIT8254 *) pit;
+    PITChannel *ch = &p->ch[channel];
+    if(!pit->clock) return ch->out;
+
+    switch(ch->mode) {
+        case 0:
+            // Low from the count write until the count has run out, then high
+            if(ch->null_count) return ch->out;
+            return ticks_since(p, ch, *pit->clock) >= period(ch);
+        case 2:
+            // High, a low GATE holds it there
+            // The one tick it goes low at the end of a period is too short to matter to a reader
+            return true;
+        case 3: {
+            // High with no count yet or a low GATE, else high for the first half of each period
+            // An odd count stays high for the longer half
+            if(ch->null_count || !ch->gate) return true;
+            u64 n = period(ch);
+            return ticks_since(p, ch, *pit->clock) % n < (n + 1) / 2;
+        }
+        default:
+            return ch->out;
+    }
 }
 u32 pit_io_read(void *ctx, u16 port, u8 size) {
     PIT8254 *pit = (PIT8254 *) ctx;

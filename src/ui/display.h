@@ -59,6 +59,15 @@ enum display_key {
     DISPLAY_KEY_F12
 };
 
+/* A key of scan code set 1 as a front end names it, the make code with DISPLAY_SCAN_EXTENDED for an E0h prefix */
+#define DISPLAY_SCAN_EXTENDED   0x100
+#define DISPLAY_SCAN_KEYS       0x200
+
+/* Keys the guest believes are down, so a front end can release them when their release will never arrive */
+typedef struct held_keys {
+    bool down[DISPLAY_SCAN_KEYS];
+} HeldKeys;
+
 extern const DisplayOps display_null_ops;  /* headless */
 extern const DisplayOps display_term_ops;  /* curses text console */
 extern const DisplayOps display_sdl_ops;   /* SDL2 (compile-time optional) */
@@ -71,5 +80,9 @@ void display_present(Display *d, const VGA *vga);    /* now, for a host that pac
 bool display_poll(Display *d, KBD8042 *kbd);
 /* Host key (ASCII code or enum display_key) -> scan code set 1 bytes; returns the count, 0 unknown, -1 too small. */
 int display_key_to_scancode(int host_key, bool pressed, u8 *out, size_t out_len);
+/* Send the press or release of one key to the controller and remember it. False when the key did not go. */
+bool display_send_key(HeldKeys *held, KBD8042 *kbd, u16 key, bool pressed);
+/* Send the release of every key that is still down, for a window that lost the keyboard. */
+void display_release_held(HeldKeys *held, KBD8042 *kbd);
 
 #endif /* open386_UI_DISPLAY_H */

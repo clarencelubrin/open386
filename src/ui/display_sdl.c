@@ -20,7 +20,7 @@
 #define SDL_WINDOW_TITLE_GRAB   "open386 - Ctrl+Alt+G releases the mouse"
 #define SDL_WINDOW_WIDTH        720     // text mode 3 is 720x400, shown at 4:3
 #define SDL_WINDOW_HEIGHT       540
-#define KEY_EXTENDED            0x100   // table flag: the make code is sent after an E0h prefix
+#define KEY_EXTENDED            DISPLAY_SCAN_EXTENDED   // table flag: the make code is sent after an E0h prefix
 
 typedef struct {
     SDL_Window   *window;
@@ -29,6 +29,7 @@ typedef struct {
     u16  tex_width, tex_height; // size the texture was created with
     bool grabbed;               // host mouse is captured and feeds the PS/2 mouse
     u8   buttons;               // bit 0 left, bit 1 right, bit 2 middle
+    HeldKeys held;              // keys the guest believes are down, released when the window loses focus
     u32  pixels[VGA_RGB_MAX_WIDTH * VGA_RGB_MAX_HEIGHT];    // XRGB frame from vga_render_rgb
 } SDLState;
 
@@ -76,19 +77,21 @@ static const u16 scancode_set1[SDL_NUM_SCANCODES] = {
     [SDL_SCANCODE_RIGHT]     = KEY_EXTENDED | 0x4D, [SDL_SCANCODE_END]      = KEY_EXTENDED | 0x4F,
     [SDL_SCANCODE_DOWN]      = KEY_EXTENDED | 0x50, [SDL_SCANCODE_PAGEDOWN] = KEY_EXTENDED | 0x51,
     [SDL_SCANCODE_INSERT]    = KEY_EXTENDED | 0x52, [SDL_SCANCODE_DELETE]   = KEY_EXTENDED | 0x53,
+    // Print Screen without its fake shift, which is what the key sends while Shift or Ctrl is held
+    [SDL_SCANCODE_PRINTSCREEN] = KEY_EXTENDED | 0x37,
 };
 
+// Pause has no release and no table entry, the whole sequence goes out when the key is pressed
+static const u8 pause_sequence[6] = { 0xE1, 0x1D, 0x45, 0xE1, 0x9D, 0xC5 };
+
 /* helper: send one host key to the keyboard controller as scan code set 1 */
-static void push_key(KBD8042 *kbd, SDL_Scancode host, bool pressed) {
+static void push_key(SDLState *s, KBD8042 *kbd, SDL_Scancode host, bool pressed) {
     if((u32) host >= SDL_NUM_SCANCODES) return;
     u16 entry = scancode_set1[host];
     if(entry == 0) return;                      // no such key on the emulated keyboard
 
-    // A release is the make code with bit 7 set
-    // The E0h prefix comes first for both press and release
-    if(entry & KEY_EXTENDED)
-        kbd_push_scancode(kbd, 0xE0);
-    kbd_push_scancode(kbd, (u8) ((entry & 0x7F) | (pressed ? 0x00 : 0x80)));
+    // The prefix and the code go as one key, and the key is remembered while it is down
+    display_send_key(&s->held, kbd, entry, pressed);
 }
 /* helper: capture or release the host mouse, the title says how to get it back */
 static void set_grab(SDLState *s, bool grab) {
@@ -237,7 +240,13 @@ static bool sdl_poll_input(Display *d, KBD8042 *kbd) {
                         d->swap_floppy = true;
                     break;
                 }
-                push_key(kbd, host, pressed);
+                // Pause sends everything on the press and nothing on the release or while held
+                if(host == SDL_SCANCODE_PAUSE) {
+                    if(pressed && !e.key.repeat)
+                        kbd_push_key(kbd, pause_sequence, sizeof(pause_sequence));
+                    break;
+                }
+                push_key(s, kbd, host, pressed);
                 break;
             }
 
@@ -273,10 +282,12 @@ static bool sdl_poll_input(Display *d, KBD8042 *kbd) {
             }
 
             // Window lost focus
-            // Give the pointer back and forget held buttons, their release will never arrive here
+            // Release the held keys and buttons for the guest, their release will never arrive here
             case SDL_WINDOWEVENT:
-                if(e.window.event == SDL_WINDOWEVENT_FOCUS_LOST && s->grabbed) {
-                    set_grab(s, false);
+                if(e.window.event != SDL_WINDOWEVENT_FOCUS_LOST) break;
+                display_release_held(&s->held, kbd);
+                if(s->grabbed) {
+                    set_grab(s, false);     // give the pointer back
                     s->buttons = 0;
                     kbd_mouse_event(kbd, 0, 0, 0);
                 }

@@ -10,6 +10,7 @@
 #include <time.h>
 #include "ui/display.h"
 #include "dev/vga.h"
+#include "dev/kbd8042.h"
 #include "util/log.h"
 
 #define DISPLAY_FRAME_NS    (1000000000ull / 60)    // draw at most 60 frames per host second
@@ -177,4 +178,29 @@ int display_key_to_scancode(int host_key, bool pressed, u8 *out, size_t out_len)
     if(!pressed && modifier)
         out[n++] = (u8) (modifier | KEY_BREAK);
     return (int) n;
+}
+/* Send the press or release of one key to the controller and remember it. */
+bool display_send_key(HeldKeys *held, KBD8042 *kbd, u16 key, bool pressed) {
+    u8 code = key & 0x7F;
+    if(!held || !kbd || code == 0 || key >= DISPLAY_SCAN_KEYS) return false;
+
+    // A release is the make code with bit 7 set
+    // The E0h prefix comes first for both press and release
+    u8 bytes[2];
+    u8 count = 0;
+    if(key & DISPLAY_SCAN_EXTENDED)
+        bytes[count++] = 0xE0;
+    bytes[count++] = (u8) (code | (pressed ? 0x00 : 0x80));
+
+    // A key the controller refused never reached the guest, so its state stays as it was
+    if(!kbd_push_key(kbd, bytes, count)) return false;
+    held->down[key & ~0x80] = pressed;
+    return true;
+}
+/* Send the release of every key that is still down. */
+void display_release_held(HeldKeys *held, KBD8042 *kbd) {
+    if(!held || !kbd) return;
+    for(u16 key=0; key<DISPLAY_SCAN_KEYS; key++)
+        if(held->down[key])
+            display_send_key(held, kbd, key, false);
 }
