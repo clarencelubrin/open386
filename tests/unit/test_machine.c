@@ -12,7 +12,7 @@
 #include "ui/display.h"
 #include "util/hosttime.h"
 #include <stdlib.h>
-#include <unistd.h>
+#include "temp_file.h"
 
 #define CODE_BASE   0x1000u     // where the test program is placed, in conventional memory
 
@@ -63,17 +63,14 @@ static u32 bios_ticks_in_a_second(void) {
 #define DISK_720K   737280u
 #define DISK_1440K  1474560u
 
-static char disk_path[3][64];
+static char disk_path[3][TEMP_PATH_MAX];
 
 /* an empty floppy image of `size` bytes kept as disk `i` */
 static void make_disk(u8 i, u32 size) {
-    strcpy(disk_path[i], "/tmp/open386_swap_XXXXXX");
-    int fd = mkstemp(disk_path[i]);
-    if(fd < 0 || ftruncate(fd, size) != 0) {
+    if(!temp_sized(disk_path[i], "swap", size)) {
         printf("machine fixture: cannot make a floppy image\n");
         exit(1);
     }
-    close(fd);
 }
 /* a headless machine given `count` disks for drive A, 1.44 MB first and then 720 KB and 1.44 MB in turn */
 static void machine_with_disks(u8 count) {

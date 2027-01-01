@@ -4,7 +4,7 @@
  * @author Lubrin, Clarence, U.
  * @details Entry point. Parses the configuration, builds the machine, runs it.
  *          Target command line: open386 -fda ics-os/ics-os/ics-os-demo-floppy.img -m 64
- *          Built for the browser (`make web`, -Dopen386_WEB_SUPPORT) the page calls main once the disk image
+ *          Built for the browser (`make web`, -Dopen386_WEB_SUPPORT) the page calls main once a disk image
  *          is in place, and the browser then drives the machine one frame at a time.
  */
 #include <stdio.h>
@@ -24,9 +24,9 @@
 #define WEB_CHUNK_CYCLES    5000u           // guest cycles between two looks at the host clock, under 1 ms of work
 #define WEB_MAX_MHZ         10000           // the same limit -mhz has
 
-/* Implemented by the page (web/library.js) */
+/* Implemented by the page (web/js/library.js) */
 extern void open386_web_started(void);              // the machine is built and about to run
-extern void open386_web_stopped(int exit_code);     // the machine stopped, until another disk restarts it
+extern void open386_web_stopped(int exit_code);     // the machine stopped, until the page restarts it
 
 static Machine *web_machine;        // the one machine of this page
 static bool     web_looping;        // the browser is calling web_frame, false once the machine has stopped
@@ -64,7 +64,7 @@ static void web_frame(void) {
 
     // Stopped
     // The machine is left as it is instead of destroyed: closing the display would blank the canvas, and
-    // the last frame is what tells the user why the guest stopped. A new disk restarts this same machine.
+    // the last frame is what tells the user why the guest stopped. The page restarts this same machine.
     // The disk image needs no closing either, every guest write has already reached the file.
     emscripten_cancel_main_loop();
     web_looping = false;
@@ -88,25 +88,60 @@ static void web_restart(void) {
     else            web_start_loop(false);
 }
 /*
- * Called by the page: put another disk image in drive A. Returns 0 when it is in.
- * With `restart` the machine is then reset and boots from the new disk, also when it had stopped.
+ * Called by the page: put another disk image in drive A, the way a disk is changed by hand. Returns 0 when
+ * it is in. The machine keeps running, so a guest that asked for its next disk finds it there.
  */
-EMSCRIPTEN_KEEPALIVE int open386_web_mount(const char *path, int restart) {
+EMSCRIPTEN_KEEPALIVE int open386_web_mount(const char *path) {
     Machine *m = web_machine;
     if(!m) return -1;
     // The drive is left empty when the image is refused, the page then puts the previous one back
-    if(machine_attach_floppy(m, 0, path) != 0) return -1;
+    return machine_attach_floppy(m, 0, path) == 0 ? 0 : -1;
+}
+/* Called by the page: take the disk out of drive A. The machine keeps running. */
+EMSCRIPTEN_KEEPALIVE void open386_web_eject(void) {
+    if(web_machine) fdc_detach_image(&web_machine->fdc, 0);
+}
+/*
+ * Called by the page: attach a hard disk image, or take the hard disk away with an empty path.
+ * Returns 0 when that is done. The BIOS only looks for a hard disk while it starts, so with `restart`
+ * the machine is then reset, also when it had stopped. Without it the page is putting back the image
+ * a refused one has just replaced, and the guest must not notice.
+ */
+EMSCRIPTEN_KEEPALIVE int open386_web_hard_disk(const char *path, int restart) {
+    Machine *m = web_machine;
+    if(!m) return -1;
+    if(path == NULL || path[0] == '\0') hd_detach(&m->hd);
+    else if(hd_attach(&m->hd, path) != 0) return -1;     // no hard disk is attached now
     if(restart) web_restart();
     return 0;
 }
 /*
+ * Called by the page: choose the drive the BIOS tries first, the -boot of a machine that is already built.
+ * The other drive stays the fallback. Returns 0 when it is set, the machine restarts to boot in that order.
+ */
+EMSCRIPTEN_KEEPALIVE int open386_web_set_boot(int floppy_first) {
+    Machine *m = web_machine;
+    if(!m) return -1;
+    m->cfg.boot_from_floppy = floppy_first != 0;
+    m->bios.boot_order[0] = floppy_first ? 0x00 : 0x80;
+    m->bios.boot_order[1] = floppy_first ? 0x80 : 0x00;
+    web_restart();
+    return 0;
+}
+/*
  * Called by the page: change the virtual core clock, the -mhz of a machine that is already built.
- * Returns 0 when it is set. The machine restarts from the disk in drive A, also when it had stopped.
+ * Returns 0 when it is set. The machine restarts from its boot drive, also when it had stopped.
  */
 EMSCRIPTEN_KEEPALIVE int open386_web_set_mhz(int mhz) {
     Machine *m = web_machine;
     if(!m || mhz < 1 || mhz > WEB_MAX_MHZ) return -1;
     machine_set_core_mhz(m, (u32) mhz);
+    web_restart();
+    return 0;
+}
+/* Called by the page: the reset button. Returns 0 when the machine starts again, also when it had stopped. */
+EMSCRIPTEN_KEEPALIVE int open386_web_restart(void) {
+    if(!web_machine) return -1;
     web_restart();
     return 0;
 }
@@ -133,6 +168,8 @@ int main(int argc, char **argv) {
     // Such a host calls machine_start once, then for every frame
     // machine_frame_begin, machine_run_cycles (once, or in pieces while it has time left), machine_frame_end
     web_machine = m;
+    // The page can put a disk in drive A at any time, so the drive is fitted even when it starts empty
+    cmos_set_floppy_types(&m->cmos, 4, 0);
     open386_web_started();
     web_start_loop(true);
     return EXIT_SUCCESS;

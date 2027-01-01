@@ -10,7 +10,7 @@
  * (fdc.clock points at it) and a fake IRQ6 wire that records its level and edges.
  */
 #include <stdlib.h>
-#include <unistd.h>
+#include "temp_file.h"
 #include "test.h"
 #include "dev/fdc82077.h"
 #include "dev/dma8237.h"
@@ -35,7 +35,7 @@ static u64  clock_now;
 static bool irq_level;       // current level of the IRQ6 wire
 static int  rises, falls;    // edges seen on it
 static u8   last_irq;
-static char image_path[64];
+static char image_path[TEMP_PATH_MAX];
 
 static void fake_set_irq(void *ctx, u8 irq, bool level) {
     (void) ctx;
@@ -94,9 +94,8 @@ static u8 pattern(u32 lba, u32 i) {
     return (u8) (lba * 7 + i);
 }
 static void make_image(u32 size) {
-    strcpy(image_path, "/tmp/open386_fdc_XXXXXX");
-    int fd = mkstemp(image_path);
-    FILE *f = fdopen(fd, "wb");
+    temp_path(image_path, "fdc");
+    FILE *f = fopen(image_path, "wb");
     u8 sector[512];
     for(u32 lba = 0; lba < size / 512; lba++) {
         for(u32 i = 0; i < 512; i++)

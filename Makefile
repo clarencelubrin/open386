@@ -17,7 +17,21 @@ LDLIBS  += -lm
 SDL ?= $(if $(shell command -v sdl2-config 2>/dev/null),1,0)
 ifeq ($(SDL),1)
 CFLAGS  += -Dopen386_WITH_SDL $(shell sdl2-config --cflags)
+ifeq ($(OS),Windows_NT)
+# SDL goes inside the program, and -mwindows is left out so the program keeps its console
+LDLIBS  += $(filter-out -mwindows,$(shell sdl2-config --static-libs))
+else
 LDLIBS  += $(shell sdl2-config --libs)
+endif
+endif
+
+# Windows: one file that runs with no DLL beside it, and a console for the log and the usage text
+# The compiler adds .exe to what it writes, the targets carry it too so make sees they are up to date
+ifeq ($(OS),Windows_NT)
+LDLIBS  += -static -mconsole
+EXE     := .exe
+else
+EXE     :=
 endif
 
 # Curses terminal front end (src/ui/display_term.c): on when ncursesw is installed, `make CURSES=0` turns it off.
@@ -34,10 +48,10 @@ SRC_DIRS := src/util src/cpu src/mem src/io src/dev src/bios src/machine src/deb
 SRCS     := $(foreach d,$(SRC_DIRS),$(wildcard $(d)/*.c))
 LIB_OBJS := $(patsubst src/%.c,$(OBJ_DIR)/%.o,$(SRCS))
 MAIN_OBJ := $(OBJ_DIR)/main.o
-TARGET   := $(BIN_DIR)/open386
+TARGET   := $(BIN_DIR)/open386$(EXE)
 
 TEST_SRCS := $(wildcard tests/unit/test_*.c)
-TEST_BINS := $(patsubst tests/unit/%.c,$(BIN_DIR)/tests/%,$(TEST_SRCS))
+TEST_BINS := $(patsubst tests/unit/%.c,$(BIN_DIR)/tests/%$(EXE),$(TEST_SRCS))
 
 ASM_SRCS := $(wildcard tests/asm/*/*.asm)
 ASM_BINS := $(patsubst tests/asm/%.asm,$(BIN_DIR)/asm/%.bin,$(ASM_SRCS))
@@ -53,9 +67,9 @@ WEB_OBJS    := $(patsubst src/%.c,$(WEB_OBJ_DIR)/%.o,$(SRCS) src/main.c)
 WEB_FLAGS   := -sSUPPORT_LONGJMP=wasm
 WEB_CFLAGS  := $(CSTD) $(WARN) $(WEB_OPT) -Isrc -D_POSIX_C_SOURCE=200809L -Dopen386_WEB_SUPPORT $(WEB_FLAGS)
 # Guest RAM is one large allocation, so the heap must be able to grow. main is started by the page, not on load.
-# The emulator is loaded by web/worker.js, on a thread of its own, never by the page itself.
+# The emulator is loaded by web/js/worker.js, on a thread of its own, never by the page itself.
 WEB_LDFLAGS := $(WEB_OPT) $(WEB_FLAGS) -sALLOW_MEMORY_GROWTH -sINVOKE_RUN=0 -sENVIRONMENT=worker \
-               -sEXPORTED_RUNTIME_METHODS=callMain,FS,ccall --js-library web/library.js
+               -sEXPORTED_RUNTIME_METHODS=callMain,FS,ccall --js-library web/js/library.js
 
 .PHONY: all test clean tests dirs web
 
@@ -70,7 +84,7 @@ $(OBJ_DIR)/%.o: src/%.c | dirs
 > @mkdir -p $(dir $@)
 > $(CC) $(CFLAGS) -MMD -MP -c -o $@ $<
 
-$(BIN_DIR)/tests/%: tests/unit/%.c $(wildcard tests/unit/*.h) $(LIB_OBJS) | dirs
+$(BIN_DIR)/tests/%$(EXE): tests/unit/%.c $(wildcard tests/unit/*.h) $(LIB_OBJS) | dirs
 > @mkdir -p $(dir $@)
 > $(CC) $(CFLAGS) -Itests/unit -o $@ $< $(LIB_OBJS) $(LDLIBS)
 
@@ -78,24 +92,25 @@ $(BIN_DIR)/asm/%.bin: tests/asm/%.asm tests/asm/harness.inc
 > @mkdir -p $(dir $@)
 > nasm -f bin -Itests/asm/ -o $@ $<
 
-$(BIN_DIR)/run_asm: tests/asm/run_asm.c tests/asm/asm_fixture.h $(LIB_OBJS)
+$(BIN_DIR)/run_asm$(EXE): tests/asm/run_asm.c tests/asm/asm_fixture.h $(LIB_OBJS)
 > $(CC) $(CFLAGS) -o $@ $< $(LIB_OBJS) $(LDLIBS)
 
 test: tests
 > @set -e; for t in $(TEST_BINS); do echo "== $$t"; $$t; done
 
-test-asm: $(BIN_DIR)/run_asm $(ASM_BINS)
-> @set -e; for t in $(ASM_BINS); do echo "== $$t"; $(BIN_DIR)/run_asm $$t; done
+test-asm: $(BIN_DIR)/run_asm$(EXE) $(ASM_BINS)
+> @set -e; for t in $(ASM_BINS); do echo "== $$t"; $(BIN_DIR)/run_asm$(EXE) $$t; done
 
-WEB_PAGE    := index.html style.css app.js worker.js    # copied as they are, next to the emulator
+# The page, copied as it is. The emulator (open386.js, open386.wasm) is written to js/, next to the worker that loads it.
+WEB_PAGE    := index.html css/style.css js/app.js js/worker.js
 
-web: $(WEB_DIR)/open386.js $(addprefix $(WEB_DIR)/,$(WEB_PAGE))
+web: $(WEB_DIR)/js/open386.js $(addprefix $(WEB_DIR)/,$(WEB_PAGE))
 
 $(WEB_OBJ_DIR)/%.o: src/%.c
 > @mkdir -p $(dir $@)
 > $(EMCC) $(WEB_CFLAGS) -MMD -MP -c -o $@ $<
 
-$(WEB_DIR)/open386.js: $(WEB_OBJS) web/library.js
+$(WEB_DIR)/js/open386.js: $(WEB_OBJS) web/js/library.js
 > @mkdir -p $(dir $@)
 > $(EMCC) $(WEB_LDFLAGS) -o $@ $(WEB_OBJS)
 
