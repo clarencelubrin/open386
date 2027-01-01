@@ -7,6 +7,8 @@
 #include "machine/machine.h"
 #include "ui/display.h"
 #include "debugger/trace.h"
+#include "util/hosttime.h"
+#include "util/log.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -70,6 +72,72 @@ static void machine_trace_insn(void *ctx, const X86Insn *insn) {
     Machine *m = ctx;
     if(trace_enabled(m->trace, TRACE_CPU)) trace_instruction(m->trace, &m->cpu, insn);  // adds the registers when "regs" is on
     else                                   trace_registers(m->trace, &m->cpu);          // "regs" alone
+}
+static void pace_anchor(Machine *m) {
+    m->pace_anchor_clock = m->clock;
+    m->pace_anchor_ns = host_now_ns();
+}
+static void pace_warn(Machine *m, u64 cycles, u64 host_ns) {
+    // One hiccup (window drag, debugger stop) is not a slow host
+    m->pace_lag_count += 1;
+    if(m->pace_warned || m->pace_lag_count < PACE_WARN_AFTER)
+        return;
+    
+    // What the host actually managed over this window
+    u32 achieved_mips = cycles * 1000 / host_ns;    // cycles per ns, times 1000
+    LOG(LOG_WARN, LOGC_MACHINE, "host runs the guest at about %u MIPS, below -mhz %u: guest time is slow. Lower -mhz to %u or less.", achieved_mips, m->cfg.core_mhz, achieved_mips);
+    m->pace_warned = true;
+}
+enum pace_action pace_decide(u64 virt_ns, u64 host_ns, u64 *sleep_ns) {
+    // Guest ahead of the host
+    if(virt_ns > host_ns) {
+        if(virt_ns - host_ns < PACE_MIN_SLEEP_NS) return PACE_RUN;
+        *sleep_ns = virt_ns - host_ns;
+        return PACE_SLEEP;
+    }
+    // Guest behind past the cap
+    // the host cannot keep up
+    if(host_ns - virt_ns > PACE_MAX_LAG_NS)
+        return PACE_RESYNC;
+    
+    // Behind within the cap
+    // run flat out and catch up
+    return PACE_RUN;
+}
+u64 cycles_to_ns(Machine *m, u64 cycles) {
+    // Split so cycles times a billion cannot overflow
+    const u64 NS_PER_SEC = 1000000000ull;
+    return (cycles / m->core_hz) * NS_PER_SEC +
+           (cycles % m->core_hz) * NS_PER_SEC / m->core_hz;
+}
+void machine_pace(Machine *m) {
+    if(!m->pace_enabled) return;
+
+    // Elapsed on both clocks since the anchor
+    u64 virt_ns = cycles_to_ns(m, m->clock - m->pace_anchor_clock);
+    u64 host_ns = host_now_ns() - m->pace_anchor_ns;
+    u64 sleep_ns;
+
+    // Decide and act
+    switch(pace_decide(virt_ns, host_ns, &sleep_ns)) {
+        case PACE_SLEEP:
+            host_sleep_ns(sleep_ns);
+            m->pace_lag_count = 0;
+            break;
+        case PACE_RUN:
+            m->pace_lag_count = 0;
+            break;
+        case PACE_RESYNC:
+            pace_warn(m, m->clock - m->pace_anchor_clock, host_ns);
+            pace_anchor(m); // drop the debt
+            return;
+    }
+
+    // Rebase once a second, moving both anchors by the same guest time
+    if(virt_ns >= PACE_REBASE_NS) {
+        m->pace_anchor_clock = m->clock;
+        m->pace_anchor_ns += virt_ns;
+    }
 }
 int machine_create(Machine *m, const Config *cfg) {
     memset(m, 0, sizeof *m);
@@ -243,6 +311,7 @@ void machine_set_core_mhz(Machine *m, u32 mhz) {
     m->pit.core_hz  = m->core_hz;
     m->cmos.core_hz = m->core_hz;
     m->vga.core_hz  = m->core_hz;
+    pace_anchor(m);
 }
 /* Host side of the loop: take input, move it into the 8042, show the frame. Clears running on quit. */
 static void machine_ui_poll(Machine *m) {
@@ -257,6 +326,7 @@ static void machine_ui_poll(Machine *m) {
     }
     kbd_tick(&m->kbd, m->clock);    // queued scan codes reach port 60h and raise IRQ1
     display_render(m->display, &m->vga);
+    machine_pace(m);
 }
 /*
  * The guest is in a loop that only waits: for the timer tick (see INT 1Ah) or for the beam of the monitor
@@ -343,6 +413,8 @@ static bool machine_run_until(Machine *m, u64 stop_clock) {
 int machine_run(Machine *m) {
     m->running  = true;
     m->executed = 0;
+    m->pace_enabled = (m->cfg.max_instructions == 0) && !m->display->headless;
+    pace_anchor(m);     // both clocks start level, the first check must not see a lag
     machine_run_until(m, UINT64_MAX);
     return m->exit_code;
 }
@@ -350,6 +422,7 @@ int machine_run(Machine *m) {
 void machine_start(Machine *m) {
     m->running  = true;
     m->executed = 0;
+    m->pace_enabled = false;
 }
 /* Take the host input that arrived since the last frame. Clears running on quit. */
 void machine_frame_begin(Machine *m) {

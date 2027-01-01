@@ -11,6 +11,11 @@
 
 #include "types.h"
 
+#define PACE_MIN_SLEEP_NS   1000000u        // 1ms
+#define PACE_MAX_LAG_NS     100000000u      // 100ms
+#define PACE_REBASE_NS      1000000000u     // 1s
+#define PACE_WARN_AFTER     3
+
 /* Host time in nanoseconds from a clock that never jumps. Only differences between two calls mean anything. */
 u64 host_now_ns(void);
 /* Give the host CPU away for about ns nanoseconds. It may sleep longer, never much shorter. */
