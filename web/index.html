@@ -54,11 +54,11 @@
       </div>
     </div>
     <div class="menu-anchor">
-      <button class="icon-button text" id="boot" type="button" data-tip="Boot order" aria-label="Boot order" aria-expanded="false" aria-controls="boot-menu"></button>
-      <div class="menu" id="boot-menu" role="group" aria-label="Boot order" hidden>
-        <button class="choice" type="button" data-boot="floppy">Floppy first (A:)</button>
-        <button class="choice" type="button" data-boot="disk">Hard disk first (C:)</button>
-        <p>The other drive is tried when the first has nothing to boot. Changing the order restarts the machine.</p>
+      <button class="icon-button text" id="boot" type="button" data-tip="Boot drive" aria-label="Boot drive" aria-expanded="false" aria-controls="boot-menu"></button>
+      <div class="menu" id="boot-menu" role="group" aria-label="Boot drive" hidden>
+        <button class="choice" type="button" data-boot="floppy">Floppy (A:)</button>
+        <button class="choice" type="button" data-boot="disk">Hard disk (C:)</button>
+        <p>Only this drive is tried, with an error when it has nothing to boot. Changing it restarts the machine.</p>
       </div>
     </div>
     <div class="menu-anchor">
