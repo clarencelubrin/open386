@@ -71,7 +71,7 @@ WEB_CFLAGS  := $(CSTD) $(WARN) $(WEB_OPT) -Isrc -D_POSIX_C_SOURCE=200809L -Dopen
 WEB_LDFLAGS := $(WEB_OPT) $(WEB_FLAGS) -sALLOW_MEMORY_GROWTH -sINVOKE_RUN=0 -sENVIRONMENT=worker \
                -sEXPORTED_RUNTIME_METHODS=callMain,FS,ccall --js-library web/js/library.js
 
-.PHONY: all test clean tests dirs web
+.PHONY: all test clean tests dirs web windows windows-test
 
 all: $(TARGET) tests
 
@@ -117,6 +117,29 @@ $(WEB_DIR)/js/open386.js: $(WEB_OBJS) web/js/library.js
 $(addprefix $(WEB_DIR)/,$(WEB_PAGE)): $(WEB_DIR)/%: web/%
 > @mkdir -p $(dir $@)
 > cp $< $@
+
+# Windows build started from WSL: `make windows` leaves bin/open386.exe here, `make windows-test` runs the tests there.
+# A Linux make cannot write a Windows program, so the sources are copied to a folder of the MSYS2 installed
+# on the Windows side and its own make builds them there. That folder keeps its objects between runs.
+# Needs MSYS2 with make, gcc and SDL2 of its UCRT64 environment. File times are kept, so only what changed is rebuilt.
+WIN_MSYS  ?= /mnt/c/msys64
+WIN_NAME  ?= open386-build
+WIN_DIR   := $(WIN_MSYS)/home/$(WIN_NAME)
+WIN_FILES := Makefile src tests web
+# Started from the C: drive, a Windows program cannot have a WSL folder as its current one
+WIN_RUN    = cd $(WIN_MSYS) && ./usr/bin/bash.exe -lc 'export MSYSTEM=UCRT64; source /etc/profile; cd /home/$(WIN_NAME) && $(1)'
+
+windows: | dirs
+> @test -x $(WIN_MSYS)/usr/bin/bash.exe || { echo "make windows: no MSYS2 at $(WIN_MSYS), set WIN_MSYS"; exit 1; }
+> @mkdir -p $(WIN_DIR)
+> @cd $(WIN_DIR) && rm -rf $(WIN_FILES)
+> @tar -c $(WIN_FILES) | tar -x -C $(WIN_DIR)
+> @$(call WIN_RUN,make -j8 bin/open386.exe)
+> @cp $(WIN_DIR)/bin/open386.exe $(BIN_DIR)/open386.exe
+> @echo "built $(BIN_DIR)/open386.exe"
+
+windows-test: windows
+> @$(call WIN_RUN,make -j8 tests && make test)
 
 dirs:
 > @mkdir -p $(BIN_DIR) $(OBJ_DIR)
