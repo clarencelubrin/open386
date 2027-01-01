@@ -96,7 +96,25 @@ void cpu_reset(CPU *cpu) {
 
     // TODO: TLB Flush, for paging
 }
-u32 cpu_step(CPU *cpu) {
+/* What every step ends with, whether its instruction ran to the end or was left by a fault */
+static inline u32 step_finish(CPU *cpu) {
+    // if pending, deliver it through cpu_dispatch_event
+    // Detect SHUTDOWN if cpu_dispatch_event return false
+    if(cpu->exc.pending && !cpu_dispatch_event(cpu, cpu->exc.vector, cpu->exc.source, cpu->exc.has_error_code, cpu->exc.error_code))
+        return 0;
+
+    if(cpu->inhibit_interrupts) {
+        cpu->inhibit_interrupts = 0;        // used up, protects exactly one
+    } else if(cpu->nmi_pending || cpu->intr_line) {
+        // debug_deliver_pending_traps      (later)
+        cpu_service_pending_events(cpu);    // (IRQ/NMI, honoring IF)
+    }
+    return 1;                    // Return the cycle count from either path
+}
+u32 cpu_step_armed(CPU *cpu) {
+    // One step for a caller that has called setjmp(cpu->exc_jmp) itself and is still inside the function
+    // that did. A fault leaves the instruction by jumping there, and the caller then finishes this step
+    // with cpu_step_caught. A run loop sets the target once this way, in place of once per instruction.
     if(cpu->shutdown) return 0;
     u32 lin = cpu->seg[SEG_CS].base + cpu->eip;
     // Check if the linear EIP is inside F0000-FFFFF -> it is inside the BIOS
@@ -111,43 +129,39 @@ u32 cpu_step(CPU *cpu) {
     cpu->cur.start_eip = cpu->eip;
     cpu->cur.start_esp = cpu->gpr[REG_ESP];
 
+    if(!cpu->halted) {
+        // The jump target only counts while an instruction runs, delivery below catches its own faults
+        cpu->exc_jmp_valid = true;
+        // Decode the instruction at CS:EIP
+        // It implicitly increments eip via cpu_fetch8/16/32
+        X86Insn *insn = decode_next(cpu);
+        // Trace line, while the registers still hold the state the instruction starts from
+        if(cpu->hooks.trace_insn) cpu->hooks.trace_insn(cpu->hooks.ctx, insn);
+        // Execute handler
+        exec_instruction(cpu, insn);
+        cpu->exc_jmp_valid = false;
+    }
+    return step_finish(cpu);
+}
+/* The rest of a step whose instruction raised an exception: called where setjmp returned nonzero */
+u32 cpu_step_caught(CPU *cpu) {
+    cpu->exc_jmp_valid = false;
+    switch(exception_class_of(cpu->exc.vector)) {   // Check exception_class_off(exc.vector)
+        // If fault, set EIP back to cur.start_eip, restore whatever else step 1 snapshots
+        case EXC_CLASS_FAULT:
+            cpu->eip = cpu->cur.start_eip;
+            cpu->gpr[REG_ESP] = cpu->cur.start_esp;
+            break;
+        case EXC_CLASS_TRAP: break;                  // If trap, leave EIP where the instruction left it
+        default:             break;
+    }
+    return step_finish(cpu);
+}
+u32 cpu_step(CPU *cpu) {
     // call setjmp and branch on the result
-    if(setjmp(cpu->exc_jmp) == 0) {  // Normal path
-        cpu->exc_jmp_valid  = true;  // Set exc_jump_valid
-        if(!cpu->halted) {
-            // Decode the instruction at CS:EIP
-            // It implicitly increments eip via cpu_fetch8/16/32
-            X86Insn *insn = decode_next(cpu);
-            // Trace line, while the registers still hold the state the instruction starts from
-            if(cpu->hooks.trace_insn) cpu->hooks.trace_insn(cpu->hooks.ctx, insn);
-            // Execute handler
-            exec_instruction(cpu, insn);
-        }
-    } else {                         // Caught path (nonzero)
-        switch(exception_class_of(cpu->exc.vector)) {   // Check exception_class_off(exc.vector)
-            // If fault, set EIP back to cur.start_eip, restore whatever else step 1 snapshots
-            case EXC_CLASS_FAULT: 
-                cpu->eip = cpu->cur.start_eip; 
-                cpu->gpr[REG_ESP] = cpu->cur.start_esp; 
-                break;
-            case EXC_CLASS_TRAP: break;                  // If trap, leave EIP where the instruction left it
-            default:             break;
-        }
-    }
-    cpu->exc_jmp_valid  = false; // Then clear exc_jump_valid
-
-    // if pending, deliver it through cpu_dispatch_event
-    // Detect SHUTDOWN if cpu_dispatch_event return false
-    if(cpu->exc.pending && !cpu_dispatch_event(cpu, cpu->exc.vector, cpu->exc.source, cpu->exc.has_error_code, cpu->exc.error_code))
-        return 0;  
-
-    if(cpu->inhibit_interrupts) {
-        cpu->inhibit_interrupts = 0;        // used up, protects exactly one
-    } else if(cpu->nmi_pending || cpu->intr_line) {
-        // debug_deliver_pending_traps      (later)
-        cpu_service_pending_events(cpu);    // (IRQ/NMI, honoring IF)
-    }
-    return 1;                    // Return the cycle count from either path
+    if(setjmp(cpu->exc_jmp) == 0)
+        return cpu_step_armed(cpu);     // Normal path
+    return cpu_step_caught(cpu);        // Caught path (nonzero)
 }
 void cpu_set_intr(CPU *cpu, bool level) {
     cpu->intr_line = level;
