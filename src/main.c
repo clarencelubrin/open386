@@ -16,40 +16,49 @@
 #ifdef open386_WEB_SUPPORT
 #include <emscripten.h>
 
-#define WEB_MAX_FRAME_NS    50000000ull     // most guest time one frame may ask for, 50 ms
-// Host time one frame may spend running the guest, out of 16.7 at 60 Hz
-// The emulator has a worker thread to itself, so no page waits on this. The rest of the frame is for
-// drawing it (about 3 ms for a full text screen) and for taking the page's messages: keys, mouse, a new disk.
-#define WEB_WORK_MS         12.0
+#define WEB_MAX_OWED_NS     50000000ull     // most guest time the machine may be behind, 50 ms. More is dropped.
+// Host time one slice may spend running the guest before it gives the worker's event loop a turn.
+// The emulator has the worker thread to itself, so a guest that needs all of it gets slice after slice
+// with nothing in between but the page's messages (keys, mouse, a new disk) and, 60 times a second, a frame.
+#define WEB_SLICE_MS        8.0
 #define WEB_CHUNK_CYCLES    5000u           // guest cycles between two looks at the host clock, under 1 ms of work
 #define WEB_MAX_MHZ         10000           // the same limit -mhz has
 
 /* Implemented by the page (web/js/library.js) */
 extern void open386_web_started(void);              // the machine is built and about to run
 extern void open386_web_stopped(int exit_code);     // the machine stopped, until the page restarts it
+extern void open386_web_run(void);                  // start calling open386_web_slice and open386_web_frame
 
 static Machine *web_machine;        // the one machine of this page
-static bool     web_looping;        // the browser is calling web_frame, false once the machine has stopped
-static double   web_last_ms;        // browser time of the previous frame
+static bool     web_looping;        // the worker is calling open386_web_slice, false once the machine has stopped
+static double   web_last_ms;        // browser time of the previous slice
+static u64      web_owed;           // guest cycles the slices before this one did not get to
 
-/* Called by the browser before each repaint: run the guest for the time that passed since the last call. */
-static void web_frame(void) {
+/*
+ * Called by the worker, again and again: run the guest for the time that passed since the last call.
+ * Returns 1 when the guest is behind and wants the next slice at once, 0 when it has caught up and the
+ * next slice can wait for the next frame, -1 when the machine has stopped.
+ */
+EMSCRIPTEN_KEEPALIVE int open386_web_slice(void) {
     Machine *m = web_machine;
-    if(!m || !web_looping) return;
+    if(!m || !web_looping) return -1;
 
-    // Guest time follows host time, so the guest runs at -mhz whatever the refresh rate of the screen
-    // A hidden tab gets no frames at all, the cap keeps it from replaying those minutes when it comes back
+    // Guest time follows host time, so the guest runs at -mhz however the slices fall
+    // What one slice does not get to is owed to the next, up to a limit. A host too slow for -mhz stays at
+    // that limit and the guest runs slower than real time, but the page keeps its input and its frames.
+    // A hidden tab gets no slices at all, and the same limit keeps it from replaying those minutes later.
     double now_ms = emscripten_get_now();
     u64 elapsed_ns = (now_ms > web_last_ms) ? (u64) ((now_ms - web_last_ms) * 1000000.0) : 0;
     web_last_ms = now_ms;
-    if(elapsed_ns > WEB_MAX_FRAME_NS)
-        elapsed_ns = WEB_MAX_FRAME_NS;
-    u64 cycles = machine_cycles_from_ns(m, elapsed_ns);
+    if(elapsed_ns > WEB_MAX_OWED_NS)
+        elapsed_ns = WEB_MAX_OWED_NS;
+    u64 most = machine_cycles_from_ns(m, WEB_MAX_OWED_NS);
+    u64 cycles = web_owed + machine_cycles_from_ns(m, elapsed_ns);
+    if(cycles > most)
+        cycles = most;
 
     // Run in small pieces and watch the host clock
-    // A host too slow for -mhz stops early: the guest then runs slower than real time, but the page
-    // keeps its frame rate and its input. Without this each late frame would ask for more work than the last.
-    double stop_ms = now_ms + WEB_WORK_MS;
+    double stop_ms = now_ms + WEB_SLICE_MS;
     bool alive = true;
     machine_frame_begin(m);
     while(alive && cycles > 0) {
@@ -59,33 +68,40 @@ static void web_frame(void) {
         if(emscripten_get_now() >= stop_ms)
             break;
     }
-    machine_frame_end(m);
-    if(alive) return;
+    web_owed = cycles;
+    if(alive) return cycles > 0 ? 1 : 0;
 
     // Stopped
     // The machine is left as it is instead of destroyed: closing the display would blank the canvas, and
     // the last frame is what tells the user why the guest stopped. The page restarts this same machine.
     // The disk image needs no closing either, every guest write has already reached the file.
-    emscripten_cancel_main_loop();
     web_looping = false;
+    machine_frame_end(m);
     open386_web_stopped(m->exit_code);
+    return -1;
 }
-/* Hand web_frame to the browser. With `unwind` the caller is left by unwinding and nothing after the call runs. */
-static void web_start_loop(bool unwind) {
+/* Called by the worker before each repaint of the page: draw what the guest shows now. */
+EMSCRIPTEN_KEEPALIVE void open386_web_frame(void) {
+    if(web_machine && web_looping) machine_frame_end(web_machine);
+}
+/* Have the worker call the two functions above from now on */
+static void web_start_loop(void) {
     web_last_ms = emscripten_get_now();
+    web_owed = 0;
     web_looping = true;
     machine_start(web_machine);
-    emscripten_set_main_loop(web_frame, 0, unwind);
+    open386_web_run();
 }
 /* Power-on reset of the page's machine, which then runs again even when it had stopped. */
 static void web_restart(void) {
     Machine *m = web_machine;
-    // Called by the page between two frames, so no instruction is cut in half
+    // Called by the page between two slices, so no instruction is cut in half
     machine_reset(m);
     m->shutdown_requested = false;
     m->exit_code = MACHINE_EXIT_OK;
+    web_owed = 0;               // the time the machine was behind is gone with what it was running
     if(web_looping) machine_start(m);
-    else            web_start_loop(false);
+    else            web_start_loop();
 }
 /*
  * Called by the page: put another disk image in drive A, the way a disk is changed by hand. Returns 0 when
@@ -164,15 +180,15 @@ int main(int argc, char **argv) {
     }
     machine_reset(m);
 #ifdef open386_WEB_SUPPORT
-    // A browser owns the loop and calls back once per frame, so machine_run would never return.
-    // Such a host calls machine_start once, then for every frame
-    // machine_frame_begin, machine_run_cycles (once, or in pieces while it has time left), machine_frame_end
+    // A browser owns the loop and calls back, so machine_run would never return.
+    // Such a host calls machine_start once, then machine_frame_begin and machine_run_cycles for every
+    // piece of guest time it has room for, and machine_frame_end when it is time to draw
     web_machine = m;
     // The page can put a disk in drive A at any time, so the drive is fitted even when it starts empty
     cmos_set_floppy_types(&m->cmos, 4, 0);
     open386_web_started();
-    web_start_loop(true);
-    return EXIT_SUCCESS;
+    web_start_loop();
+    return EXIT_SUCCESS;        // the runtime stays up, the worker's event loop does the calling from here
 #else
     int rc = machine_run(m);
     machine_destroy(m);
