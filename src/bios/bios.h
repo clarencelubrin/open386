@@ -146,6 +146,7 @@ typedef struct bios {
     u32  base_mem_kb;         // 640
     u32  ext_mem_kb;          // above 1 MiB
     u8   boot_order[2];       // drive numbers to try
+    bool boot_fallback;       // false = only the first of them, it boots or the machine stops with an error
     BIOSVideo video;
     u64  tick_base_cycle;
     u32  poll_ticks;          // tick count the last INT 1Ah read returned, and the cycle it was asked at:
