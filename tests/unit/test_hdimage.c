@@ -8,20 +8,17 @@
  */
 #include "test.h"
 #include "dev/hdimage.h"
+#include "temp_file.h"
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 static HDImage hd;
-static char path[64];
+static char path[TEMP_PATH_MAX];
 
 /* a zero filled image of sectors sectors, not attached yet */
 static void make_image(u64 sectors) {
     memset(&hd, 0, sizeof hd);
-    strcpy(path, "/tmp/open386_hd_XXXXXX");
-    int fd = mkstemp(path);
-    if(ftruncate(fd, (off_t) (sectors * 512)) != 0) path[0] = '\0';
-    close(fd);
+    temp_sized(path, "hd", sectors * 512);
 }
 static void remove_image(void) {
     hd_detach(&hd);
@@ -235,7 +232,7 @@ TEST_CASE(attach_replaces_the_image_before_it) {
     // Initial values
     make_image(65536);
     hd_attach(&hd, path);
-    char first[64];
+    char first[TEMP_PATH_MAX];
     strcpy(first, path);
     HDImage kept = hd;
     make_image(4194304);
@@ -252,7 +249,7 @@ TEST_CASE(attach_replaces_the_image_before_it) {
 TEST_CASE(a_failed_attach_leaves_no_disk) {
     make_image(65536);
     hd_attach(&hd, path);
-    char first[64];
+    char first[TEMP_PATH_MAX];
     strcpy(first, path);
     TEST_ASSERT_EQ_U32((u32) hd_attach(&hd, "/tmp/open386_hd_no_such_file"), (u32) -1);
     TEST_ASSERT(!hd.present);                       // the old image was let go first
@@ -270,7 +267,7 @@ static bool file_holds(u32 lba, u8 seed) {
     u8 sector[512], want[512];
     fill_sector(want, seed);
     FILE *f = fopen(path, "rb");
-    fseek(f, (long) lba * 512, SEEK_SET);
+    temp_seek(f, (u64) lba * 512);
     size_t n = fread(sector, 1, 512, f);
     fclose(f);
     return n == 512 && memcmp(sector, want, 512) == 0;
