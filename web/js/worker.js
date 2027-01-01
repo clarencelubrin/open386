@@ -171,7 +171,7 @@ const requests = {
     diskPath = path;
     return { ok: true };
   },
-  // Choose the drive the machine boots from first, it restarts to boot in that order
+  // Choose the drive the machine boots from, it restarts to boot from it
   boot({ floppyFirst }) {
     return { ok: started && Module.ccall('open386_web_set_boot', 'number', ['number'], [floppyFirst ? 1 : 0]) === 0 };
   },
