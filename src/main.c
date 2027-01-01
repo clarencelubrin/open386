@@ -132,8 +132,8 @@ EMSCRIPTEN_KEEPALIVE int open386_web_hard_disk(const char *path, int restart) {
     return 0;
 }
 /*
- * Called by the page: choose the drive the BIOS tries first, the -boot of a machine that is already built.
- * The other drive stays the fallback. Returns 0 when it is set, the machine restarts to boot in that order.
+ * Called by the page: choose the drive the BIOS boots from, the -boot of a machine that is already built.
+ * The other drive is not tried. Returns 0 when it is set, the machine restarts to boot from that drive.
  */
 EMSCRIPTEN_KEEPALIVE int open386_web_set_boot(int floppy_first) {
     Machine *m = web_machine;
@@ -141,6 +141,7 @@ EMSCRIPTEN_KEEPALIVE int open386_web_set_boot(int floppy_first) {
     m->cfg.boot_from_floppy = floppy_first != 0;
     m->bios.boot_order[0] = floppy_first ? 0x00 : 0x80;
     m->bios.boot_order[1] = floppy_first ? 0x80 : 0x00;
+    m->bios.boot_fallback = false;
     web_restart();
     return 0;
 }
@@ -170,10 +171,6 @@ int main(int argc, char **argv) {
         config_print_usage(argv[0]);
         return EXIT_FAILURE;
     }
-#ifdef open386_WEB_SUPPORT
-    // The page always passes -boot, as the drive to try first. Its other drive stays the fallback
-    cfg.boot_fallback = true;
-#endif
     Machine *m = calloc(1, sizeof(*m));
     if(m == NULL) {
         return EXIT_FAILURE;

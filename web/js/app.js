@@ -299,6 +299,11 @@ function rowButton(text, label, onClick) {
 async function start() {
   if (machineStarted || crashed || (inDrive === null && !hardDisk)) return;
   const floppy = inDrive !== null ? slots[inDrive] : null;
+  // The first boot goes to the drive that has a disk, when the chosen one is empty
+  if (floppyFirst ? !floppy : !hardDisk) {
+    floppyFirst = !floppyFirst;
+    showBoot();
+  }
   setDropTitle('Starting "' + (floppy || hardDisk).name + '"…', true);
   const answer = await ask('start', { floppy: floppy && floppy.path, disk: hardDisk && hardDisk.path, floppyFirst, mhz });
   if (!answer.ok) {
@@ -508,7 +513,7 @@ download.addEventListener('click', () => {
   setMenu(menu);
 });
 
-// Boot order: which drive the BIOS tries first, the -boot of the machine. The other one is its fallback.
+// Boot drive: the one the BIOS boots from, the -boot of the machine. The other one is not tried.
 const bootChoices = Array.from(document.querySelectorAll('#boot-menu .choice'));
 function showBoot() {
   boot.textContent = floppyFirst ? 'Boot A:' : 'Boot C:';
@@ -516,11 +521,11 @@ function showBoot() {
 }
 async function setBoot(first) {
   if (first === floppyFirst) return;
-  if (!(await confirmRestart('Booting from the ' + (first ? 'floppy drive' : 'hard disk') + ' first restarts the machine.'))) return;
+  if (!(await confirmRestart('Booting from the ' + (first ? 'floppy drive' : 'hard disk') + ' restarts the machine.'))) return;
   if (machineStarted) {
     const answer = await ask('boot', { floppyFirst: first });
     if (!answer.ok) {
-      showAlert('Could not change the boot order', 'The emulator did not accept it.', false);
+      showAlert('Could not change the boot drive', 'The emulator did not accept it.', false);
       return;
     }
     restarted();
