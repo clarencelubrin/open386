@@ -430,8 +430,18 @@ static void disk_fixed(BIOS *bios, CPU *cpu) {
 enum boot_read {
     BOOT_READ_OK,
     BOOT_READ_ABSENT,       // no such drive, or nothing in it
-    BOOT_READ_FAILED        // the device could not read the sector
+    BOOT_READ_FAILED,       // the device could not read the sector
+    BOOT_READ_UNSIGNED      // the sector was read but does not end with 55h, AAh
 };
+/* Say why the one drive that was asked for did not boot */
+static const char *boot_failure(u8 drive, int result) {
+    bool disk = drive >= 0x80;
+    if(result == BOOT_READ_FAILED)
+        return disk ? "Boot failed: the hard disk could not be read." : "Boot failed: the floppy could not be read.";
+    if(result == BOOT_READ_UNSIGNED)
+        return disk ? "Boot failed: the hard disk is not bootable."   : "Boot failed: the floppy is not bootable.";
+    return disk ? "Boot failed: there is no hard disk." : "Boot failed: there is no floppy in the drive.";
+}
 /* Read the first sector of a floppy or the hard disk into the 512 bytes at sector */
 static int boot_read(BIOS *bios, u8 drive, u8 *sector) {
     // Sector is 512 bytes
@@ -597,11 +607,13 @@ void bios_irq6_floppy(BIOS *bios, CPU *cpu) {
 void bios_int19_bootstrap(BIOS *bios, CPU *cpu) {
     Machine *m = bios->m;
 
-    // Try each drive in the boot order
-    for(int i=0; i<2; i++) {
+    // Try each drive in the boot order, or only the first one when there is no fallback
+    int tries = bios->boot_fallback ? 2 : 1;
+    int result = BOOT_READ_ABSENT;
+    for(int i=0; i<tries; i++) {
         u8 drive = bios->boot_order[i];
         u8 sector[512];
-        int result = boot_read(bios, drive, sector);
+        result = boot_read(bios, drive, sector);
 
         if(result == BOOT_READ_ABSENT)
             continue;   // silent, nothing was there to try
@@ -612,6 +624,7 @@ void bios_int19_bootstrap(BIOS *bios, CPU *cpu) {
         // A bootable sector ends with 55h, AAh
         if(sector[510] != 0x55 || sector[511] != 0xAA) {
             LOG(LOG_WARN, LOGC_BIOS, "boot: drive %02Xh has no boot signature", drive);
+            result = BOOT_READ_UNSIGNED;
             continue;
         }
 
@@ -632,10 +645,16 @@ void bios_int19_bootstrap(BIOS *bios, CPU *cpu) {
         return;
     }
 
-    // Nothing bootable
-    char *message = "No bootable device.\r\n";
+    // Nothing bootable. With no fallback the error names the drive that was asked for and what was wrong with it
+    const char *message = "No bootable device.";
+    if(!bios->boot_fallback) {
+        message = boot_failure(bios->boot_order[0], result);
+        LOG(LOG_ERROR, LOGC_BIOS, "%s", message);
+    }
     for(size_t c=0; c < strlen(message); c++)
         bios_teletype(bios, message[c], 0x07);
+    bios_teletype(bios, '\r', 0x07);
+    bios_teletype(bios, '\n', 0x07);
 
     cpu->halted = true;
     bios->skip_iret = true;

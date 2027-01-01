@@ -4584,6 +4584,12 @@ static void boot_order(u8 first, u8 second) {
     m.bios.boot_order[0] = first;
     m.bios.boot_order[1] = second;
 }
+/* as -boot does, the one drive boots or the machine stops */
+static void boot_only(u8 drive) {
+    m.bios.boot_order[0] = drive;
+    m.bios.boot_order[1] = drive == 0x00 ? 0x80 : 0x00;
+    m.bios.boot_fallback = false;
+}
 /* true if the CPU was handed to a boot sector at 0000h 7C00h */
 static bool handed_over(void) {
     return !m.cpu.halted && m.cpu.seg[SEG_CS].selector == BIOS_BOOT_SEGMENT && m.cpu.eip == BIOS_BOOT_OFFSET &&
@@ -4698,6 +4704,79 @@ TEST_CASE(boot_skips_a_drive_number_that_does_not_exist) {
     TEST_ASSERT(handed_over());
     TEST_ASSERT_EQ_U32(get8(REG_DL), 0x80);
     eject_hard_disk();
+}
+TEST_CASE(boot_falls_back_by_default) {
+    fresh();
+    TEST_ASSERT(m.bios.boot_fallback);
+}
+TEST_CASE(boot_only_boots_the_floppy_it_names) {
+    fresh();
+    insert_disk(SIZE_144M, true);
+    insert_boot_hard_disk(true);
+    boot_only(0x00);
+    bios_post(&m.bios);
+    TEST_ASSERT(handed_over());
+    TEST_ASSERT_EQ_U32(get8(REG_DL), 0x00);
+    eject_hard_disk();
+    eject_disk();
+}
+TEST_CASE(boot_only_boots_the_hard_disk_it_names) {
+    fresh();
+    insert_disk(SIZE_144M, true);
+    insert_boot_hard_disk(true);
+    boot_only(0x80);
+    bios_post(&m.bios);
+    TEST_ASSERT(handed_over());
+    TEST_ASSERT_EQ_U32(get8(REG_DL), 0x80);
+    eject_hard_disk();
+    eject_disk();
+}
+TEST_CASE(boot_only_stops_without_a_floppy) {
+    // Initial values
+    fresh();
+    insert_boot_hard_disk(true);                    // bootable, but not the drive that was asked for
+    boot_only(0x00);
+    bios_post(&m.bios);
+
+    // Expected
+    TEST_ASSERT(m.cpu.halted);
+    TEST_ASSERT(screen_shows(0, 0, "Boot failed: there is no floppy in the drive."));
+    TEST_ASSERT_EQ_U32(mem_read8(&m.mem, 0x7C01), 0x00);    // the hard disk sector was not copied
+    eject_hard_disk();
+}
+TEST_CASE(boot_only_stops_on_an_unsigned_floppy) {
+    fresh();
+    insert_disk(SIZE_144M, false);
+    insert_boot_hard_disk(true);
+    boot_only(0x00);
+    bios_post(&m.bios);
+    TEST_ASSERT(m.cpu.halted);
+    TEST_ASSERT(screen_shows(0, 0, "Boot failed: the floppy is not bootable."));
+    TEST_ASSERT_EQ_U32(mem_read8(&m.mem, 0x7C01), 0x00);
+    eject_hard_disk();
+    eject_disk();
+}
+TEST_CASE(boot_only_stops_without_a_hard_disk) {
+    fresh();
+    insert_disk(SIZE_144M, true);                   // bootable, but not the drive that was asked for
+    boot_only(0x80);
+    bios_post(&m.bios);
+    TEST_ASSERT(m.cpu.halted);
+    TEST_ASSERT(screen_shows(0, 0, "Boot failed: there is no hard disk."));
+    TEST_ASSERT_EQ_U32(mem_read8(&m.mem, 0x7C01), 0x00);
+    eject_disk();
+}
+TEST_CASE(boot_only_stops_on_a_blank_hard_disk) {
+    fresh();
+    insert_disk(SIZE_144M, true);
+    insert_hard_disk(HD_SMALL);                     // all zeroes, as a new image is
+    boot_only(0x80);
+    bios_post(&m.bios);
+    TEST_ASSERT(m.cpu.halted);
+    TEST_ASSERT(screen_shows(0, 0, "Boot failed: the hard disk is not bootable."));
+    TEST_ASSERT_EQ_U32(mem_read8(&m.mem, 0x7C01), 0x00);
+    eject_hard_disk();
+    eject_disk();
 }
 TEST_CASE(int19_from_a_guest_boots_the_hard_disk) {
     fresh_ready();
@@ -5310,6 +5389,13 @@ TEST_RUN(post_falls_back_from_a_blank_hard_disk);
 TEST_RUN(post_halts_when_neither_device_boots);
 TEST_RUN(post_halts_with_only_a_blank_hard_disk);
 TEST_RUN(boot_skips_a_drive_number_that_does_not_exist);
+TEST_RUN(boot_falls_back_by_default);
+TEST_RUN(boot_only_boots_the_floppy_it_names);
+TEST_RUN(boot_only_boots_the_hard_disk_it_names);
+TEST_RUN(boot_only_stops_without_a_floppy);
+TEST_RUN(boot_only_stops_on_an_unsigned_floppy);
+TEST_RUN(boot_only_stops_without_a_hard_disk);
+TEST_RUN(boot_only_stops_on_a_blank_hard_disk);
 TEST_RUN(int19_from_a_guest_boots_the_hard_disk);
 TEST_RUN(int13_41_reports_extensions_when_enabled);
 TEST_RUN(int13_41_wants_the_signature_in_bx);
