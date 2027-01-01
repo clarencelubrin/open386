@@ -151,6 +151,7 @@
  * 
  */
 #include <stdlib.h>
+#include <string.h>
 #include "cpu/cpu.h"
 #include "cpu/memaccess.h"
 #include "cpu/segment.h"
@@ -375,7 +376,7 @@ void cpu_request_event(CPU *cpu, u8 vector, enum event_source source, bool has_e
  * Handle and deliver multi-level exception calls. 
  * Call only at an instruction boundary. The single delivery funnel for all events
  */
-bool cpu_dispatch_event(CPU *cpu, u8 vector, enum event_source source, bool has_error_code, u32 error_code) {
+static bool dispatch_event(CPU *cpu, u8 vector, enum event_source source, bool has_error_code, u32 error_code) {
     if(cpu->exc_jmp_valid) {
         // caller is inside an instruction (a jump target is still armed)
         // LOG error with vector and abort
@@ -462,6 +463,15 @@ bool cpu_dispatch_event(CPU *cpu, u8 vector, enum event_source source, bool has_
     // mark the CPU shutdown, and stop looping.
     cpu->shutdown = true;
     return false;
+}
+bool cpu_dispatch_event(CPU *cpu, u8 vector, enum event_source source, bool has_error_code, u32 error_code) {
+    // Delivery catches its own faults with the CPU's one jump target. A run loop may be holding that
+    // target for the instructions to come (cpu_step_armed), so it is put back the way it was found.
+    jmp_buf outer;
+    memcpy(&outer, &cpu->exc_jmp, sizeof outer);
+    bool delivered = dispatch_event(cpu, vector, source, has_error_code, error_code);
+    memcpy(&cpu->exc_jmp, &outer, sizeof outer);
+    return delivered;
 }
 void cpu_push_interrupt_frame(CPU *cpu, bool to_32bit_gate, bool privilege_change, bool from_v86, u16 old_ss, u32 old_esp, bool has_error_code, u32 error_code) { 
     // Precondition, called before the handler's CS:EIP is loaded
