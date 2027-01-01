@@ -357,10 +357,36 @@ static void machine_idle_wait(Machine *m, u64 stop_clock) {
     m->clock = d;
     machine_process_timers(m);
 }
+/* What follows a CPU step of cycles in the run loop. False when the run ends here. */
+static inline bool machine_step_done(Machine *m, u32 cycles, u64 stop_clock) {
+    m->clock += cycles;
+    // Process timers once the earliest deadline is reached
+    if(m->clock >= m->next_deadline)
+        machine_process_timers(m);
+    // Stop if it reached the max instructions, if any is set
+    if(m->cfg.max_instructions && ++m->executed >= m->cfg.max_instructions) {
+        m->running = false;
+        return false;
+    }
+    if(m->idle_wait)
+        machine_idle_wait(m, stop_clock);
+    if(m->clock >= m->next_ui_poll)
+        machine_ui_poll(m);
+    return true;
+}
 /* Run the machine until a set amount of time is reached */
 static bool machine_run_until(Machine *m, u64 stop_clock) {
     // Step the guest until the clock reaches stop_clock or the machine stops.
     // Returns true when it stopped only because of stop_clock, so it can be called again.
+
+    // An instruction that faults leaves the CPU with a longjmp. Its target is set here, once for the whole
+    // run, since setting it before every instruction costs more than most instructions do. A fault lands
+    // on this line with a nonzero value, the step it cut short is finished and the loop carries on.
+    if(setjmp(m->cpu.exc_jmp) != 0) {
+        if(!machine_step_done(m, cpu_step_caught(&m->cpu), stop_clock))
+            return m->running && !m->shutdown_requested;
+    }
+
     while(m->running && !m->shutdown_requested && m->clock < stop_clock) {
         if(m->reset_requested) machine_reset(m);    // handle machine reset requests
         if(m->cpu.halted) {
@@ -402,16 +428,8 @@ static bool machine_run_until(Machine *m, u64 stop_clock) {
                 continue;       // Busy wait for future IRQ
             }
         }
-        machine_step(m);
-        // Stop if it reached the max instructions, if any is set
-        if(m->cfg.max_instructions && ++m->executed >= m->cfg.max_instructions) {
-            m->running = false;
+        if(!machine_step_done(m, cpu_step_armed(&m->cpu), stop_clock))
             break;
-        }
-        if(m->idle_wait)
-            machine_idle_wait(m, stop_clock);
-        if(m->clock >= m->next_ui_poll)
-            machine_ui_poll(m);
     }
     return m->running && !m->shutdown_requested;
 }
