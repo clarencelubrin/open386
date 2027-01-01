@@ -3041,6 +3041,298 @@ TEST_CASE(irq12_with_nothing_waiting_only_acknowledges) {
     TEST_ASSERT_EQ_U32(hook_calls(), 0);
 }
 
+/* ---------------------------------------------------------------- INT 15h AH=C2h, the mouse services */
+
+static const IRQLine line1  = { fake_set_irq, NULL, 1 };
+static const IRQLine line12 = { fake_set_irq, NULL, 12 };
+
+static void no_a20(void *ctx, bool enabled) {
+    (void) ctx;
+    (void) enabled;
+}
+static void no_reset(void *ctx) {
+    (void) ctx;
+}
+/* after POST, with the real keyboard controller and its mouse behind ports 60h and 64h */
+static void fresh_mouse(void) {
+    fresh_ready();
+    iobus_unregister(&m.io, 0x60, 1);
+    iobus_unregister(&m.io, 0x64, 1);
+    kbd_init(&m.kbd, &line1, &line12, no_a20, no_reset, NULL);
+    kbd_reset(&m.kbd);
+    iobus_register(&m.io, 0x60, 1, kbd_io_read, kbd_io_write, &m.kbd, "KBD");
+    iobus_register(&m.io, 0x64, 1, kbd_io_read, kbd_io_write, &m.kbd, "KBD");
+}
+/* INT 15h AX=C2xxh with BH set, true when it came back to the caller */
+static bool mouse_service(u8 function, u8 bh) {
+    set16(REG_EAX, 0xC200 | function);
+    set8(REG_BH, bh);
+    return call(BIOS_INT_SYSTEM) && at_caller();
+}
+/* true when the last service returned this status, with CF telling the same story */
+static bool mouse_status(u8 status) {
+    return get8(REG_AH) == status && flag(EFLAGS_CF) == (status != 0x00);
+}
+/* what INT 15h AX=C207h does for a handler at 0000:MOUSE_CODE */
+static void mouse_handler_set(void) {
+    m.bios.mouse_handler_seg = 0x0000;
+    m.bios.mouse_handler_off = MOUSE_CODE;
+}
+
+TEST_CASE(int15_c205_resets_the_mouse) {
+    fresh_mouse();
+    // Initial values
+    m.kbd.mouse.enabled = true;
+    m.kbd.mouse.sample_rate = 40;
+    m.kbd.command_byte |= KBD_CMDBYTE_AUX_INT;
+    m.bios.mouse_have = 2;
+    set_flag(EFLAGS_CF, true);
+    TEST_ASSERT(mouse_service(0x05, 3));
+    // Expected
+    TEST_ASSERT(mouse_status(0x00));
+    TEST_ASSERT(!m.kbd.mouse.enabled);
+    TEST_ASSERT_EQ_U32(m.kbd.mouse.sample_rate, 100);
+    TEST_ASSERT(!(m.kbd.command_byte & KBD_CMDBYTE_AUX_INT));   // a reset mouse interrupts nobody
+    TEST_ASSERT_EQ_U32(m.bios.mouse_have, 0);
+    TEST_ASSERT(!kbd_has_pending_output(&m.kbd));               // every reply byte was taken
+}
+TEST_CASE(int15_c205_takes_three_byte_packets_only) {
+    int count_wrong = 0;
+    static const u8 sizes[6] = {0, 1, 2, 4, 8, 0xFF};
+    for(u8 i=0; i<6; i++) {
+        fresh_mouse();
+        m.kbd.mouse.sample_rate = 40;
+        if(!mouse_service(0x05, sizes[i])) count_wrong++;
+        if(!mouse_status(0x02)) count_wrong++;
+        if(m.kbd.mouse.sample_rate != 40) count_wrong++;    // the mouse was not reset
+    }
+    // Expected
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+}
+TEST_CASE(int15_c201_returns_the_self_test_and_the_id) {
+    fresh_mouse();
+    // Initial values
+    m.kbd.mouse.enabled = true;
+    m.kbd.command_byte |= KBD_CMDBYTE_AUX_INT;
+    set16(REG_EBX, 0x1234);
+    TEST_ASSERT(mouse_service(0x01, 0x12));
+    // Expected
+    TEST_ASSERT(mouse_status(0x00));
+    TEST_ASSERT_EQ_U32(get16(REG_EBX), 0x00AA);     // BH the id, BL the self-test result
+    TEST_ASSERT(!m.kbd.mouse.enabled);
+    TEST_ASSERT(!(m.kbd.command_byte & KBD_CMDBYTE_AUX_INT));
+    TEST_ASSERT(!kbd_has_pending_output(&m.kbd));
+}
+TEST_CASE(int15_c207_stores_the_handler) {
+    fresh_mouse();
+    segment_load_real_mode(&m.cpu, SEG_ES, 0x1234);
+    set16(REG_EBX, 0x5678);
+    set16(REG_EAX, 0xC207);
+    TEST_ASSERT(call(BIOS_INT_SYSTEM));
+    // Expected
+    TEST_ASSERT(mouse_status(0x00));
+    TEST_ASSERT_EQ_U32(m.bios.mouse_handler_seg, 0x1234);
+    TEST_ASSERT_EQ_U32(m.bios.mouse_handler_off, 0x5678);
+    TEST_ASSERT(at_caller());
+}
+TEST_CASE(int15_c207_null_pointer_removes_the_handler) {
+    fresh_mouse();
+    mouse_handler_set();
+    set16(REG_EBX, 0x0000);                         // ES is already 0
+    set16(REG_EAX, 0xC207);
+    TEST_ASSERT(call(BIOS_INT_SYSTEM));
+    // Expected
+    TEST_ASSERT(mouse_status(0x00));
+    TEST_ASSERT_EQ_U32(m.bios.mouse_handler_seg, 0x0000);
+    TEST_ASSERT_EQ_U32(m.bios.mouse_handler_off, 0x0000);
+    TEST_ASSERT(mouse_service(0x00, 1));
+    TEST_ASSERT(mouse_status(0x05));                // so enabling is refused again
+}
+TEST_CASE(int15_c200_without_a_handler_is_refused) {
+    fresh_mouse();
+    port_log_n = 0;
+    TEST_ASSERT(mouse_service(0x00, 1));
+    // Expected
+    TEST_ASSERT(mouse_status(0x05));
+    TEST_ASSERT(!m.kbd.mouse.enabled);
+    TEST_ASSERT(!(m.kbd.command_byte & KBD_CMDBYTE_AUX_INT));
+    TEST_ASSERT_EQ_U32(writes_to(0xA1), 0);         // IRQ12 stays masked
+}
+TEST_CASE(int15_c200_enables_the_mouse) {
+    fresh_mouse();
+    mouse_handler_set();
+    m.kbd.command_byte |= KBD_CMDBYTE_AUX_DIS;
+    m.bios.mouse_have = 1;
+    port_log_n = 0;
+    TEST_ASSERT(mouse_service(0x00, 1));
+    // Expected
+    TEST_ASSERT(mouse_status(0x00));
+    TEST_ASSERT(m.kbd.mouse.enabled);
+    TEST_ASSERT(m.kbd.command_byte & KBD_CMDBYTE_AUX_INT);
+    TEST_ASSERT(!(m.kbd.command_byte & KBD_CMDBYTE_AUX_DIS));
+    TEST_ASSERT(m.kbd.command_byte & KBD_CMDBYTE_KBD_INT);      // the keyboard's bits are not touched
+    TEST_ASSERT_EQ_U32(nth_write(0xA1, 0), 0xEF);               // IRQ12 open on the slave, FFh before
+    TEST_ASSERT_EQ_U32(nth_write(0x21, 0), 0xB8);               // and the cascade line on the master
+    TEST_ASSERT_EQ_U32(m.bios.mouse_have, 0);
+    TEST_ASSERT(!kbd_has_pending_output(&m.kbd));
+}
+TEST_CASE(int15_c200_opens_a_masked_cascade_line) {
+    fresh_mouse();
+    mouse_handler_set();
+    pic_mask = 0xBC;                                // a program masked IRQ2
+    port_log_n = 0;
+    TEST_ASSERT(mouse_service(0x00, 1));
+    // Expected
+    TEST_ASSERT(mouse_status(0x00));
+    TEST_ASSERT_EQ_U32(nth_write(0x21, 0), 0xB8);
+}
+TEST_CASE(int15_c200_disables_the_mouse) {
+    fresh_mouse();
+    mouse_handler_set();
+    TEST_ASSERT(mouse_service(0x00, 1));
+    m.bios.mouse_have = 2;
+    TEST_ASSERT(mouse_service(0x00, 0));
+    // Expected
+    TEST_ASSERT(mouse_status(0x00));
+    TEST_ASSERT(!m.kbd.mouse.enabled);
+    TEST_ASSERT(!(m.kbd.command_byte & KBD_CMDBYTE_AUX_INT));
+    TEST_ASSERT_EQ_U32(m.bios.mouse_have, 0);
+    TEST_ASSERT_EQ_U32(m.bios.mouse_handler_off, MOUSE_CODE);   // the handler stays for the next enable
+}
+TEST_CASE(int15_c200_refuses_a_switch_above_one) {
+    fresh_mouse();
+    mouse_handler_set();
+    TEST_ASSERT(mouse_service(0x00, 2));
+    // Expected
+    TEST_ASSERT(mouse_status(0x02));
+    TEST_ASSERT(!m.kbd.mouse.enabled);
+}
+TEST_CASE(int15_c202_sets_the_sample_rate) {
+    fresh_mouse();
+    int count_wrong = 0;
+    static const u8 rates[7] = {10, 20, 40, 60, 80, 100, 200};
+    for(u8 i=0; i<7; i++) {
+        if(!mouse_service(0x02, i)) count_wrong++;
+        if(!mouse_status(0x00)) count_wrong++;
+        if(m.kbd.mouse.sample_rate != rates[i]) count_wrong++;
+        if(kbd_has_pending_output(&m.kbd)) count_wrong++;
+    }
+    // Expected
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    TEST_ASSERT(mouse_service(0x02, 7));            // no eighth rate
+    TEST_ASSERT(mouse_status(0x02));
+    TEST_ASSERT_EQ_U32(m.kbd.mouse.sample_rate, 200);
+}
+TEST_CASE(int15_c203_sets_the_resolution) {
+    fresh_mouse();
+    int count_wrong = 0;
+    for(u8 i=0; i<4; i++) {
+        if(!mouse_service(0x03, i)) count_wrong++;
+        if(!mouse_status(0x00)) count_wrong++;
+        if(m.kbd.mouse.resolution != i) count_wrong++;
+        if(kbd_has_pending_output(&m.kbd)) count_wrong++;
+    }
+    // Expected
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    TEST_ASSERT(mouse_service(0x03, 4));
+    TEST_ASSERT(mouse_status(0x02));
+    TEST_ASSERT_EQ_U32(m.kbd.mouse.resolution, 3);
+}
+TEST_CASE(int15_c204_returns_the_device_id) {
+    fresh_mouse();
+    set16(REG_EBX, 0xFF77);
+    TEST_ASSERT(mouse_service(0x04, 0xFF));
+    // Expected
+    TEST_ASSERT(mouse_status(0x00));
+    TEST_ASSERT_EQ_U32(get16(REG_EBX), 0x0077);     // BH the id of a plain mouse, BL untouched
+    TEST_ASSERT(!kbd_has_pending_output(&m.kbd));
+}
+TEST_CASE(int15_c206_00_returns_the_mouse_state) {
+    fresh_mouse();
+    // Initial values
+    m.kbd.mouse.enabled = true;
+    m.kbd.mouse.scaling_2to1 = true;
+    m.kbd.mouse.buttons = 0x01;                     // left
+    m.kbd.mouse.resolution = 3;
+    m.kbd.mouse.sample_rate = 60;
+    TEST_ASSERT(mouse_service(0x06, 0));
+    // Expected
+    TEST_ASSERT(mouse_status(0x00));
+    TEST_ASSERT_EQ_U32(get8(REG_BL), 0x34);         // enabled, scaling 2 to 1, left button
+    TEST_ASSERT_EQ_U32(get8(REG_CL), 3);
+    TEST_ASSERT_EQ_U32(get8(REG_DL), 60);
+    TEST_ASSERT(!kbd_has_pending_output(&m.kbd));
+}
+TEST_CASE(int15_c206_sets_the_scaling) {
+    fresh_mouse();
+    TEST_ASSERT(mouse_service(0x06, 2));
+    TEST_ASSERT(mouse_status(0x00));
+    TEST_ASSERT(m.kbd.mouse.scaling_2to1);
+    TEST_ASSERT(mouse_service(0x06, 1));
+    TEST_ASSERT(mouse_status(0x00));
+    TEST_ASSERT(!m.kbd.mouse.scaling_2to1);
+    // Expected
+    TEST_ASSERT(mouse_service(0x06, 3));            // no third scaling
+    TEST_ASSERT(mouse_status(0x02));
+    TEST_ASSERT(!kbd_has_pending_output(&m.kbd));
+}
+TEST_CASE(int15_c2_unknown_function_fails) {
+    int count_wrong = 0;
+    static const u8 functions[3] = {0x08, 0x09, 0xFF};
+    for(u8 i=0; i<3; i++) {
+        fresh_mouse();
+        if(!mouse_service(functions[i], 0)) count_wrong++;
+        if(!mouse_status(0x01)) count_wrong++;
+    }
+    // Expected
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+}
+TEST_CASE(int15_c2_puts_the_command_byte_back) {
+    fresh_mouse();
+    int count_wrong = 0;
+    static const u8 functions[5] = {0x02, 0x03, 0x04, 0x06, 0x08};     // none of them changes the mouse interrupt
+    static const u8 bytes[2] = {0x45, 0x67};        // mouse interrupt off and port open, then on and port closed
+    for(u8 i=0; i<5; i++)
+        for(u8 j=0; j<2; j++) {
+            m.kbd.command_byte = bytes[j];
+            if(!mouse_service(functions[i], 0)) count_wrong++;
+            if(m.kbd.command_byte != bytes[j]) count_wrong++;
+        }
+    // Expected
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+}
+TEST_CASE(int15_c2_works_with_the_mouse_port_closed) {
+    fresh_mouse();
+    m.kbd.command_byte |= KBD_CMDBYTE_AUX_DIS;
+    TEST_ASSERT(mouse_service(0x02, 2));
+    // Expected
+    TEST_ASSERT(mouse_status(0x00));
+    TEST_ASSERT_EQ_U32(m.kbd.mouse.sample_rate, 40);
+}
+TEST_CASE(int15_c2_drops_mouse_bytes_left_from_before) {
+    fresh_mouse();
+    // Initial values
+    m.kbd.mouse.enabled = true;
+    kbd_mouse_event(&m.kbd, 5, 0, 0);               // a packet nobody collected
+    m.bios.mouse_have = 1;
+    set16(REG_EBX, 0xFF00);
+    TEST_ASSERT(mouse_service(0x04, 0xFF));
+    // Expected
+    TEST_ASSERT(mouse_status(0x00));
+    TEST_ASSERT_EQ_U32(get8(REG_BH), 0x00);         // the id, not a byte of the old packet
+    TEST_ASSERT_EQ_U32(m.bios.mouse_have, 0);
+    TEST_ASSERT(!kbd_has_pending_output(&m.kbd));
+}
+TEST_CASE(int15_c2_leaves_a_waiting_key_alone) {
+    fresh_mouse();
+    kbd_push_scancode(&m.kbd, 0x1E);                // a key IRQ1 has not collected yet
+    TEST_ASSERT(mouse_service(0x02, 2));
+    // Expected
+    TEST_ASSERT(mouse_status(0x03));
+    TEST_ASSERT_EQ_U32(m.kbd.mouse.sample_rate, 100);       // nothing reached the mouse
+    TEST_ASSERT_EQ_U32(io_read(&m.io, 0x60, SIZE_BYTE), 0x1E);
+}
+
 /* ---------------------------------------------------------------- INT 13h, IRQ6, INT 19h */
 
 TEST_CASE(int13_00_01_reset_and_last_status) {
@@ -4921,6 +5213,26 @@ TEST_RUN(irq12_keeps_the_programs_registers);
 TEST_RUN(irq12_without_a_handler_drops_the_packet);
 TEST_RUN(irq12_drops_a_byte_that_cannot_start_a_packet);
 TEST_RUN(irq12_with_nothing_waiting_only_acknowledges);
+TEST_RUN(int15_c205_resets_the_mouse);
+TEST_RUN(int15_c205_takes_three_byte_packets_only);
+TEST_RUN(int15_c201_returns_the_self_test_and_the_id);
+TEST_RUN(int15_c207_stores_the_handler);
+TEST_RUN(int15_c207_null_pointer_removes_the_handler);
+TEST_RUN(int15_c200_without_a_handler_is_refused);
+TEST_RUN(int15_c200_enables_the_mouse);
+TEST_RUN(int15_c200_opens_a_masked_cascade_line);
+TEST_RUN(int15_c200_disables_the_mouse);
+TEST_RUN(int15_c200_refuses_a_switch_above_one);
+TEST_RUN(int15_c202_sets_the_sample_rate);
+TEST_RUN(int15_c203_sets_the_resolution);
+TEST_RUN(int15_c204_returns_the_device_id);
+TEST_RUN(int15_c206_00_returns_the_mouse_state);
+TEST_RUN(int15_c206_sets_the_scaling);
+TEST_RUN(int15_c2_unknown_function_fails);
+TEST_RUN(int15_c2_puts_the_command_byte_back);
+TEST_RUN(int15_c2_works_with_the_mouse_port_closed);
+TEST_RUN(int15_c2_drops_mouse_bytes_left_from_before);
+TEST_RUN(int15_c2_leaves_a_waiting_key_alone);
 TEST_RUN(int1a_00_reads_ticks_and_clears_midnight);
 TEST_RUN(int1a_01_sets_the_tick_count);
 TEST_RUN(int1a_02_reads_the_rtc);
