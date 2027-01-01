@@ -19,6 +19,84 @@ let floppyPath = null;                // the image in drive A, as its path in th
 let diskPath = null;                  // the hard disk image, likewise
 let imageSerial = 0;                  // every stored image gets a path of its own
 
+// A hard disk image is not loaded into memory, it can be larger than what a tab is given. The emulator
+// reads and writes a file in its file system as usual, and that file's bytes come from the visitor's own
+// file, a chunk at a time and only when the guest reaches them. What the guest writes never touches the
+// visitor's file: a chunk that was written to is kept in memory from then on and read from there.
+const DISK_CHUNK = 64 * 1024;         // bytes read from the visitor's file at a time
+const DISK_CACHE_CHUNKS = 512;        // unchanged chunks kept in memory (32 MiB), the longest unused goes first
+const DISK_EIO = 29;                  // errno the emulator gets when the visitor's file cannot be read
+const disks = new Map();              // by path: { file, size, clean, changed } of each hard disk image
+const blobReader = new FileReaderSync();
+
+// The chunk with that number, out of memory or out of the visitor's file. `writing` keeps it for good.
+function diskChunk(disk, index, writing) {
+  let chunk = disk.changed.get(index);
+  if (chunk) return chunk;
+  chunk = disk.clean.get(index);
+  if (chunk) {
+    disk.clean.delete(index);         // put back below, as the latest one used
+  } else {
+    const start = index * DISK_CHUNK;
+    try {
+      chunk = new Uint8Array(blobReader.readAsArrayBuffer(disk.file.slice(start, Math.min(start + DISK_CHUNK, disk.size))));
+    } catch (error) {
+      // The browser refuses a file that was changed, moved or deleted after it was chosen
+      postMessage({ type: 'log', line: 'hard disk image "' + disk.file.name + '" can no longer be read: ' + error });
+      throw new Module.FS.ErrnoError(DISK_EIO);
+    }
+  }
+  if (writing) {
+    disk.changed.set(index, chunk);
+    return chunk;
+  }
+  disk.clean.set(index, chunk);
+  if (disk.clean.size > DISK_CACHE_CHUNKS) disk.clean.delete(disk.clean.keys().next().value);
+  return chunk;
+}
+// Copy `length` bytes between the emulator's memory at `offset` and the image at `position`. Returns how
+// many were copied, fewer at the end of the image: it never grows.
+function diskCopy(disk, heap, offset, length, position, writing) {
+  const count = Math.max(0, Math.min(length, disk.size - position));
+  let done = 0;
+  while (done < count) {
+    const index = Math.floor((position + done) / DISK_CHUNK);
+    const inside = position + done - index * DISK_CHUNK;
+    const chunk = diskChunk(disk, index, writing);
+    const part = Math.min(count - done, chunk.length - inside);
+    if (writing) chunk.set(heap.subarray(offset + done, offset + done + part), inside);
+    else heap.set(chunk.subarray(inside, inside + part), offset + done);
+    done += part;
+  }
+  return count;
+}
+// Make `path` a file of the emulator's file system that is backed by the visitor's file
+function storeDisk(path, file) {
+  const disk = { file, size: file.size, clean: new Map(), changed: new Map() };
+  Module.FS.writeFile(path, new Uint8Array(0));
+  // An in-memory file with no bytes of its own: it reports the image's size, and reads and writes go to diskCopy
+  const node = Module.FS.lookupPath(path).node;
+  node.usedBytes = disk.size;
+  node.stream_ops = Object.assign({}, node.stream_ops, {
+    read: (stream, heap, offset, length, position) => diskCopy(disk, heap, offset, length, position, false),
+    write: (stream, heap, offset, length, position) => diskCopy(disk, heap, offset, length, position, true),
+  });
+  disks.set(path, disk);
+}
+// The image as it is now, without loading it: the visitor's file, with the chunks the guest changed in place
+function diskBlob(disk) {
+  const parts = [];
+  let from = 0;                       // start of the unchanged bytes not added yet
+  for (const index of Array.from(disk.changed.keys()).sort((a, b) => a - b)) {
+    const chunk = disk.changed.get(index);
+    if (index * DISK_CHUNK > from) parts.push(disk.file.slice(from, index * DISK_CHUNK));
+    parts.push(chunk);
+    from = index * DISK_CHUNK + chunk.length;
+  }
+  if (from < disk.size) parts.push(disk.file.slice(from, disk.size));
+  return new Blob(parts, { type: 'application/octet-stream' });
+}
+
 // The emulator's loader (open386.js) reads this object when it starts
 var Module = {
   canvas: null,
@@ -44,15 +122,17 @@ var Module = {
 const requests = {
   // Keep an image where the emulator opens images from, its in-memory file system. Nothing uses it yet:
   // the reply has the path that start, insert and disk take. `kind` only names the file.
-  store({ bytes, kind }) {
+  // A floppy image comes as its `bytes`, a hard disk image as the visitor's `file`, which is not read here.
+  store({ bytes, file, kind }) {
     const path = '/' + kind + (++imageSerial) + '.img';
-    // The file takes over the buffer the page handed in, a hard disk image is not copied a second time
-    Module.FS.writeFile(path, new Uint8Array(bytes), { canOwn: true });
+    if (file) storeDisk(path, file);
+    else Module.FS.writeFile(path, new Uint8Array(bytes), { canOwn: true });  // the file takes over the buffer
     return { path };
   },
   // Forget a stored image that is in no drive, with everything the guest wrote to it
   discard({ path }) {
     Module.FS.unlink(path);
+    disks.delete(path);
     return {};
   },
   // Build the machine and boot it. `floppy` is the image for drive A and `disk` the hard disk, either can be null.
@@ -104,10 +184,9 @@ const requests = {
     return { ok: started && Module.ccall('open386_web_restart', 'number', [], []) === 0 };
   },
   // The current state of a stored image, with everything the guest has written to it so far
-  download({ path }, transfer) {
-    const bytes = Module.FS.readFile(path);
-    transfer.push(bytes.buffer);
-    return { bytes };
+  download({ path }) {
+    const disk = disks.get(path);
+    return { blob: disk ? diskBlob(disk) : new Blob([Module.FS.readFile(path)], { type: 'application/octet-stream' }) };
   },
 };
 
