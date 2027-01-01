@@ -21,6 +21,7 @@
 #define SDL_WINDOW_WIDTH        720     // text mode 3 is 720x400, shown at 4:3
 #define SDL_WINDOW_HEIGHT       540
 #define KEY_EXTENDED            DISPLAY_SCAN_EXTENDED   // table flag: the make code is sent after an E0h prefix
+#define RECENTRE_TRIES          3       // failed moves to the middle before the host is left alone
 
 typedef struct {
     SDL_Window   *window;
@@ -29,6 +30,13 @@ typedef struct {
     u16  tex_width, tex_height; // size the texture was created with
     bool grabbed;               // host mouse is captured and feeds the PS/2 mouse
     u8   buttons;               // bit 0 left, bit 1 right, bit 2 middle
+    bool have_last;             // a pointer position has been seen since the grab
+    int  last_x, last_y;        // that position, in window pixels
+    bool recentred;             // the pointer was just sent to the middle, the next position tells if it went
+    u8   recentre_failed;       // times in a row the host left the pointer where it was
+    bool watch_bounce;          // the pointer went to the middle, the next position tells if it stays there
+    int  before_x, before_y;    // where the pointer was when it was sent to the middle
+    bool recentre_off;          // the host puts the pointer back by itself, it is never moved again
     HeldKeys held;              // keys the guest believes are down, released when the window loses focus
     u32  pixels[VGA_RGB_MAX_WIDTH * VGA_RGB_MAX_HEIGHT];    // XRGB frame from vga_render_rgb
 } SDLState;
@@ -96,8 +104,79 @@ static void push_key(SDLState *s, KBD8042 *kbd, SDL_Scancode host, bool pressed)
 /* helper: capture or release the host mouse, the title says how to get it back */
 static void set_grab(SDLState *s, bool grab) {
     s->grabbed = grab;
-    SDL_SetRelativeMouseMode(grab ? SDL_TRUE : SDL_FALSE);          // hides the pointer, reports motion only
+    // SDL's relative mode is not used, on hosts whose pointer is a position on the screen it reports
+    // motion reversed or measured from the middle of the window. The positions themselves are right everywhere
+    SDL_SetWindowGrab(s->window, grab ? SDL_TRUE : SDL_FALSE);      // the pointer stays inside the window
+    SDL_ShowCursor(grab ? SDL_DISABLE : SDL_ENABLE);
     SDL_SetWindowTitle(s->window, grab ? SDL_WINDOW_TITLE_GRAB : SDL_WINDOW_TITLE);
+
+    // The first position after a grab is where motion starts from, not a move
+    s->have_last = false;
+    s->recentred = false;
+    s->watch_bounce = false;
+    s->recentre_failed = 0;
+}
+/* helper: turn the pointer's new position into PS/2 motion, and keep the pointer away from the window edges */
+static void mouse_moved(SDLState *s, KBD8042 *kbd) {
+    // Window pixels, the same size whatever video mode the guest is in
+    int x = 0, y = 0, width = 0, height = 0;
+    SDL_GetMouseState(&x, &y);
+    SDL_GetWindowSize(s->window, &width, &height);
+    int mid_x = width / 2, mid_y = height / 2;
+
+    if(!s->have_last) {
+        s->last_x = x;
+        s->last_y = y;
+        s->have_last = true;
+        return;
+    }
+
+    // After a move to the middle the pointer is either there or still where it was, the host decides
+    // Motion is measured from whichever of the two is nearer, so nothing false is sent in either case
+    if(s->recentred) {
+        s->recentred = false;
+        long to_mid  = labs((long) x - mid_x) + labs((long) y - mid_y);
+        long to_last = labs((long) x - s->last_x) + labs((long) y - s->last_y);
+        if(to_mid < to_last) {
+            s->last_x = mid_x;
+            s->last_y = mid_y;
+            s->recentre_failed = 0;
+            s->watch_bounce = true;
+        }
+        else if(s->recentre_failed < RECENTRE_TRIES)
+            s->recentre_failed++;
+    }
+    // Some hosts show the pointer in the middle once and then put it back where the real one is
+    // Taken as motion that jump would repeat with every move to the middle and spin the guest's mouse
+    // It is measured from where the pointer was instead, and this host's pointer is left alone from now on
+    else if(s->watch_bounce) {
+        s->watch_bounce = false;
+        long to_mid    = labs((long) x - mid_x) + labs((long) y - mid_y);
+        long to_before = labs((long) x - s->before_x) + labs((long) y - s->before_y);
+        // Right beside the old place, a real move from the middle does not land there in one step
+        if(to_before * 4 < to_mid) {
+            s->last_x = s->before_x;
+            s->last_y = s->before_y;
+            s->recentre_off = true;
+        }
+    }
+
+    // Host Y grows downwards, kbd_mouse_event flips it for PS/2
+    int dx = x - s->last_x, dy = y - s->last_y;
+    s->last_x = x;
+    s->last_y = y;
+    if(dx != 0 || dy != 0)
+        kbd_mouse_event(kbd, dx, dy, s->buttons);
+
+    // In the outer quarter of the window the pointer goes back to the middle, so it never reaches an edge
+    // A host that ignores this a few times, or undoes it, is not asked again, there the motion stops at the edge
+    bool near_edge = x < width / 4 || x >= width - width / 4 || y < height / 4 || y >= height - height / 4;
+    if(near_edge && !s->recentre_off && s->recentre_failed < RECENTRE_TRIES) {
+        s->before_x = x;
+        s->before_y = y;
+        SDL_WarpMouseInWindow(s->window, mid_x, mid_y);
+        s->recentred = true;
+    }
 }
 /* helper: give the window the open386 mark as its icon, the window just keeps the host default if this fails */
 static void set_icon(SDL_Window *window) {
@@ -214,6 +293,7 @@ static bool sdl_poll_input(Display *d, KBD8042 *kbd) {
     if(!s) return true;
 
     SDL_Event e;
+    bool moved = false;         // the pointer moved while grabbed, handled once after the queue is empty
     while(SDL_PollEvent(&e)) {
         switch(e.type) {
             // Window closed
@@ -252,10 +332,10 @@ static bool sdl_poll_input(Display *d, KBD8042 *kbd) {
 
             // Mouse moved
             // Only while grabbed, otherwise the pointer just crossing the window would move the guest's
-            // Host Y grows downwards, kbd_mouse_event flips it for PS/2
+            // However many events are waiting they make one move, measured after the loop
             case SDL_MOUSEMOTION:
                 if(s->grabbed)
-                    kbd_mouse_event(kbd, e.motion.xrel, e.motion.yrel, s->buttons);
+                    moved = true;
                 break;
 
             // Mouse button pressed or released
@@ -297,6 +377,9 @@ static bool sdl_poll_input(Display *d, KBD8042 *kbd) {
                 break;
         }
     }
+    // A grab that was dropped inside the loop takes its pending motion with it
+    if(moved && s->grabbed)
+        mouse_moved(s, kbd);
     return true;
 }
 

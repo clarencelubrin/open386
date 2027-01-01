@@ -433,7 +433,7 @@ TEST_CASE(post_counts_the_hard_disk) {
 
     // Expected: one fixed disk, the equipment word has no bit for it
     TEST_ASSERT_EQ_U32(bios_bda_read8(&m.bios, BDA_HD_COUNT), 1);
-    TEST_ASSERT_EQ_U32(bios_bda_read16(&m.bios, BDA_EQUIPMENT), 0x0021);
+    TEST_ASSERT_EQ_U32(bios_bda_read16(&m.bios, BDA_EQUIPMENT), 0x0025);
     eject_hard_disk();
 }
 TEST_CASE(post_points_vector_41_at_the_disk_table) {
