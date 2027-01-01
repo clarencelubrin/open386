@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// The page side of the web build: mounting images, the navbar, the log panel, alerts, keyboard and mouse.
+// The page side of the web build: the drives and their images, the navbar, the log panel, alerts, keyboard and mouse.
 // The emulator itself runs in a worker (worker.js) on a thread of its own, this file talks to it in messages.
 'use strict';
 const LOG_MAX_LINES = 1000;           // emulator messages kept for the log panel
@@ -8,27 +8,44 @@ const ALERT_LOG_LINES = 6;            // how many of the latest ones an alert qu
 // A browser runs a few million, and a guest that waits on its timer then runs in slow motion.
 const DEFAULT_MHZ = 16;               // clock speed of a first visit
 const MHZ_KEY = 'open386.mhz';        // where the browser keeps the visitor's choice
+// Sizes in bytes of the images a floppy drive takes: 1.44 MB, 1.2 MB, 720 KB, 360 KB (src/dev/fdc82077.c)
+const FLOPPY_SIZES = [1474560, 1228800, 737280, 368640];
+const HARD_DISK_MIN = 1008 * 512;     // the smallest image the emulator attaches as a hard disk, one cylinder
+const SLOTS_SHOWN = 4;                // floppy slots the panel shows from the start
+const SLOTS_MAX = 16;                 // and the most it grows to
+const DROP_TITLE = 'Drop a floppy or hard disk image here, or click to choose one';
 
-const canvas    = document.getElementById('canvas');
-const dropzone  = document.getElementById('dropzone');
-const dropTitle = document.getElementById('drop-title');
-const picker    = document.getElementById('picker');
-const download  = document.getElementById('download');
-const speed     = document.getElementById('speed');
-const speedMenu = document.getElementById('speed-menu');
-const softKeys  = document.getElementById('soft-keys');
-const softBar   = document.getElementById('soft-bar');
-const logToggle = document.getElementById('log-toggle');
-const logPanel  = document.getElementById('log-panel');
-const logBox    = document.getElementById('log');
-const alertBox  = document.getElementById('alert');
+const canvas     = document.getElementById('canvas');
+const dropzone   = document.getElementById('dropzone');
+const dropTitle  = document.getElementById('drop-title');
+const picker     = document.getElementById('picker');
+const slotList   = document.getElementById('slots');
+const diskName   = document.getElementById('disk-name');
+const diskChoose = document.getElementById('disk-choose');
+const diskRemove = document.getElementById('disk-remove');
+const boot       = document.getElementById('boot');
+const download   = document.getElementById('download');
+const speed      = document.getElementById('speed');
+const restart    = document.getElementById('restart');
+const softKeys   = document.getElementById('soft-keys');
+const softBar    = document.getElementById('soft-bar');
+const logToggle  = document.getElementById('log-toggle');
+const logPanel   = document.getElementById('log-panel');
+const logBox     = document.getElementById('log');
+const alertBox   = document.getElementById('alert');
+const confirmBox = document.getElementById('confirm');
 
 let ready = false;                    // the emulator is loaded and can take an image
 let machineStarted = false;           // a machine is running in the worker, or was until it stopped
+let machineStopped = false;           // that machine has stopped, until it is restarted
 let crashed = false;                  // the emulator itself failed, only a reload helps
-let imageName = null;                 // name of the mounted file, reused for the download
-let waitingFile = null;               // a file given before the emulator finished loading
+const slots = [];                     // the floppy slots in order: { name, path } of a stored image, null while empty
+let inDrive = null;                   // number of the slot whose disk is in drive A, null while the drive is empty
+let hardDisk = null;                  // { name, path } of the hard disk image, null without one
+let floppyFirst = true;               // the boot order: drive A before the hard disk
 let mhz = DEFAULT_MHZ;                // clock speed of the machine, or of the next one
+let pickTarget = null;                // what the file chooser was opened for, see takeFiles
+const waiting = [];                   // images given before the emulator finished loading
 const logLines = [];
 let logTotal = 0;                     // lines logged since the page loaded
 let logMark = 0;                      // value of logTotal when the current action began
@@ -43,8 +60,9 @@ function renderLog() {
   logBox.textContent = logLines.join('\n');
   logBox.scrollTop = logBox.scrollHeight;
 }
-// One modal for everything that goes wrong. `fatal` offers a reload, because nothing else can be done.
-function showAlert(title, text, fatal) {
+// One modal for everything that goes wrong. `fatal` offers a reload, because nothing else can be done,
+// and `stopped` offers to restart the machine.
+function showAlert(title, text, fatal, stopped) {
   document.getElementById('alert-title').textContent = title;
   document.getElementById('alert-text').textContent = text;
   // Quote what the emulator said during the action that failed
@@ -53,6 +71,8 @@ function showAlert(title, text, fatal) {
   detail.textContent = fresh > 0 ? logLines.slice(-fresh).join('\n') : '';
   detail.hidden = fresh <= 0;
   document.getElementById('alert-reload').hidden = !fatal;
+  document.getElementById('alert-restart').hidden = !stopped;
+  setMenu(null);
   if (document.pointerLockElement) document.exitPointerLock();    // give the pointer back to answer the alert
   if (!alertBox.open) alertBox.showModal();
 }
@@ -71,8 +91,47 @@ function setDropTitle(text, busy) {
   dropzone.classList.toggle('busy', busy);
 }
 
+// Navbar menus: each opens above its button, one at a time
+const menus = Array.from(document.querySelectorAll('.menu-anchor'), anchor =>
+  ({ button: anchor.querySelector('.icon-button'), panel: anchor.querySelector('.menu') }));
+let openMenu = null;                  // the one of `menus` that is open
+
+function menuOf(button) {
+  return menus.find(menu => menu.button === button);
+}
+// Open one menu in place of whichever is open, null only closes
+function setMenu(menu) {
+  if (openMenu) {
+    openMenu.panel.hidden = true;
+    openMenu.button.setAttribute('aria-expanded', 'false');
+  }
+  const closing = openMenu && !menu;
+  openMenu = menu;
+  if (menu) {
+    menu.panel.hidden = false;
+    menu.button.setAttribute('aria-expanded', 'true');
+    const first = menu.panel.querySelector('[aria-pressed="true"]') || menu.panel.querySelector('button:not(:disabled)');
+    if (first) first.focus();
+  } else if (closing && document.activeElement) {
+    document.activeElement.blur();    // or keys typed for the guest would press a button again
+  }
+}
+for (const menu of menus) {
+  if (menu.button === download) continue;     // opens its menu only when there is a choice to make, further down
+  menu.button.addEventListener('click', () => setMenu(openMenu === menu ? null : menu));
+}
+// A click anywhere else, or Esc, closes the menu without a choice
+document.addEventListener('pointerdown', event => {
+  if (openMenu && !event.target.closest('.menu-anchor')) setMenu(null);
+});
+document.addEventListener('keydown', event => {
+  if (event.key !== 'Escape' || !openMenu) return;
+  event.stopPropagation();            // this Esc was for the menu, not for the guest
+  setMenu(null);
+});
+
 // The emulator's worker. Its messages are listed at the top of worker.js.
-const worker = new Worker('worker.js');
+const worker = new Worker('js/worker.js');      // from the page's folder, not from this file's
 const pending = new Map();            // requests the worker has not answered yet, by id
 let requestSerial = 0;
 
@@ -88,6 +147,7 @@ function emulatorCrashed(reason) {
   crashed = true;
   for (const request of pending.values()) request.reject(new Error(reason));    // no answer will come
   pending.clear();
+  if (confirmBox.open) confirmBox.close();
   showAlert('The emulator crashed', reason + ' Reload the page to start again.', true);
 }
 worker.onmessage = event => {
@@ -95,15 +155,16 @@ worker.onmessage = event => {
   switch (message.type) {
     case 'ready':
       ready = true;
-      setDropTitle('Drop a floppy image here, or click to choose one', false);
-      if (waitingFile) mount(waitingFile);
+      setDropTitle(DROP_TITLE, false);
+      for (const { files, target } of waiting.splice(0)) inTurn(() => takeFiles(files, target));
       break;
     case 'log':
       log(message.line);
       break;
     case 'stopped':
-      // The last frame stays on screen behind the alert, the disk can still be downloaded
-      showAlert('Machine stopped', stopReason(message.code) + ' Mount a floppy image to start again.', false);
+      // The last frame stays on screen behind the alert, the disks can still be downloaded
+      machineStopped = true;
+      showAlert('Machine stopped', stopReason(message.code) + ' Restart it to run again.', false, true);
       break;
     case 'crashed':
       emulatorCrashed(message.reason || 'It stopped unexpectedly.');
@@ -133,42 +194,238 @@ if (canvas.transferControlToOffscreen) {
   showAlert('This browser cannot run the emulator', 'It draws its screen from a worker thread, which this browser does not support. A current Chrome, Edge, Firefox or Safari does.', false);
 }
 
-// Give the emulator a floppy image: the first one boots the machine, a later one replaces what is running:
-// the disk in drive A is swapped and the machine restarts from it
-async function mount(file) {
+// One change at a time: reading an image and asking the worker both take a while, and a second change
+// that started in between would find the drives half way. Each runs when the one before it has finished.
+let lastAction = Promise.resolve();
+function inTurn(action) {
+  const run = lastAction.then(action);
+  lastAction = run.catch(() => {});   // a failure is reported by whoever waits on `run`, the next action still runs
+  return run;
+}
+// A change to the drives from the navbar. The machine is built by the first one that leaves it something to boot.
+function change(action) {
+  return inTurn(async () => {
+    if (crashed) {
+      showAlert('The emulator crashed', 'It cannot take this change. Reload the page to start again.', true);
+      return;
+    }
+    logMark = logTotal;
+    await action();
+    await start();
+  });
+}
+
+// Everything that restarts a running machine asks first, because what the guest has not saved is lost with it.
+// `what` says what is about to happen. Resolves to true when the restart may go ahead.
+function confirmRestart(what) {
+  if (!machineStarted || machineStopped) return Promise.resolve(true);    // nothing is running that could lose anything
+  setMenu(null);
+  if (document.pointerLockElement) document.exitPointerLock();
+  document.getElementById('confirm-text').textContent = what + ' Anything the guest has not saved to a disk is lost.';
+  return new Promise(resolve => {
+    confirmBox.returnValue = 'cancel';        // what Esc leaves behind
+    confirmBox.addEventListener('close', () => resolve(confirmBox.returnValue === 'restart'), { once: true });
+    confirmBox.showModal();
+  });
+}
+// The machine has just restarted
+function restarted() {
+  machineStopped = false;
+  if (alertBox.open) alertBox.close();        // a "machine stopped" alert is answered by the restart
+}
+
+// Show the drives as they are now: the slots of the floppy panel, the hard disk panel, the download button, the title
+function render() {
+  // Slots: always an empty one after the last disk, so that there is room for the next
+  let last = -1;
+  slots.forEach((slot, index) => { if (slot) last = index; });
+  const rows = Math.min(SLOTS_MAX, Math.max(SLOTS_SHOWN, last + 2));
+  slotList.textContent = '';
+  for (let index = 0; index < rows; index++) {
+    const slot = slots[index];
+    const row = document.createElement('li');
+    row.className = 'row';
+    const number = document.createElement('span');
+    number.className = 'number';
+    number.textContent = index + 1;
+    const name = document.createElement('span');
+    name.className = 'name';
+    name.textContent = slot ? slot.name : 'Empty';
+    row.append(number, name);
+    if (!slot) {
+      name.classList.add('empty');
+      row.append(rowButton('Choose…', 'Choose an image for slot ' + (index + 1), () => pick(index)));
+    } else if (index === inDrive) {
+      row.classList.add('in-drive');
+      const note = document.createElement('small');
+      note.textContent = 'In drive A';
+      name.append(note);
+      row.append(rowButton('Eject', 'Take "' + slot.name + '" out of drive A', () => change(() => insert(null))));
+    } else {
+      row.append(rowButton('Insert', 'Put "' + slot.name + '" in drive A', () => {
+        setMenu(null);                // the guest is waiting for this disk, and for the key that says it is in
+        change(() => insert(index));
+      }));
+    }
+    if (slot) {
+      const remove = rowButton('×', 'Remove "' + slot.name + '" from slot ' + (index + 1), () => change(() => removeSlot(index)));
+      remove.classList.add('remove');
+      row.append(remove);
+    }
+    slotList.append(row);
+  }
+
+  diskName.textContent = hardDisk ? hardDisk.name : 'No hard disk';
+  diskName.classList.toggle('empty', !hardDisk);
+  diskChoose.textContent = hardDisk ? 'Replace…' : 'Choose…';
+  diskRemove.hidden = !hardDisk;
+
+  download.disabled = images().length === 0;
+  restart.disabled = !machineStarted;
+  const booted = inDrive !== null ? slots[inDrive] : hardDisk;
+  document.title = booted ? booted.name + ' - open386' : 'open386';
+}
+function rowButton(text, label, onClick) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'row-button';
+  button.textContent = text;
+  button.setAttribute('aria-label', label);
+  button.addEventListener('click', onClick);
+  return button;
+}
+
+// Build the machine and boot it, once there is a disk it could boot from
+async function start() {
+  if (machineStarted || crashed || (inDrive === null && !hardDisk)) return;
+  const floppy = inDrive !== null ? slots[inDrive] : null;
+  setDropTitle('Starting "' + (floppy || hardDisk).name + '"…', true);
+  const answer = await ask('start', { floppy: floppy && floppy.path, disk: hardDisk && hardDisk.path, floppyFirst, mhz });
+  if (!answer.ok) {
+    // Leave nothing behind that the next change would try to start with again
+    const had = hardDisk;
+    inDrive = null;
+    if (had) {
+      hardDisk = null;
+      await ask('discard', { path: had.path });
+    }
+    setDropTitle(DROP_TITLE, false);
+    render();
+    showAlert('Could not start', 'The emulator did not start with these images. Drive A is empty again' + (had ? ' and the hard disk is removed' : '') + ', insert a disk to try again.', false);
+    return;
+  }
+  machineStarted = true;
+  dropzone.hidden = true;             // from here on the stage is the guest's monitor
+  render();
+}
+// Keep the images of floppy disks in free slots, from slot `from` on. Gives the first slot it filled, null for none.
+async function fillSlots(files, from) {
+  let first = null;
+  for (const file of files) {
+    let index = from;
+    while (index < SLOTS_MAX && slots[index]) index++;
+    if (index === SLOTS_MAX) index = slots.findIndex((slot, at) => at < from && !slot);    // none after it: the first free one before
+    if (index < 0) {
+      showAlert('No free slot', 'All ' + SLOTS_MAX + ' floppy slots hold a disk. Remove one to make room for "' + file.name + '".', false);
+      break;
+    }
+    const bytes = await file.arrayBuffer();
+    slots[index] = { name: file.name, path: (await ask('store', { bytes, kind: 'floppy' }, [bytes])).path };
+    if (first === null) first = index;
+    render();
+  }
+  return first;
+}
+// Change the disk in drive A for the one in a slot, null leaves the drive empty. The machine keeps running.
+async function insert(index) {
+  if (machineStarted) {
+    const answer = await ask('insert', { path: index === null ? null : slots[index].path });
+    if (!answer.ok) {
+      const kept = inDrive !== null ? ' "' + slots[inDrive].name + '" is still in the drive.' : '';
+      showAlert('Could not insert', '"' + slots[index].name + '" was not accepted as a floppy image.' + kept, false);
+      return;
+    }
+  }
+  inDrive = index;
+  render();
+}
+// Empty a slot. Its image is forgotten, with everything the guest wrote to it.
+async function removeSlot(index) {
+  if (inDrive === index) await insert(null);
+  await ask('discard', { path: slots[index].path });
+  slots[index] = null;
+  render();
+}
+// Attach an image as the hard disk in place of the one there is, null only removes that one.
+// The BIOS looks for a hard disk while it starts, so a running machine restarts.
+async function setHardDisk(file) {
+  const what = file ? 'Attaching "' + file.name + '" as the hard disk restarts the machine.'
+                    : 'Removing the hard disk restarts the machine, and discards what the guest wrote to "' + hardDisk.name + '".';
+  if (!(await confirmRestart(what))) return;
+  // The worker gets the file itself and reads it as the guest goes, so its size does not matter here
+  const path = file ? (await ask('store', { file, kind: 'disk' })).path : null;
+  if (machineStarted) {
+    const answer = await ask('disk', { path });
+    if (!answer.ok) {
+      // The worker has put the hard disk that was attached back, without restarting
+      await ask('discard', { path });
+      render();
+      showAlert('Could not attach', '"' + file.name + '" was not accepted as a hard disk image.' + (hardDisk ? ' "' + hardDisk.name + '" is still attached.' : ''), false);
+      return;
+    }
+    restarted();
+  }
+  if (hardDisk) await ask('discard', { path: hardDisk.path });
+  hardDisk = file ? { name: file.name, path } : null;
+  render();
+}
+
+// Images from a drop or the file chooser. `target` says where they go: the number of a slot for floppy disks
+// kept from that slot on, 'disk' for the hard disk, and null to tell by size, the way a drop on the window does:
+// an image as large as a floppy goes in a slot and into drive A, a larger one becomes the hard disk.
+async function takeFiles(files, target) {
   if (crashed) {
     showAlert('The emulator crashed', 'It cannot take another disk. Reload the page to start again.', true);
     return;
   }
   if (!ready) {                       // still loading: start as soon as it can
-    waitingFile = file;
-    setDropTitle('Loading the emulator, "' + file.name + '" starts when it is ready…', true);
+    waiting.push({ files, target });
+    setDropTitle('Loading the emulator, "' + files[0].name + '" starts when it is ready…', true);
     return;
   }
-  waitingFile = null;
   logMark = logTotal;
-  const first = !machineStarted;
-  if (first) setDropTitle('Starting "' + file.name + '"…', true);
-  // The worker copies the image into the emulator's file system, which is where it opens images from
-  const bytes = await file.arrayBuffer();
-  const answer = await ask('mount', { bytes, mhz }, [bytes]);
-
-  if (!answer.ok && !machineStarted) {
-    setDropTitle('Drop a floppy image here, or click to choose one', false);
-    showAlert('Could not start', '"' + file.name + '" was not accepted as a floppy image. Try another one.', false);
-    return;
+  const floppies = [], refused = [];
+  let disk = null;
+  for (const file of files) {
+    if (target === 'disk') {
+      if (file.size >= HARD_DISK_MIN && !disk) disk = file;
+      else refused.push(file);
+    } else if (FLOPPY_SIZES.includes(file.size)) {
+      floppies.push(file);
+    } else if (target === null && file.size >= HARD_DISK_MIN && !disk) {
+      disk = file;
+    } else {
+      refused.push(file);
+    }
   }
-  if (!answer.ok) {
-    // The worker has put the disk that was in the drive back, without restarting
-    showAlert('Could not mount', '"' + file.name + '" was not accepted as a floppy image. "' + imageName + '" is still in the drive.', false);
-    return;
+  const first = await fillSlots(floppies, target === null ? 0 : target);
+  // A dropped disk goes straight into the drive. One put in a slot waits there, unless the drive is empty.
+  if (first !== null && (target === null || inDrive === null)) await insert(first);
+  if (disk) await setHardDisk(disk);
+  await start();
+  if (refused.length > 0) {
+    const names = refused.map(file => '"' + file.name + '"').join(', ');
+    const rule = target === 'disk' ? 'A hard disk image is at least 504 KB, and the machine has one hard disk.'
+               : target !== null   ? 'A floppy image is exactly 360 KB, 720 KB, 1.2 MB or 1.44 MB.'
+               : 'A floppy image is exactly 360 KB, 720 KB, 1.2 MB or 1.44 MB. A larger image is taken as the hard disk, and the machine has one.';
+    showAlert('Not a disk image', names + (refused.length > 1 ? ' were' : ' was') + ' not taken. ' + rule, false);
   }
-  machineStarted = true;
-  dropzone.hidden = true;             // from here on the stage is the guest's monitor
-  imageName = file.name;
-  download.disabled = false;
-  document.title = file.name + ' - open386';
-  if (alertBox.open) alertBox.close();    // a "machine stopped" alert is answered by the new disk
+}
+// Open the file chooser for a target of takeFiles
+function pick(target) {
+  pickTarget = target;
+  picker.multiple = target !== 'disk';
+  picker.click();
 }
 
 // Drop anywhere in the window, before or after the machine started
@@ -182,62 +439,119 @@ window.addEventListener('dragleave', event => {
 window.addEventListener('drop', event => {
   event.preventDefault();             // or the browser would open the file in place of this page
   document.body.classList.remove('dragging');
-  const file = event.dataTransfer.files[0];
-  if (file) mount(file);
+  const files = Array.from(event.dataTransfer.files);
+  if (files.length > 0) inTurn(() => takeFiles(files, null));
 });
 
-// Clicking the empty stage, Enter / Space on it, or the mount button opens the file chooser instead
-dropzone.addEventListener('click', () => picker.click());
+// Clicking the empty stage, or Enter / Space on it, opens the file chooser instead
+dropzone.addEventListener('click', () => pick(null));
 dropzone.addEventListener('keydown', event => {
   if (event.key === 'Enter' || event.key === ' ') {
     event.preventDefault();
-    picker.click();
+    pick(null);
   }
 });
-document.getElementById('mount').addEventListener('click', event => {
-  event.currentTarget.blur();         // or Space and Enter typed for the guest would press it again
-  picker.click();
-});
 picker.addEventListener('change', () => {
-  const file = picker.files[0];
+  const files = Array.from(picker.files);
   picker.value = '';                  // so choosing the same file again still fires
-  if (file) mount(file);
+  if (files.length > 0) inTurn(() => takeFiles(files, pickTarget));
 });
+diskChoose.addEventListener('click', () => pick('disk'));
+diskRemove.addEventListener('click', () => change(() => setHardDisk(null)));
 
-download.addEventListener('click', async () => {
-  download.blur();
-  // The current state of the disk, with everything the guest has written so far
-  const { bytes } = await ask('download');
-  const url = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }));
+// Download: the current state of an image, with everything the guest has written to it so far.
+// With one image the button downloads it, with more it opens a menu to choose from.
+function images() {
+  const list = [];
+  slots.forEach((slot, index) => {
+    if (slot) list.push({ label: 'Floppy ' + (index + 1) + (index === inDrive ? ', in drive A' : ''), name: slot.name, path: slot.path });
+  });
+  if (hardDisk) list.push({ label: 'Hard disk', name: hardDisk.name, path: hardDisk.path });
+  return list;
+}
+async function downloadImage(image) {
+  const { blob } = await ask('download', { path: image.path });
+  const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = url;
-  link.download = imageName || 'floppy.img';
+  link.download = image.name;
   link.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  setTimeout(() => URL.revokeObjectURL(url), 60000);     // a large image takes the browser a while to start saving
+}
+download.addEventListener('click', () => {
+  const menu = menuOf(download);
+  const list = images();
+  if (openMenu === menu) {
+    setMenu(null);
+    return;
+  }
+  if (list.length === 1) {
+    download.blur();
+    setMenu(null);
+    inTurn(() => downloadImage(list[0]));
+    return;
+  }
+  menu.panel.textContent = '';
+  for (const image of list) {
+    const choice = document.createElement('button');
+    choice.type = 'button';
+    choice.className = 'choice';
+    const label = document.createElement('small');
+    label.textContent = image.label;
+    choice.append(image.name, label);
+    choice.addEventListener('click', () => {
+      setMenu(null);
+      inTurn(() => downloadImage(image));
+    });
+    menu.panel.append(choice);
+  }
+  setMenu(menu);
 });
+
+// Boot order: which drive the BIOS tries first, the -boot of the machine. The other one is its fallback.
+const bootChoices = Array.from(document.querySelectorAll('#boot-menu .choice'));
+function showBoot() {
+  boot.textContent = floppyFirst ? 'Boot A:' : 'Boot C:';
+  for (const choice of bootChoices) choice.setAttribute('aria-pressed', String((choice.dataset.boot === 'floppy') === floppyFirst));
+}
+async function setBoot(first) {
+  if (first === floppyFirst) return;
+  if (!(await confirmRestart('Booting from the ' + (first ? 'floppy drive' : 'hard disk') + ' first restarts the machine.'))) return;
+  if (machineStarted) {
+    const answer = await ask('boot', { floppyFirst: first });
+    if (!answer.ok) {
+      showAlert('Could not change the boot order', 'The emulator did not accept it.', false);
+      return;
+    }
+    restarted();
+  }
+  floppyFirst = first;
+  showBoot();
+}
+for (const choice of bootChoices) {
+  choice.addEventListener('click', () => {
+    setMenu(null);
+    change(() => setBoot(choice.dataset.boot === 'floppy'));
+  });
+}
 
 // Clock speed: the -mhz of the machine. It is kept for the next visit, and a machine that is running
 // restarts with it, because its timer and clock chips cannot change speed half way.
-const speedChoices = Array.from(speedMenu.querySelectorAll('button'));
+const speedChoices = Array.from(document.querySelectorAll('#speed-menu .choice'));
 function showSpeed() {
   speed.textContent = mhz + ' MHz';
   for (const choice of speedChoices) choice.setAttribute('aria-pressed', String(Number(choice.dataset.mhz) === mhz));
 }
-function setSpeedMenuOpen(open) {
-  speedMenu.hidden = !open;
-  speed.setAttribute('aria-expanded', String(open));
-  if (open) speedChoices.find(choice => Number(choice.dataset.mhz) === mhz).focus();
-  else if (document.activeElement) document.activeElement.blur();   // or keys typed for the guest would press it again
-}
 async function setSpeed(value) {
   if (value === mhz) return;
-  if (machineStarted && !crashed) {
-    logMark = logTotal;
+  if (!(await confirmRestart('Changing the clock speed to ' + value + ' MHz restarts the machine.'))) return;
+  if (machineStarted) {
     const answer = await ask('speed', { mhz: value });
     if (!answer.ok) {
       showAlert('Could not change the speed', 'The emulator did not accept ' + value + ' MHz.', false);
       return;
     }
+    restarted();
   }
   mhz = value;
   showSpeed();
@@ -253,21 +567,36 @@ try {
 } catch (error) {
   // no storage, the default stays
 }
-showSpeed();
-speed.addEventListener('click', () => setSpeedMenuOpen(speedMenu.hidden));
 for (const choice of speedChoices) {
   choice.addEventListener('click', () => {
-    setSpeedMenuOpen(false);
-    setSpeed(Number(choice.dataset.mhz));
+    setMenu(null);
+    change(() => setSpeed(Number(choice.dataset.mhz)));
   });
 }
-// A click anywhere else, or Esc, closes the menu without a choice
-document.addEventListener('pointerdown', event => {
-  if (!speedMenu.hidden && !event.target.closest('.menu-anchor')) setSpeedMenuOpen(false);
+
+// Restart: the machine's reset button. It boots again from its boot drive, with the disks as they are now.
+async function restartMachine() {
+  if (!machineStarted) return;
+  if (!(await confirmRestart('The machine starts again from its boot drive.'))) return;
+  const answer = await ask('restart');
+  if (!answer.ok) {
+    showAlert('Could not restart', 'The emulator did not restart the machine.', false);
+    return;
+  }
+  restarted();
+}
+restart.addEventListener('click', () => {
+  restart.blur();                     // or Space and Enter typed for the guest would press it again
+  change(restartMachine);
 });
-document.addEventListener('keydown', event => {
-  if (event.key === 'Escape' && !speedMenu.hidden) setSpeedMenuOpen(false);
+document.getElementById('alert-restart').addEventListener('click', () => {
+  alertBox.close();
+  change(restartMachine);
 });
+
+showBoot();
+showSpeed();
+render();
 
 // Log panel. The monitor's box shrinks to make room, the frame is stretched into whatever size that is.
 function setLogOpen(open) {
@@ -325,8 +654,8 @@ function onKey(event) {
   if (event.target === softKeys && event.key.length === 1 && !event.ctrlKey && !event.altKey && !event.metaKey) return;
   const pressed = event.type === 'keydown';
   if (pressed) {
-    // A press belongs to the page while an alert or the speed menu is open, or one of its buttons has focus
-    if (alertBox.open || !speedMenu.hidden) return;
+    // A press belongs to the page while an alert or a menu is open, or one of its buttons has focus
+    if (alertBox.open || confirmBox.open || openMenu) return;
     if (event.target instanceof Element && event.target.closest('button, input, dialog')) return;
     // Ctrl+Alt+G gives the pointer to the guest or takes it back, and is not seen by the guest
     if (event.code === 'KeyG' && event.ctrlKey && event.altKey) {
@@ -521,7 +850,7 @@ for (const button of softBar.querySelectorAll('[data-key]')) {
 document.addEventListener('pointerlockchange', () => {
   const captured = document.pointerLockElement === canvas;
   document.body.classList.toggle('captured', captured);
-  if (captured && !speedMenu.hidden) setSpeedMenuOpen(false);
+  if (captured) setMenu(null);
   if (!captured && machineStarted && !crashed) {
     // Forget held buttons, their release will never arrive here
     mouseButtons = 0;

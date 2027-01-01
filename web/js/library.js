@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Calls from the emulator (src/main.c, src/ui/display_web.c) into its worker, linked into the web build
-// with --js-library. The worker (web/worker.js) reacts by defining onMachineStarted / onMachineStopped
+// with --js-library. The worker (web/js/worker.js) reacts by defining onMachineStarted / onMachineStopped
 // on its Module object, and gives the monitor's canvas as Module.canvas.
 addToLibrary({
   // A new frame for the monitor: width x height pixels of 4 bytes, R G B A, at `pixels` in the emulator's memory.
