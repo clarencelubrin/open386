@@ -22,6 +22,7 @@ void config_set_defaults(Config *cfg) {
     cfg->core_mhz         = 33;
     cfg->display          = DISPLAY_SDL;
     cfg->boot_from_floppy = true;
+    cfg->boot_fallback    = true;
 }
 
 /* Parses a decimal/hex unsigned integer; an optional trailing "M" or "m" is ignored
@@ -190,6 +191,7 @@ int config_parse_args(Config *cfg, int argc, char **argv) {
                 fprintf(stderr, "open386: bad boot order '%s' (a|c)\n", argv[i]);
                 return -1;
             }
+            cfg->boot_fallback = false;             // the drive that was asked for, or an error
         } else if (!strcmp(a, "-log")) {            // Enable/disable logging
             NEED_ARG();
             if (parse_log_level(argv[i], &log_lvl) != 0) return -1;
@@ -220,7 +222,8 @@ void config_print_usage(const char *argv0) {
         "  -mhz N            virtual core clock in MHz (default 33)\n"
         "  -display KIND     none | term | sdl (default)      -nographic  same as -display none\n"
         "                    (and web, the page's canvas in the web build)\n"
-        "  -boot a|c         boot order: floppy first (default) or disk first, the other is the fallback\n"
+        "  -boot a|c         boot from the floppy (a) or the hard disk (c) only, an error if it cannot boot\n"
+        "                    without it the floppy is tried first, then the hard disk\n"
         "  -s                GDB stub on port 1234            -gdb PORT   GDB stub on PORT\n"
         "  -S                start stopped; wait for the debugger\n"
         "  -trace LIST       cpu,regs,int,io,pf,task,bios,dev,mode,all   -trace-file FILE\n"

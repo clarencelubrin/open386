@@ -192,7 +192,8 @@ usage: open386 [options]
   -mhz N            virtual core clock in MHz (default 33)
   -display KIND     none | term | sdl (default)      -nographic  same as -display none
                     (and web, the page's canvas in the web build)
-  -boot a|c         boot order: floppy first (default) or disk first, the other is the fallback
+  -boot a|c         boot from the floppy (a) or the hard disk (c) only, an error if it cannot boot
+                    without it the floppy is tried first, then the hard disk
   -s                GDB stub on port 1234            -gdb PORT   GDB stub on PORT
   -S                start stopped; wait for the debugger
   -trace LIST       cpu,regs,int,io,pf,task,bios,dev,mode,all   -trace-file FILE

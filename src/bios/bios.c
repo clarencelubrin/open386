@@ -30,6 +30,7 @@ int bios_init(BIOS *bios, Machine *m) {
     // Set boot_order to drive 00h and int13_extensions to false.
     bios->boot_order[0] = 0x00;        // floppy A first
     bios->boot_order[1] = 0x80;        // then the hard disk
+    bios->boot_fallback = true;
     bios->int13_extensions = false;
     return 0;
 }
