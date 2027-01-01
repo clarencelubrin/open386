@@ -787,19 +787,26 @@ TEST_CASE(render_text_hides_disabled_cursor) {
     vga_render_text(&vga, cells, &cols, &rows, &cursor);
     TEST_ASSERT_EQ_U32(cursor, 0xFFFF);
 }
+/* the text dump as a string in buf, false when the host gives no temporary file */
+static bool dump_to(char *buf, u32 size) {
+    memset(buf, 0, size);
+    FILE *f = tmpfile();
+    if(!f) return false;
+    vga_dump_text(&vga, f);
+    rewind(f);
+    size_t n = fread(buf, 1, size - 1, f);
+    buf[n] = '\0';
+    fclose(f);
+    return true;
+}
 TEST_CASE(dump_text_prints_rows) {
-    // write a string, dump into an fmemopen buffer, first line matches
+    // write a string, dump it, first line matches
     static char buf[16384];
     const char *msg = "HELLO";
     fresh();
     for(u32 i=0; msg[i]; i++)
         put_cell(i, (u8)msg[i], 0x07);
-    memset(buf, 0, sizeof(buf));
-    FILE *f = fmemopen(buf, sizeof(buf), "w");
-    TEST_ASSERT(f != NULL);
-    if(!f) return;
-    vga_dump_text(&vga, f);
-    fclose(f);
+    TEST_ASSERT(dump_to(buf, sizeof(buf)));
     TEST_ASSERT(strncmp(buf, "HELLO\n\n", 7) == 0);    // trailing spaces trimmed, row 1 empty
     u32 newlines = 0;
     for(const char *p = buf; *p; p++)
@@ -810,12 +817,7 @@ TEST_CASE(dump_text_prints_rows) {
 TEST_CASE(dump_text_in_graphics_mode_prints_size) {
     static char buf[256];
     fresh_mode(0x13);
-    memset(buf, 0, sizeof(buf));
-    FILE *f = fmemopen(buf, sizeof(buf), "w");
-    TEST_ASSERT(f != NULL);
-    if(!f) return;
-    vga_dump_text(&vga, f);
-    fclose(f);
+    TEST_ASSERT(dump_to(buf, sizeof(buf)));
     TEST_ASSERT(strcmp(buf, "[graphics 320x200]\n") == 0);
 }
 /* count the pixels of an 'A' cell at (x0, y0) that differ from the font: white on blue, 9 dots wide */
