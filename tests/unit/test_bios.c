@@ -12,7 +12,7 @@
  * the writes and plays back keyboard scan codes, CRTC registers and CMOS clock registers.
  */
 #include <stdlib.h>
-#include <unistd.h>
+#include "temp_file.h"
 #include "test.h"
 #include "machine/machine.h"
 
@@ -37,8 +37,8 @@ static BIOS    kept;
 static bool    init_wiped;      // bios_init disturbed something outside the BIOS
 static int     init_result;
 static u8      text_ram[0x8000];            // B8000h-BFFFFh, plain RAM in place of the VGA
-static char    image_path[64];
-static char    hd_path[64];
+static char    image_path[TEMP_PATH_MAX];
+static char    hd_path[TEMP_PATH_MAX];
 static u32     stub;                        // linear address the last INT landed on
 
 /* fake board: every write is logged, a few ports answer reads */
@@ -197,9 +197,8 @@ static u8 pattern(u32 lba, u32 i) {
 }
 /* a patterned image in drive A; a bootable one ends sector 0 with 55h AAh */
 static void insert_disk(u32 size, bool bootable) {
-    strcpy(image_path, "/tmp/open386_bios_XXXXXX");
-    int fd = mkstemp(image_path);
-    FILE *f = fdopen(fd, "wb");
+    temp_path(image_path, "bios");
+    FILE *f = fopen(image_path, "wb");
     u8 sector[512];
     for(u32 lba = 0; lba < size / 512; lba++) {
         for(u32 i = 0; i < 512; i++)
@@ -404,10 +403,7 @@ TEST_CASE(post_builds_the_vector_table) {
 }
 /* a zero filled image of sectors sectors attached as the hard disk, call it between fresh and bios_post */
 static void insert_hard_disk(u32 sectors) {
-    strcpy(hd_path, "/tmp/open386_bios_hd_XXXXXX");
-    int fd = mkstemp(hd_path);
-    if(ftruncate(fd, (off_t) sectors * 512) != 0) hd_path[0] = '\0';
-    close(fd);
+    temp_sized(hd_path, "bios_hd", (u64) sectors * 512);
     hd_attach(&m.hd, hd_path);
 }
 static void eject_hard_disk(void) {
@@ -3711,7 +3707,7 @@ static void fill_memory(u32 addr, u8 value) {
 static bool image_holds(u32 lba, u8 value) {
     u8 sector[512];
     FILE *f = fopen(image_path, "rb");
-    fseek(f, (long) lba * 512, SEEK_SET);
+    temp_seek(f, (u64) lba * 512);
     size_t n = fread(sector, 1, 512, f);
     fclose(f);
     for(u32 i=0; i<512; i++)
@@ -3722,7 +3718,7 @@ static bool image_holds(u32 lba, u8 value) {
 static bool image_untouched(u32 lba) {
     u8 sector[512];
     FILE *f = fopen(image_path, "rb");
-    fseek(f, (long) lba * 512, SEEK_SET);
+    temp_seek(f, (u64) lba * 512);
     size_t n = fread(sector, 1, 512, f);
     fclose(f);
     for(u32 i=0; i<512; i++)
@@ -4243,7 +4239,7 @@ static void hd_put(u32 lba) {
     for(u32 i=0; i<512; i++)
         sector[i] = pattern(lba, i);
     FILE *f = fopen(hd_path, "r+b");
-    fseek(f, (long) lba * 512, SEEK_SET);
+    temp_seek(f, (u64) lba * 512);
     fwrite(sector, 1, 512, f);
     fclose(f);
 }
@@ -4251,7 +4247,7 @@ static void hd_put(u32 lba) {
 static bool hd_holds(u32 lba, u8 value) {
     u8 sector[512];
     FILE *f = fopen(hd_path, "rb");
-    fseek(f, (long) lba * 512, SEEK_SET);
+    temp_seek(f, (u64) lba * 512);
     size_t n = fread(sector, 1, 512, f);
     fclose(f);
     for(u32 i=0; i<512; i++)
