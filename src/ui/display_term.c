@@ -140,8 +140,8 @@ static void push_key(KBD8042 *kbd, int host_key) {
     u8 bytes[4];
     for(int pressed = 1; pressed >= 0; pressed--) {
         int n = display_key_to_scancode(host_key, pressed != 0, bytes, sizeof(bytes));
-        for(int i = 0; i < n; i++)
-            kbd_push_scancode(kbd, bytes[i]);
+        if(n > 0)
+            kbd_push_key(kbd, bytes, (u8) n);   // the modifier and the key go together or not at all
     }
 }
 

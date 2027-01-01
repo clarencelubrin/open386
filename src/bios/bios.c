@@ -44,6 +44,7 @@ void bios_build_rom(BIOS *bios) {
         0x08, 0x09, 0x0E,    // IRQ0, IRQ1, IRQ6
         0x10, 0x11, 0x12, 0x13, 0x15, 0x16, 0x19, 0x1A,
         0x1B, 0x1C, BIOS_RESUME_IRQ0, BIOS_RESUME_IRQ1_KEY, BIOS_RESUME_IRQ1_BRK,
+        BIOS_INT_MOUSE_IRQ12, BIOS_RESUME_IRQ12,
     };
     u16 offset = BIOS_STUB_BASE;
     for(int i=0; i<BIOS_STUB_COUNT; i++) {
@@ -129,7 +130,7 @@ void bios_post(BIOS *bios) {
         bios_bda_write8(bios, BDA_HD_COUNT, 1);
     }
     // bit 0 floppy present, bit 1 coprocessor, bits 5-4 = 10b 80x25 colour
-    u16 equipment = 0x0021;
+    u16 equipment = 0x0025;
     if(cpu_has_feature(cpu, CPUF_FPU_387)) equipment |= 0x0002;
     bios_bda_write16(bios, BDA_EQUIPMENT, equipment);
 
@@ -304,6 +305,8 @@ void bios_trap(BIOS *bios, u32 phys_addr) {
         case BIOS_RESUME_IRQ0:     bios_irq0_resume(bios, cpu);         break;
         case BIOS_RESUME_IRQ1_KEY: bios_irq1_key_resume(bios, cpu);     break;
         case BIOS_RESUME_IRQ1_BRK: bios_irq1_break_resume(bios, cpu);   break;
+        case BIOS_INT_MOUSE_IRQ12: bios_irq12_mouse(bios, cpu);         break;
+        case BIOS_RESUME_IRQ12:    bios_irq12_resume(bios, cpu);        break;
         case 0x00: case 0x06: case 0x07:        
             bios_fault(bios, cpu, vector);
             break;

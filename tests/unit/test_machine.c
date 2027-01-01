@@ -3,12 +3,14 @@
  * @author Lubrin, Clarence, U.
  * @details Run loop tests: the cycle-limited run a frame-driven host uses, a halted guest inside it,
  *          the ways the machine stops, the cached deadline of the timer queue, a changed core clock,
- *          and the skip over a guest that only polls the BIOS clock.
+ *          the skip over a guest that only polls the BIOS clock, the pacing of the guest against
+ *          the host clock, and the keys a front end holds for the guest.
  */
 #include "test.h"
 #include "machine/machine.h"
 #include "cpu/flags.h"
 #include "ui/display.h"
+#include "util/hosttime.h"
 #include <stdlib.h>
 #include <unistd.h>
 
@@ -704,6 +706,433 @@ TEST_CASE(swap_key_of_the_display_changes_the_disk) {
     TEST_ASSERT(!m.display->swap_floppy);
     remove_disks(2);
 }
+/* a running machine that paces and is level with the host right now */
+static void machine_that_paces(void) {
+    // jmp $
+    static const u8 code[] = { 0xEB, 0xFE };
+    machine_with_code(code, sizeof code);
+    m.pace_enabled = true;
+    m.pace_anchor_clock = m.clock;
+    m.pace_anchor_ns = host_now_ns();
+    m.pace_lag_count = 0;
+    m.pace_warned = false;
+}
+/* move the host anchor back, as if the host had run `ns` longer than the guest */
+static void host_runs_ahead_by(u64 ns) {
+    m.pace_anchor_clock = m.clock;
+    m.pace_anchor_ns = host_now_ns() - ns;
+}
+/* run cli then hlt through machine_run, it stops at once on the dead halt */
+static void run_to_the_dead_halt(void) {
+    static const u8 code[] = { 0xFA, 0xF4 };
+    place_code(code, sizeof code);
+    machine_run(&m);
+}
+
+TEST_CASE(pace_runs_on_when_the_guest_is_level) {
+    // Initial values
+    u64 sleep_ns = 77;
+
+    enum pace_action action = pace_decide(5000000, 5000000, &sleep_ns);
+
+    // Expected
+    TEST_ASSERT(action == PACE_RUN);
+    TEST_ASSERT(sleep_ns == 77);                // untouched
+}
+TEST_CASE(pace_ignores_a_lead_below_the_shortest_sleep) {
+    // Initial values
+    u64 sleep_ns = 77;
+    u64 host_ns = 5000000;
+    u64 virt_ns = host_ns + PACE_MIN_SLEEP_NS - 1;
+
+    enum pace_action action = pace_decide(virt_ns, host_ns, &sleep_ns);
+
+    // Expected
+    TEST_ASSERT(action == PACE_RUN);
+    TEST_ASSERT(sleep_ns == 77);                // untouched
+}
+TEST_CASE(pace_sleeps_from_the_shortest_sleep_on) {
+    // Initial values
+    u64 sleep_ns = 0;
+    u64 host_ns = 5000000;
+    u64 virt_ns = host_ns + PACE_MIN_SLEEP_NS;
+
+    enum pace_action action = pace_decide(virt_ns, host_ns, &sleep_ns);
+
+    // Expected
+    TEST_ASSERT(action == PACE_SLEEP);
+    TEST_ASSERT(sleep_ns == PACE_MIN_SLEEP_NS);
+}
+TEST_CASE(pace_sleeps_the_lead_of_the_guest) {
+    // Initial values
+    u64 sleep_ns = 0;
+    u64 host_ns = 20000000;                     // host=20ms
+    u64 virt_ns = 25000000;                     // guest=25ms
+
+    enum pace_action action = pace_decide(virt_ns, host_ns, &sleep_ns);
+
+    // Expected
+    TEST_ASSERT(action == PACE_SLEEP);
+    TEST_ASSERT(sleep_ns == 5000000);           // sleep=5ms
+}
+TEST_CASE(pace_runs_flat_out_inside_the_lag_cap) {
+    // Initial values
+    u64 sleep_ns = 77;
+    u64 virt_ns = 20000000;
+
+    // Expected
+    // behind by half the cap, and behind by exactly the cap
+    TEST_ASSERT(pace_decide(virt_ns, virt_ns + PACE_MAX_LAG_NS / 2, &sleep_ns) == PACE_RUN);
+    TEST_ASSERT(pace_decide(virt_ns, virt_ns + PACE_MAX_LAG_NS, &sleep_ns) == PACE_RUN);
+    TEST_ASSERT(sleep_ns == 77);                // untouched
+}
+TEST_CASE(pace_resyncs_past_the_lag_cap) {
+    // Initial values
+    u64 sleep_ns = 77;
+    u64 virt_ns = 20000000;
+
+    enum pace_action action = pace_decide(virt_ns, virt_ns + PACE_MAX_LAG_NS + 1, &sleep_ns);
+
+    // Expected
+    TEST_ASSERT(action == PACE_RESYNC);
+    TEST_ASSERT(sleep_ns == 77);                // untouched
+}
+TEST_CASE(cycles_to_ns_of_a_guest_second_at_any_core_mhz) {
+    // Initial values
+    static const u32 mhz[] = { 1, 4, 16, 33, 100, 4000 };
+    machine_that_paces();
+
+    // Expected
+    // the cycles of one guest second are one second at every speed
+    u8 count_wrong = 0;
+    for(u8 i=0; i<6; i++) {
+        machine_set_core_mhz(&m, mhz[i]);
+        if(cycles_to_ns(&m, m.core_hz) != 1000000000ull) count_wrong++;
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    machine_destroy(&m);
+}
+TEST_CASE(cycles_to_ns_of_a_part_of_a_second) {
+    // Initial values
+    machine_that_paces();
+    machine_set_core_mhz(&m, 33);
+
+    // Expected
+    TEST_ASSERT(cycles_to_ns(&m, 0) == 0);
+    TEST_ASSERT(cycles_to_ns(&m, 33) == 1000);                      // 33 cycles=1us
+    TEST_ASSERT(cycles_to_ns(&m, m.core_hz / 2) == 500000000ull);   // half a second
+    TEST_ASSERT(cycles_to_ns(&m, m.core_hz / 4 * 5) == 1250000000ull);
+    machine_destroy(&m);
+}
+TEST_CASE(cycles_to_ns_of_an_hour_does_not_overflow) {
+    // Initial values
+    machine_that_paces();
+    machine_set_core_mhz(&m, 4000);
+
+    // cycles times a billion would not fit in 64 bits here
+    u64 hour = (u64) m.core_hz * 3600;
+
+    // Expected
+    TEST_ASSERT(cycles_to_ns(&m, hour) == 3600ull * 1000000000ull);
+    TEST_ASSERT(cycles_to_ns(&m, hour + m.core_hz / 2) == 3600ull * 1000000000ull + 500000000ull);
+    machine_destroy(&m);
+}
+TEST_CASE(frame_driven_start_turns_pacing_off) {
+    // Initial values
+    machine_that_paces();
+
+    machine_start(&m);
+
+    // Expected
+    TEST_ASSERT(!m.pace_enabled);
+    machine_destroy(&m);
+}
+TEST_CASE(windowed_run_without_a_limit_is_paced) {
+    // Initial values
+    machine_that_paces();
+    m.pace_enabled = false;
+    m.cfg.max_instructions = 0;
+    m.display->headless = false;                // as a window would set it
+
+    run_to_the_dead_halt();
+
+    // Expected
+    TEST_ASSERT(m.pace_enabled);
+    TEST_ASSERT_EQ_U32(m.exit_code, MACHINE_EXIT_DEAD_HALT);
+    m.display->headless = true;
+    machine_destroy(&m);
+}
+TEST_CASE(run_with_an_instruction_limit_is_not_paced) {
+    // Initial values
+    machine_that_paces();
+    m.cfg.max_instructions = 1000;
+    m.display->headless = false;                // as a window would set it
+
+    run_to_the_dead_halt();
+
+    // Expected
+    TEST_ASSERT(!m.pace_enabled);
+    m.display->headless = true;
+    machine_destroy(&m);
+}
+TEST_CASE(headless_run_is_not_paced) {
+    // Initial values
+    machine_that_paces();
+    m.cfg.max_instructions = 0;
+
+    run_to_the_dead_halt();
+
+    // Expected
+    TEST_ASSERT(m.display->headless);
+    TEST_ASSERT(!m.pace_enabled);
+    machine_destroy(&m);
+}
+TEST_CASE(pace_off_leaves_the_anchor) {
+    // Initial values
+    machine_that_paces();
+    m.pace_enabled = false;
+    host_runs_ahead_by(2ull * PACE_MAX_LAG_NS);
+    u64 anchor_ns = m.pace_anchor_ns;
+
+    machine_pace(&m);
+
+    // Expected
+    TEST_ASSERT(m.pace_anchor_ns == anchor_ns);
+    TEST_ASSERT_EQ_U32(m.pace_lag_count, 0);
+    machine_destroy(&m);
+}
+TEST_CASE(guest_ahead_sleeps_until_the_host_catches_up) {
+    // Initial values
+    machine_that_paces();
+    m.clock += m.core_hz / 50;                  // the guest is 20ms ahead
+    u64 before = host_now_ns();
+
+    machine_pace(&m);
+
+    // Expected
+    // most of the lead was slept, the host may wake a little early or late
+    u64 slept = host_now_ns() - before;
+    TEST_ASSERT(slept >= 15000000);
+    TEST_ASSERT_EQ_U32(m.pace_lag_count, 0);
+    TEST_ASSERT(m.pace_anchor_clock != m.clock);    // no resync
+    machine_destroy(&m);
+}
+TEST_CASE(guest_far_behind_drops_its_debt) {
+    // Initial values
+    machine_that_paces();
+    host_runs_ahead_by(2ull * PACE_MAX_LAG_NS);
+    u64 anchor_ns = m.pace_anchor_ns;
+    u64 before = host_now_ns();
+
+    machine_pace(&m);
+
+    // Expected
+    // anchored again at now, without sleeping and without a warning yet
+    TEST_ASSERT(m.pace_anchor_ns >= before);
+    TEST_ASSERT(m.pace_anchor_ns > anchor_ns);
+    TEST_ASSERT(m.pace_anchor_clock == m.clock);
+    TEST_ASSERT_EQ_U32(m.pace_lag_count, 1);
+    TEST_ASSERT(!m.pace_warned);
+    machine_destroy(&m);
+}
+TEST_CASE(host_is_called_slow_after_the_lag_windows) {
+    // Initial values
+    machine_that_paces();
+
+    // Expected
+    // no warning before the last of the windows
+    u8 count_wrong = 0;
+    for(u8 i=0; i<PACE_WARN_AFTER; i++) {
+        if(m.pace_warned) count_wrong++;
+        host_runs_ahead_by(2ull * PACE_MAX_LAG_NS);
+        m.clock += m.core_hz / 100;             // some guest time passed in the window
+        machine_pace(&m);
+    }
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    TEST_ASSERT(m.pace_warned);
+    TEST_ASSERT_EQ_U32(m.pace_lag_count, PACE_WARN_AFTER);
+    machine_destroy(&m);
+}
+TEST_CASE(catching_up_clears_the_lag_count) {
+    // Initial values
+    machine_that_paces();
+    host_runs_ahead_by(2ull * PACE_MAX_LAG_NS);
+    machine_pace(&m);
+    TEST_ASSERT_EQ_U32(m.pace_lag_count, 1);
+
+    // level with the host again after the resync
+    machine_pace(&m);
+
+    // Expected
+    TEST_ASSERT_EQ_U32(m.pace_lag_count, 0);
+    TEST_ASSERT(!m.pace_warned);
+    machine_destroy(&m);
+}
+TEST_CASE(rebase_moves_both_anchors_by_the_guest_time) {
+    // Initial values
+    // one second passed on both clocks
+    machine_that_paces();
+    host_runs_ahead_by(PACE_REBASE_NS);
+    u64 anchor_ns = m.pace_anchor_ns;
+    m.clock += m.core_hz;
+
+    machine_pace(&m);
+
+    // Expected
+    // the host anchor moves by the guest second, not to the time of the call
+    TEST_ASSERT(m.pace_anchor_clock == m.clock);
+    TEST_ASSERT(m.pace_anchor_ns == anchor_ns + PACE_REBASE_NS);
+    TEST_ASSERT_EQ_U32(m.pace_lag_count, 0);
+    machine_destroy(&m);
+}
+TEST_CASE(pace_keeps_the_anchor_inside_a_second) {
+    // Initial values
+    // half a second passed on both clocks
+    machine_that_paces();
+    host_runs_ahead_by(PACE_REBASE_NS / 2);
+    u64 anchor_ns = m.pace_anchor_ns;
+    u64 anchor_clock = m.pace_anchor_clock;
+    m.clock += m.core_hz / 2;
+
+    machine_pace(&m);
+
+    // Expected
+    TEST_ASSERT(m.pace_anchor_clock == anchor_clock);
+    TEST_ASSERT(m.pace_anchor_ns == anchor_ns);
+    machine_destroy(&m);
+}
+TEST_CASE(core_mhz_change_anchors_the_pace_again) {
+    // Initial values
+    machine_that_paces();
+    m.clock += 12345;
+    m.pace_anchor_ns = 0;
+    u64 before = host_now_ns();
+
+    machine_set_core_mhz(&m, 8);
+
+    // Expected
+    TEST_ASSERT(m.pace_anchor_clock == m.clock);
+    TEST_ASSERT(m.pace_anchor_ns >= before);
+    machine_destroy(&m);
+}
+
+/* the keys a front end holds */
+
+/* a machine whose keyboard a front end can type on, the guest does not run */
+static void machine_with_keyboard(void) {
+    // jmp $
+    static const u8 code[] = { 0xEB, 0xFE };
+    machine_with_code(code, sizeof code);
+}
+/* the next byte the keyboard has for the guest, read as the guest reads it */
+static u8 typed(void) {
+    TEST_ASSERT(kbd_io_read(&m.kbd, KBD_PORT_STATUS, 1) & KBD_STATUS_OBF);
+    return (u8) kbd_io_read(&m.kbd, KBD_PORT_DATA, 1);
+}
+
+TEST_CASE(sent_key_reaches_the_guest_and_is_held) {
+    // Initial values
+    HeldKeys held = {0};
+    machine_with_keyboard();
+
+    // Expected: left shift make
+    TEST_ASSERT(display_send_key(&held, &m.kbd, 0x2A, true));
+    TEST_ASSERT_EQ_U32(typed(), 0x2A);
+    TEST_ASSERT(held.down[0x2A]);
+    machine_destroy(&m);
+}
+TEST_CASE(sent_extended_key_carries_its_prefix) {
+    // Initial values
+    HeldKeys held = {0};
+    machine_with_keyboard();
+
+    // Expected: up arrow make then break
+    TEST_ASSERT(display_send_key(&held, &m.kbd, DISPLAY_SCAN_EXTENDED | 0x48, true));
+    TEST_ASSERT_EQ_U32(typed(), 0xE0);
+    TEST_ASSERT_EQ_U32(typed(), 0x48);
+    TEST_ASSERT(held.down[DISPLAY_SCAN_EXTENDED | 0x48]);
+    TEST_ASSERT(!held.down[0x48]);
+    TEST_ASSERT(display_send_key(&held, &m.kbd, DISPLAY_SCAN_EXTENDED | 0x48, false));
+    TEST_ASSERT_EQ_U32(typed(), 0xE0);
+    TEST_ASSERT_EQ_U32(typed(), 0xC8);
+    TEST_ASSERT(!held.down[DISPLAY_SCAN_EXTENDED | 0x48]);
+    machine_destroy(&m);
+}
+TEST_CASE(released_key_is_no_longer_held) {
+    // Initial values
+    HeldKeys held = {0};
+    machine_with_keyboard();
+    display_send_key(&held, &m.kbd, 0x2A, true);
+    typed();
+
+    // Expected
+    TEST_ASSERT(display_send_key(&held, &m.kbd, 0x2A, false));
+    TEST_ASSERT_EQ_U32(typed(), 0xAA);
+    TEST_ASSERT(!held.down[0x2A]);
+    machine_destroy(&m);
+}
+TEST_CASE(key_without_a_code_is_not_sent) {
+    // Initial values
+    HeldKeys held = {0};
+    machine_with_keyboard();
+
+    // Expected
+    TEST_ASSERT(!display_send_key(&held, &m.kbd, 0x00, true));
+    TEST_ASSERT(!display_send_key(&held, &m.kbd, DISPLAY_SCAN_EXTENDED, true));
+    TEST_ASSERT(!display_send_key(&held, &m.kbd, DISPLAY_SCAN_KEYS | 0x1E, true));
+    TEST_ASSERT(!kbd_has_pending_output(&m.kbd));
+    machine_destroy(&m);
+}
+TEST_CASE(key_the_keyboard_refused_is_not_held) {
+    // Initial values: no room left
+    HeldKeys held = {0};
+    machine_with_keyboard();
+    for(u8 i=0; i<1 + KBD_QUEUE_SIZE; i++)
+        kbd_push_scancode(&m.kbd, 0x1E);
+
+    // Expected
+    TEST_ASSERT(!display_send_key(&held, &m.kbd, 0x2A, true));
+    TEST_ASSERT(!held.down[0x2A]);
+    machine_destroy(&m);
+}
+TEST_CASE(release_held_breaks_every_key_that_is_down) {
+    // Initial values: left shift, up arrow and left ctrl down, then the ctrl let go
+    HeldKeys held = {0};
+    machine_with_keyboard();
+    display_send_key(&held, &m.kbd, 0x2A, true);
+    display_send_key(&held, &m.kbd, DISPLAY_SCAN_EXTENDED | 0x48, true);
+    display_send_key(&held, &m.kbd, 0x1D, true);
+    display_send_key(&held, &m.kbd, 0x1D, false);
+    for(u8 i=0; i<5; i++)
+        typed();
+
+    display_release_held(&held, &m.kbd);
+
+    // Expected: one break each for the two still down, none for the ctrl
+    TEST_ASSERT_EQ_U32(typed(), 0xAA);
+    TEST_ASSERT_EQ_U32(typed(), 0xE0);
+    TEST_ASSERT_EQ_U32(typed(), 0xC8);
+    TEST_ASSERT(!kbd_has_pending_output(&m.kbd));
+    TEST_ASSERT(!held.down[0x2A]);
+    TEST_ASSERT(!held.down[DISPLAY_SCAN_EXTENDED | 0x48]);
+    machine_destroy(&m);
+}
+TEST_CASE(release_held_twice_sends_nothing_more) {
+    // Initial values
+    HeldKeys held = {0};
+    machine_with_keyboard();
+    display_send_key(&held, &m.kbd, 0x2A, true);
+    display_release_held(&held, &m.kbd);
+    typed();
+    typed();
+
+    display_release_held(&held, &m.kbd);
+
+    // Expected
+    TEST_ASSERT(!kbd_has_pending_output(&m.kbd));
+    machine_destroy(&m);
+}
+
 TEST_MAIN_BEGIN("machine")
 TEST_RUN(run_cycles_returns_at_the_limit);
 TEST_RUN(run_cycles_continues_where_it_stopped);
@@ -744,4 +1173,32 @@ TEST_RUN(next_floppy_returns_to_the_first_disk);
 TEST_RUN(next_floppy_needs_a_second_disk);
 TEST_RUN(next_floppy_keeps_the_disk_when_refused);
 TEST_RUN(swap_key_of_the_display_changes_the_disk);
+TEST_RUN(pace_runs_on_when_the_guest_is_level);
+TEST_RUN(pace_ignores_a_lead_below_the_shortest_sleep);
+TEST_RUN(pace_sleeps_from_the_shortest_sleep_on);
+TEST_RUN(pace_sleeps_the_lead_of_the_guest);
+TEST_RUN(pace_runs_flat_out_inside_the_lag_cap);
+TEST_RUN(pace_resyncs_past_the_lag_cap);
+TEST_RUN(cycles_to_ns_of_a_guest_second_at_any_core_mhz);
+TEST_RUN(cycles_to_ns_of_a_part_of_a_second);
+TEST_RUN(cycles_to_ns_of_an_hour_does_not_overflow);
+TEST_RUN(frame_driven_start_turns_pacing_off);
+TEST_RUN(windowed_run_without_a_limit_is_paced);
+TEST_RUN(run_with_an_instruction_limit_is_not_paced);
+TEST_RUN(headless_run_is_not_paced);
+TEST_RUN(pace_off_leaves_the_anchor);
+TEST_RUN(guest_ahead_sleeps_until_the_host_catches_up);
+TEST_RUN(guest_far_behind_drops_its_debt);
+TEST_RUN(host_is_called_slow_after_the_lag_windows);
+TEST_RUN(catching_up_clears_the_lag_count);
+TEST_RUN(rebase_moves_both_anchors_by_the_guest_time);
+TEST_RUN(pace_keeps_the_anchor_inside_a_second);
+TEST_RUN(core_mhz_change_anchors_the_pace_again);
+TEST_RUN(sent_key_reaches_the_guest_and_is_held);
+TEST_RUN(sent_extended_key_carries_its_prefix);
+TEST_RUN(released_key_is_no_longer_held);
+TEST_RUN(key_without_a_code_is_not_sent);
+TEST_RUN(key_the_keyboard_refused_is_not_held);
+TEST_RUN(release_held_breaks_every_key_that_is_down);
+TEST_RUN(release_held_twice_sends_nothing_more);
 TEST_MAIN_END()

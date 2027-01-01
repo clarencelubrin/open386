@@ -2,14 +2,14 @@
 /********************************************* PC Speaker *********************************************
  * @file speaker.h
  * @author Lubrin, Clarence, U.
- * @details PC speaker / system control port B (61h). ICS-OS: kernel/hardware/chips/speaker.c.
+ * @details PC speaker / system control port B (61h).
  */
 #ifndef open386_DEV_SPEAKER_H
 #define open386_DEV_SPEAKER_H
 
 #include "types.h"
 
-#define SPEAKER_PORT_B 0x61
+#define SPEAKER_PORT_B     0x61
 #define PORTB_TIMER2_GATE  (1u << 0)
 #define PORTB_SPEAKER_DATA (1u << 1)
 #define PORTB_REFRESH      (1u << 4) /* toggles on reads: software delay loops poll it */

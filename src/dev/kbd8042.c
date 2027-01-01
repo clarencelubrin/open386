@@ -394,12 +394,19 @@ void kbd_io_write(void *ctx, u16 port, u8 size, u32 value) {
         }
     }
 }
+/* Push every byte of one key to the kbd_queue, or none of them when there is no room for all */
+bool kbd_push_key(KBD8042 *kbd, const u8 *bytes, u8 count) {
+    if(!kbd->keyboard.enabled || count == 0) return false;
+    // Half a key is worse than no key, a prefix without its code or a make without its break
+    if(KBD_QUEUE_SIZE - kbd->kbd_queue.count < count) return false;
+    for(u8 i=0; i<count; i++)
+        q_push(&kbd->kbd_queue, bytes[i]);
+    refill(kbd);
+    return true;
+}
 /* Push scancode to the kbd_queue */
 void kbd_push_scancode(KBD8042 *kbd, u8 scancode) {
-    if(kbd->keyboard.enabled) {
-        q_push(&kbd->kbd_queue, scancode);
-        refill(kbd);
-    }
+    kbd_push_key(kbd, &scancode, 1);
 }
 /* Push the mouse event to the aux_queue */
 void kbd_mouse_event(KBD8042 *kbd, s32 dx, s32 dy, u8 buttons) {

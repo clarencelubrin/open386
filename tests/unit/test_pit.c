@@ -171,6 +171,7 @@ TEST_CASE(full_data_byte_is_used) {
 
 TEST_CASE(data_port_picks_the_channel) {
     fresh();
+    pit_set_gate(&pit, 2, true);                    // ch2 only counts with its gate open
     program(CH0_MODE2, 100);
     program(CH2_MODE3, 0x0400);                     // ch2 must not disturb ch0 
     TEST_ASSERT(pit_next_deadline(&pit) == 100 * CPT);
@@ -336,6 +337,7 @@ TEST_CASE(other_channels_never_touch_irq0) {
 
 TEST_CASE(idle_channel0_does_not_block_the_others) {
     fresh();
+    pit_set_gate(&pit, 2, true);                    // ch2 only counts with its gate open
     program(CH2_MODE3, 10);                         // ch0 disarmed, ch2 due 
     pit_tick(&pit, 10 * CPT);
     clock_now = 15 * CPT;                           // ch2 must have been processed: count still sane 

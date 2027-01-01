@@ -7,6 +7,8 @@
 #include "machine/machine.h"
 #include "ui/display.h"
 #include "debugger/trace.h"
+#include "util/hosttime.h"
+#include "util/log.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -71,6 +73,72 @@ static void machine_trace_insn(void *ctx, const X86Insn *insn) {
     if(trace_enabled(m->trace, TRACE_CPU)) trace_instruction(m->trace, &m->cpu, insn);  // adds the registers when "regs" is on
     else                                   trace_registers(m->trace, &m->cpu);          // "regs" alone
 }
+static void pace_anchor(Machine *m) {
+    m->pace_anchor_clock = m->clock;
+    m->pace_anchor_ns = host_now_ns();
+}
+static void pace_warn(Machine *m, u64 cycles, u64 host_ns) {
+    // One hiccup (window drag, debugger stop) is not a slow host
+    m->pace_lag_count += 1;
+    if(m->pace_warned || m->pace_lag_count < PACE_WARN_AFTER)
+        return;
+    
+    // What the host actually managed over this window
+    u32 achieved_mips = cycles * 1000 / host_ns;    // cycles per ns, times 1000
+    LOG(LOG_WARN, LOGC_MACHINE, "host runs the guest at about %u MIPS, below -mhz %u: guest time is slow. Lower -mhz to %u or less.", achieved_mips, m->cfg.core_mhz, achieved_mips);
+    m->pace_warned = true;
+}
+enum pace_action pace_decide(u64 virt_ns, u64 host_ns, u64 *sleep_ns) {
+    // Guest ahead of the host
+    if(virt_ns > host_ns) {
+        if(virt_ns - host_ns < PACE_MIN_SLEEP_NS) return PACE_RUN;
+        *sleep_ns = virt_ns - host_ns;
+        return PACE_SLEEP;
+    }
+    // Guest behind past the cap
+    // the host cannot keep up
+    if(host_ns - virt_ns > PACE_MAX_LAG_NS)
+        return PACE_RESYNC;
+    
+    // Behind within the cap
+    // run flat out and catch up
+    return PACE_RUN;
+}
+u64 cycles_to_ns(Machine *m, u64 cycles) {
+    // Split so cycles times a billion cannot overflow
+    const u64 NS_PER_SEC = 1000000000ull;
+    return (cycles / m->core_hz) * NS_PER_SEC +
+           (cycles % m->core_hz) * NS_PER_SEC / m->core_hz;
+}
+void machine_pace(Machine *m) {
+    if(!m->pace_enabled) return;
+
+    // Elapsed on both clocks since the anchor
+    u64 virt_ns = cycles_to_ns(m, m->clock - m->pace_anchor_clock);
+    u64 host_ns = host_now_ns() - m->pace_anchor_ns;
+    u64 sleep_ns;
+
+    // Decide and act
+    switch(pace_decide(virt_ns, host_ns, &sleep_ns)) {
+        case PACE_SLEEP:
+            host_sleep_ns(sleep_ns);
+            m->pace_lag_count = 0;
+            break;
+        case PACE_RUN:
+            m->pace_lag_count = 0;
+            break;
+        case PACE_RESYNC:
+            pace_warn(m, m->clock - m->pace_anchor_clock, host_ns);
+            pace_anchor(m); // drop the debt
+            return;
+    }
+
+    // Rebase once a second, moving both anchors by the same guest time
+    if(virt_ns >= PACE_REBASE_NS) {
+        m->pace_anchor_clock = m->clock;
+        m->pace_anchor_ns += virt_ns;
+    }
+}
 int machine_create(Machine *m, const Config *cfg) {
     memset(m, 0, sizeof *m);
     m->cfg = *cfg;
@@ -119,9 +187,13 @@ int machine_create(Machine *m, const Config *cfg) {
     kbd_init(&m->kbd, &m->irq_lines[1], &m->irq_lines[12], machine_set_a20, machine_request_reset, m);
     fdc_init(&m->fdc, &m->irq_lines[6], &m->dma);
     cmos_init(&m->cmos, m->core_hz, &m->irq_lines[8]);  
+
     u32 ram_kb = cfg->ram_mb * 1024;
     cmos_set_memory_sizes(&m->cmos, 640, ram_kb > 1024 ? ram_kb - 1024 : 0);
     vga_init(&m->vga);
+
+    speaker_init(&m->speaker, &m->pit);
+    pit_set_speaker_callback(&m->pit, speaker_set_pit_out, &m->speaker);
 
     // Register timers
     m->pit_timer = machine_add_timer(m, pit_timer_fn, m, "pit");
@@ -150,7 +222,7 @@ int machine_create(Machine *m, const Config *cfg) {
     if(iobus_register(&m->io, 0x3F0, 0x08, fdc_port_read, fdc_port_write, m, "FDC") != 0) goto fail;
     if(iobus_register(&m->io, 0x3B0, 0x30, vga_io_read, vga_io_write, &m->vga, "VGA") != 0) goto fail;
     if(iobus_register(&m->io, 0xE9, 0x01, debug_port_read, debug_port_write, NULL, "debug console") != 0) goto fail;
-
+    if(iobus_register(&m->io, 0x61, 1, speaker_io_read, speaker_io_write, &m->speaker, "speaker") != 0) goto fail;
     // MMIO
     if(mem_map_mmio(&m->mem, 0xA0000, 0x20000, vga_mmio_read, vga_mmio_write, &m->vga, "VGA") != 0) goto fail;
 
@@ -222,6 +294,7 @@ void machine_reset(Machine *m) {
     vga_reset(&m->vga);
     mem_set_a20(&m->mem, false);
     fdc_reset(&m->fdc, true);
+    speaker_reset(&m->speaker);
 
     // rearm device timers
     machine_arm_timer(m, m->pit_timer,  pit_next_deadline(&m->pit));
@@ -243,6 +316,7 @@ void machine_set_core_mhz(Machine *m, u32 mhz) {
     m->pit.core_hz  = m->core_hz;
     m->cmos.core_hz = m->core_hz;
     m->vga.core_hz  = m->core_hz;
+    pace_anchor(m);
 }
 /* Host side of the loop: take input, move it into the 8042, show the frame. Clears running on quit. */
 static void machine_ui_poll(Machine *m) {
@@ -257,6 +331,7 @@ static void machine_ui_poll(Machine *m) {
     }
     kbd_tick(&m->kbd, m->clock);    // queued scan codes reach port 60h and raise IRQ1
     display_render(m->display, &m->vga);
+    machine_pace(m);
 }
 /*
  * The guest is in a loop that only waits: for the timer tick (see INT 1Ah) or for the beam of the monitor
@@ -343,6 +418,8 @@ static bool machine_run_until(Machine *m, u64 stop_clock) {
 int machine_run(Machine *m) {
     m->running  = true;
     m->executed = 0;
+    m->pace_enabled = (m->cfg.max_instructions == 0) && !m->display->headless;
+    pace_anchor(m);     // both clocks start level, the first check must not see a lag
     machine_run_until(m, UINT64_MAX);
     return m->exit_code;
 }
@@ -350,6 +427,7 @@ int machine_run(Machine *m) {
 void machine_start(Machine *m) {
     m->running  = true;
     m->executed = 0;
+    m->pace_enabled = false;
 }
 /* Take the host input that arrived since the last frame. Clears running on quit. */
 void machine_frame_begin(Machine *m) {

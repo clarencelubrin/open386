@@ -76,6 +76,13 @@ typedef struct machine {
     Trace   *trace;
     Monitor *monitor;
     GDBStub *gdb;
+    
+    // For host pacing
+    bool pace_enabled;
+    u64 pace_anchor_clock;  // guest cycles at the achnor
+    u64 pace_anchor_ns;     // host time at the anchor
+    u8 pace_lag_count;      // consecutive checks that hit the lag cap
+    bool pace_warned;       // lower -mhz warning when higher mhz runs slow
 
     // irq lines only used for initialization of devices
     // later on the devices will copy the contents and never refer to this again
@@ -100,6 +107,12 @@ enum machine_exit {
     MACHINE_EXIT_SHUTDOWN  = 2,  // triple fault (what machine_request_shutdown already uses)
     MACHINE_EXIT_DEAD_HALT = 3,  // HLT with IF=0 and no NMI: can never resume
     MACHINE_EXIT_NO_WAKE   = 4,  // halted, IF=1, but no timer will ever fire
+};
+
+enum pace_action { 
+    PACE_RUN, 
+    PACE_SLEEP, 
+    PACE_RESYNC 
 };
 
 int machine_create(Machine *m, const Config *cfg);
@@ -143,4 +156,8 @@ int machine_load_bios_rom(Machine *m, const char *path); /* real ROM instead of 
 u32 machine_port_io_read(void *ctx, u16 port, u8 size);
 void machine_port_io_write(void *ctx, u16 port, u8 size, u32 value);
 
+/* Host time pacing */
+enum pace_action pace_decide(u64 virt_ns, u64 host_ns, u64 *sleep_ns);
+u64 cycles_to_ns(Machine *m, u64 cycles);
+void machine_pace(Machine *m);
 #endif /* open386_MACHINE_MACHINE_H */

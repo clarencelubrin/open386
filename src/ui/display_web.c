@@ -147,15 +147,17 @@ static bool web_poll_input(Display *d, KBD8042 *kbd) {
             continue;
         }
         if(e->kind == WEB_EVENT_CODES) {
-            for(u8 c = 0; c < e->count; c++)
-                kbd_push_scancode(kbd, e->codes[c]);
+            kbd_push_key(kbd, e->codes, e->count);      // the whole sequence or none of it
             continue;
         }
         // A release is the make code with bit 7 set
         // The E0h prefix comes first for both press and release
+        u8 bytes[2];
+        u8 count = 0;
         if(e->key & KEY_EXTENDED)
-            kbd_push_scancode(kbd, 0xE0);
-        kbd_push_scancode(kbd, (u8) ((e->key & 0x7F) | (e->pressed ? 0x00 : 0x80)));
+            bytes[count++] = 0xE0;
+        bytes[count++] = (u8) ((e->key & 0x7F) | (e->pressed ? 0x00 : 0x80));
+        kbd_push_key(kbd, bytes, count);
     }
     web_event_count = 0;
     return true;

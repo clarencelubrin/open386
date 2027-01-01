@@ -602,6 +602,126 @@ TEST_CASE(full_queue_drops_whole_packets) {
     TEST_ASSERT_EQ_U32(bytes, 63);
 }
 
+/* a key of several bytes */
+
+/* fill the keyboard queue until `free_slots` are left, the first byte sits in the output buffer */
+static void queue_with_free_slots(u8 free_slots) {
+    fresh();
+    kbd_push_scancode(&kbd, 0x1E);
+    for(u8 i=0; i<KBD_QUEUE_SIZE - free_slots; i++)
+        kbd_push_scancode(&kbd, 0x1E);
+}
+/* read everything that is pending and return how many bytes there were */
+static u32 drain(void) {
+    u32 bytes = 0;
+    while(status() & KBD_STATUS_OBF) {
+        rd();
+        bytes++;
+    }
+    return bytes;
+}
+
+TEST_CASE(key_of_two_bytes_arrives_in_order) {
+    // Initial values: right arrow make
+    static const u8 key[] = { 0xE0, 0x4D };
+    fresh();
+
+    // Expected
+    TEST_ASSERT(kbd_push_key(&kbd, key, 2));
+    TEST_ASSERT_EQ_U32(rd(), 0xE0);
+    TEST_ASSERT_EQ_U32(rd(), 0x4D);
+    TEST_ASSERT(!kbd_has_pending_output(&kbd));
+}
+TEST_CASE(key_of_six_bytes_arrives_in_order) {
+    // Initial values: pause
+    static const u8 key[] = { 0xE1, 0x1D, 0x45, 0xE1, 0x9D, 0xC5 };
+    u8 count_wrong = 0;
+    fresh();
+
+    TEST_ASSERT(kbd_push_key(&kbd, key, 6));
+
+    // Expected
+    for(u8 i=0; i<6; i++)
+        if(rd() != key[i]) count_wrong++;
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    TEST_ASSERT(!kbd_has_pending_output(&kbd));
+}
+TEST_CASE(key_raises_irq1_once_per_byte) {
+    // Initial values
+    static const u8 key[] = { 0xE0, 0x4D };
+    fresh();
+
+    kbd_push_key(&kbd, key, 2);
+
+    // Expected: one edge for the prefix, the next when the read loads the code
+    TEST_ASSERT_EQ_U32(irq_rises[1], 1);
+    rd();
+    TEST_ASSERT_EQ_U32(irq_rises[1], 2);
+    rd();
+    TEST_ASSERT(!irq_level[1]);
+}
+TEST_CASE(key_that_fits_the_last_slots_is_taken) {
+    // Initial values
+    static const u8 key[] = { 0xE0, 0x4D };
+    queue_with_free_slots(2);
+
+    // Expected: the byte in the buffer, 62 queued and the two of the key
+    TEST_ASSERT(kbd_push_key(&kbd, key, 2));
+    TEST_ASSERT_EQ_U32(drain(), 1 + KBD_QUEUE_SIZE);
+}
+TEST_CASE(key_is_refused_whole_when_one_slot_is_free) {
+    // Initial values
+    static const u8 key[] = { 0xE0, 0x4D };
+    queue_with_free_slots(1);
+
+    // Expected: no prefix left behind without its code
+    TEST_ASSERT(!kbd_push_key(&kbd, key, 2));
+    TEST_ASSERT_EQ_U32(drain(), 1 + KBD_QUEUE_SIZE - 1);
+}
+TEST_CASE(refused_key_fits_after_a_read) {
+    // Initial values
+    static const u8 key[] = { 0xE0, 0x4D };
+    queue_with_free_slots(1);
+    TEST_ASSERT(!kbd_push_key(&kbd, key, 2));
+
+    // Expected: the read moves a queued byte to the buffer and frees its slot
+    rd();
+    TEST_ASSERT(kbd_push_key(&kbd, key, 2));
+}
+TEST_CASE(scancode_on_a_full_queue_is_dropped) {
+    // Initial values
+    queue_with_free_slots(0);
+
+    kbd_push_scancode(&kbd, 0x9E);
+
+    // Expected: nothing overwritten, the bytes that were there come out
+    u8 count_wrong = 0;
+    for(u8 i=0; i<1 + KBD_QUEUE_SIZE; i++)
+        if(rd() != 0x1E) count_wrong++;
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    TEST_ASSERT(!kbd_has_pending_output(&kbd));
+}
+TEST_CASE(key_with_scanning_off_is_refused) {
+    // Initial values
+    static const u8 key[] = { 0xE0, 0x4D };
+    fresh();
+    data(0xF5);
+    TEST_ASSERT_EQ_U32(rd(), 0xFA);
+
+    // Expected
+    TEST_ASSERT(!kbd_push_key(&kbd, key, 2));
+    TEST_ASSERT(!kbd_has_pending_output(&kbd));
+}
+TEST_CASE(key_of_no_bytes_is_refused) {
+    // Initial values
+    static const u8 key[] = { 0x1E };
+    fresh();
+
+    // Expected
+    TEST_ASSERT(!kbd_push_key(&kbd, key, 0));
+    TEST_ASSERT(!kbd_has_pending_output(&kbd));
+}
+
 TEST_MAIN_BEGIN("kbd8042")
 TEST_RUN(reset_leaves_the_post_bios_state);
 TEST_RUN(reset_drops_queued_bytes_and_lowers_irq1);
@@ -654,4 +774,13 @@ TEST_RUN(negative_deltas_set_the_ninth_bit);
 TEST_RUN(large_deltas_clamp_and_flag_overflow);
 TEST_RUN(packet_raises_irq12_once_per_byte);
 TEST_RUN(full_queue_drops_whole_packets);
+TEST_RUN(key_of_two_bytes_arrives_in_order);
+TEST_RUN(key_of_six_bytes_arrives_in_order);
+TEST_RUN(key_raises_irq1_once_per_byte);
+TEST_RUN(key_that_fits_the_last_slots_is_taken);
+TEST_RUN(key_is_refused_whole_when_one_slot_is_free);
+TEST_RUN(refused_key_fits_after_a_read);
+TEST_RUN(scancode_on_a_full_queue_is_dropped);
+TEST_RUN(key_with_scanning_off_is_refused);
+TEST_RUN(key_of_no_bytes_is_refused);
 TEST_MAIN_END()
