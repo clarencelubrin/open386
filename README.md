@@ -12,7 +12,9 @@ https://github.com/user-attachments/assets/60e7365f-372c-4a02-82b6-1c287745c61f
 
 [![License: GPL v2](https://img.shields.io/badge/license-GPLv2-blue.svg)](LICENSE)
 ![Language: C](https://img.shields.io/badge/language-C-00599C.svg?logo=c)
-![Platform: Linux | Windows](https://img.shields.io/badge/platform-linux%20%7C%20windows-lightgrey.svg)
+![Platform: Linux](https://img.shields.io/badge/platform-linux-E95420.svg?logo=linux&logoColor=white)
+![Platform: Windows](https://img.shields.io/badge/platform-windows-0078D4.svg)
+[![Platform: Web](https://img.shields.io/badge/platform-web-654FF0.svg?logo=webassembly&logoColor=white)](https://clarencelubrin.github.io/open386/)
 ![Status: WIP](https://img.shields.io/badge/status-work_in_progress-orange.svg)
 
 </div>
