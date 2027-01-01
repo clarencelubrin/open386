@@ -3,8 +3,8 @@
  * @author Lubrin, Clarence, U.
  * @details Run loop tests: the cycle-limited run a frame-driven host uses, a halted guest inside it,
  *          the ways the machine stops, the cached deadline of the timer queue, a changed core clock,
- *          the skip over a guest that only polls the BIOS clock, and the pacing of the guest against
- *          the host clock.
+ *          the skip over a guest that only polls the BIOS clock, the pacing of the guest against
+ *          the host clock, and the keys a front end holds for the guest.
  */
 #include "test.h"
 #include "machine/machine.h"
@@ -1016,6 +1016,123 @@ TEST_CASE(core_mhz_change_anchors_the_pace_again) {
     machine_destroy(&m);
 }
 
+/* the keys a front end holds */
+
+/* a machine whose keyboard a front end can type on, the guest does not run */
+static void machine_with_keyboard(void) {
+    // jmp $
+    static const u8 code[] = { 0xEB, 0xFE };
+    machine_with_code(code, sizeof code);
+}
+/* the next byte the keyboard has for the guest, read as the guest reads it */
+static u8 typed(void) {
+    TEST_ASSERT(kbd_io_read(&m.kbd, KBD_PORT_STATUS, 1) & KBD_STATUS_OBF);
+    return (u8) kbd_io_read(&m.kbd, KBD_PORT_DATA, 1);
+}
+
+TEST_CASE(sent_key_reaches_the_guest_and_is_held) {
+    // Initial values
+    HeldKeys held = {0};
+    machine_with_keyboard();
+
+    // Expected: left shift make
+    TEST_ASSERT(display_send_key(&held, &m.kbd, 0x2A, true));
+    TEST_ASSERT_EQ_U32(typed(), 0x2A);
+    TEST_ASSERT(held.down[0x2A]);
+    machine_destroy(&m);
+}
+TEST_CASE(sent_extended_key_carries_its_prefix) {
+    // Initial values
+    HeldKeys held = {0};
+    machine_with_keyboard();
+
+    // Expected: up arrow make then break
+    TEST_ASSERT(display_send_key(&held, &m.kbd, DISPLAY_SCAN_EXTENDED | 0x48, true));
+    TEST_ASSERT_EQ_U32(typed(), 0xE0);
+    TEST_ASSERT_EQ_U32(typed(), 0x48);
+    TEST_ASSERT(held.down[DISPLAY_SCAN_EXTENDED | 0x48]);
+    TEST_ASSERT(!held.down[0x48]);
+    TEST_ASSERT(display_send_key(&held, &m.kbd, DISPLAY_SCAN_EXTENDED | 0x48, false));
+    TEST_ASSERT_EQ_U32(typed(), 0xE0);
+    TEST_ASSERT_EQ_U32(typed(), 0xC8);
+    TEST_ASSERT(!held.down[DISPLAY_SCAN_EXTENDED | 0x48]);
+    machine_destroy(&m);
+}
+TEST_CASE(released_key_is_no_longer_held) {
+    // Initial values
+    HeldKeys held = {0};
+    machine_with_keyboard();
+    display_send_key(&held, &m.kbd, 0x2A, true);
+    typed();
+
+    // Expected
+    TEST_ASSERT(display_send_key(&held, &m.kbd, 0x2A, false));
+    TEST_ASSERT_EQ_U32(typed(), 0xAA);
+    TEST_ASSERT(!held.down[0x2A]);
+    machine_destroy(&m);
+}
+TEST_CASE(key_without_a_code_is_not_sent) {
+    // Initial values
+    HeldKeys held = {0};
+    machine_with_keyboard();
+
+    // Expected
+    TEST_ASSERT(!display_send_key(&held, &m.kbd, 0x00, true));
+    TEST_ASSERT(!display_send_key(&held, &m.kbd, DISPLAY_SCAN_EXTENDED, true));
+    TEST_ASSERT(!display_send_key(&held, &m.kbd, DISPLAY_SCAN_KEYS | 0x1E, true));
+    TEST_ASSERT(!kbd_has_pending_output(&m.kbd));
+    machine_destroy(&m);
+}
+TEST_CASE(key_the_keyboard_refused_is_not_held) {
+    // Initial values: no room left
+    HeldKeys held = {0};
+    machine_with_keyboard();
+    for(u8 i=0; i<1 + KBD_QUEUE_SIZE; i++)
+        kbd_push_scancode(&m.kbd, 0x1E);
+
+    // Expected
+    TEST_ASSERT(!display_send_key(&held, &m.kbd, 0x2A, true));
+    TEST_ASSERT(!held.down[0x2A]);
+    machine_destroy(&m);
+}
+TEST_CASE(release_held_breaks_every_key_that_is_down) {
+    // Initial values: left shift, up arrow and left ctrl down, then the ctrl let go
+    HeldKeys held = {0};
+    machine_with_keyboard();
+    display_send_key(&held, &m.kbd, 0x2A, true);
+    display_send_key(&held, &m.kbd, DISPLAY_SCAN_EXTENDED | 0x48, true);
+    display_send_key(&held, &m.kbd, 0x1D, true);
+    display_send_key(&held, &m.kbd, 0x1D, false);
+    for(u8 i=0; i<5; i++)
+        typed();
+
+    display_release_held(&held, &m.kbd);
+
+    // Expected: one break each for the two still down, none for the ctrl
+    TEST_ASSERT_EQ_U32(typed(), 0xAA);
+    TEST_ASSERT_EQ_U32(typed(), 0xE0);
+    TEST_ASSERT_EQ_U32(typed(), 0xC8);
+    TEST_ASSERT(!kbd_has_pending_output(&m.kbd));
+    TEST_ASSERT(!held.down[0x2A]);
+    TEST_ASSERT(!held.down[DISPLAY_SCAN_EXTENDED | 0x48]);
+    machine_destroy(&m);
+}
+TEST_CASE(release_held_twice_sends_nothing_more) {
+    // Initial values
+    HeldKeys held = {0};
+    machine_with_keyboard();
+    display_send_key(&held, &m.kbd, 0x2A, true);
+    display_release_held(&held, &m.kbd);
+    typed();
+    typed();
+
+    display_release_held(&held, &m.kbd);
+
+    // Expected
+    TEST_ASSERT(!kbd_has_pending_output(&m.kbd));
+    machine_destroy(&m);
+}
+
 TEST_MAIN_BEGIN("machine")
 TEST_RUN(run_cycles_returns_at_the_limit);
 TEST_RUN(run_cycles_continues_where_it_stopped);
@@ -1077,4 +1194,11 @@ TEST_RUN(catching_up_clears_the_lag_count);
 TEST_RUN(rebase_moves_both_anchors_by_the_guest_time);
 TEST_RUN(pace_keeps_the_anchor_inside_a_second);
 TEST_RUN(core_mhz_change_anchors_the_pace_again);
+TEST_RUN(sent_key_reaches_the_guest_and_is_held);
+TEST_RUN(sent_extended_key_carries_its_prefix);
+TEST_RUN(released_key_is_no_longer_held);
+TEST_RUN(key_without_a_code_is_not_sent);
+TEST_RUN(key_the_keyboard_refused_is_not_held);
+TEST_RUN(release_held_breaks_every_key_that_is_down);
+TEST_RUN(release_held_twice_sends_nothing_more);
 TEST_MAIN_END()
