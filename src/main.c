@@ -170,6 +170,10 @@ int main(int argc, char **argv) {
         config_print_usage(argv[0]);
         return EXIT_FAILURE;
     }
+#ifdef open386_WEB_SUPPORT
+    // The page always passes -boot, as the drive to try first. Its other drive stays the fallback
+    cfg.boot_fallback = true;
+#endif
     Machine *m = calloc(1, sizeof(*m));
     if(m == NULL) {
         return EXIT_FAILURE;
