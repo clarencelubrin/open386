@@ -15,8 +15,9 @@
 'use strict';
 
 let started = false;                  // set by the emulator once a machine is running
-let imagePath = null;                 // where the mounted image is in the emulator's in-memory file system
-let imageSerial = 0;                  // every mounted image gets a path of its own
+let floppyPath = null;                // the image in drive A, as its path in the emulator's in-memory file system
+let diskPath = null;                  // the hard disk image, likewise
+let imageSerial = 0;                  // every stored image gets a path of its own
 
 // The emulator's loader (open386.js) reads this object when it starts
 var Module = {
@@ -39,39 +40,74 @@ var Module = {
 };
 
 // What the page can ask for. Each returns the fields of its reply, and may add buffers to `transfer`
-// to hand them over without a copy.
+// to hand them over without a copy. `ok` is false when the emulator refused.
 const requests = {
-  // Put a floppy image in drive A: the first one boots the machine, a later one replaces what is running,
-  // the disk is swapped and the machine restarts from it. `ok` is false when the image was refused.
-  mount({ bytes, mhz }) {
-    const path = '/floppy' + (++imageSerial) + '.img';
-    Module.FS.writeFile(path, new Uint8Array(bytes));
-    if (!started) {
-      // main either reports a running machine through onMachineStarted, or gives up and says why in the log
-      Module.callMain(['-fda', path, '-display', 'web', '-idle-skip', '-mhz', String(mhz)]);
-      if (!started) {
-        Module.FS.unlink(path);
-        return { ok: false };
-      }
-    } else if (Module.ccall('open386_web_mount', 'number', ['string', 'number'], [path, 1]) !== 0) {
-      // Refused: the drive is empty now, so put the disk that was in it back, without restarting
-      Module.FS.unlink(path);
-      Module.ccall('open386_web_mount', 'number', ['string', 'number'], [imagePath, 0]);
-      return { ok: false };
-    }
-    if (imagePath) Module.FS.unlink(imagePath);   // the previous disk is gone with its unsaved changes
-    imagePath = path;
+  // Keep an image where the emulator opens images from, its in-memory file system. Nothing uses it yet:
+  // the reply has the path that start, insert and disk take. `kind` only names the file.
+  store({ bytes, kind }) {
+    const path = '/' + kind + (++imageSerial) + '.img';
+    // The file takes over the buffer the page handed in, a hard disk image is not copied a second time
+    Module.FS.writeFile(path, new Uint8Array(bytes), { canOwn: true });
+    return { path };
+  },
+  // Forget a stored image that is in no drive, with everything the guest wrote to it
+  discard({ path }) {
+    Module.FS.unlink(path);
+    return {};
+  },
+  // Build the machine and boot it. `floppy` is the image for drive A and `disk` the hard disk, either can be null.
+  start({ floppy, disk, floppyFirst, mhz }) {
+    const args = ['-display', 'web', '-idle-skip', '-mhz', String(mhz), '-boot', floppyFirst ? 'a' : 'c'];
+    if (floppy) args.push('-fda', floppy);
+    if (disk) args.push('-hda', disk);
+    // main either reports a running machine through onMachineStarted, or gives up and says why in the log
+    Module.callMain(args);
+    if (!started) return { ok: false };
+    floppyPath = floppy;
+    diskPath = disk;
     return { ok: true };
   },
-  // The current state of the disk, with everything the guest has written so far
-  download(message, transfer) {
-    const bytes = Module.FS.readFile(imagePath);
-    transfer.push(bytes.buffer);
-    return { bytes };
+  // Change the disk in drive A, null leaves the drive empty. The machine keeps running.
+  insert({ path }) {
+    if (!started) return { ok: false };
+    if (!path) {
+      Module.ccall('open386_web_eject', null, [], []);
+    } else if (Module.ccall('open386_web_mount', 'number', ['string'], [path]) !== 0) {
+      // Refused: the drive is empty now, so put the disk that was in it back
+      if (floppyPath) Module.ccall('open386_web_mount', 'number', ['string'], [floppyPath]);
+      return { ok: false };
+    }
+    floppyPath = path;
+    return { ok: true };
   },
-  // Change the clock speed of a machine that is running, it restarts from the disk in the drive
+  // Attach a hard disk image, null takes the hard disk away. The machine restarts to find out.
+  disk({ path }) {
+    if (!started) return { ok: false };
+    if (Module.ccall('open386_web_hard_disk', 'number', ['string', 'number'], [path || '', 1]) !== 0) {
+      // Refused: no hard disk is attached now, so put the one before back, without restarting
+      if (diskPath) Module.ccall('open386_web_hard_disk', 'number', ['string', 'number'], [diskPath, 0]);
+      return { ok: false };
+    }
+    diskPath = path;
+    return { ok: true };
+  },
+  // Choose the drive the machine boots from first, it restarts to boot in that order
+  boot({ floppyFirst }) {
+    return { ok: started && Module.ccall('open386_web_set_boot', 'number', ['number'], [floppyFirst ? 1 : 0]) === 0 };
+  },
+  // Change the clock speed of a machine that is running, it restarts from its boot drive
   speed({ mhz }) {
     return { ok: started && Module.ccall('open386_web_set_mhz', 'number', ['number'], [mhz]) === 0 };
+  },
+  // Restart the machine from its boot drive, also when it had stopped
+  restart() {
+    return { ok: started && Module.ccall('open386_web_restart', 'number', [], []) === 0 };
+  },
+  // The current state of a stored image, with everything the guest has written to it so far
+  download({ path }, transfer) {
+    const bytes = Module.FS.readFile(path);
+    transfer.push(bytes.buffer);
+    return { bytes };
   },
 };
 
