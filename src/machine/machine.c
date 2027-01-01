@@ -187,9 +187,13 @@ int machine_create(Machine *m, const Config *cfg) {
     kbd_init(&m->kbd, &m->irq_lines[1], &m->irq_lines[12], machine_set_a20, machine_request_reset, m);
     fdc_init(&m->fdc, &m->irq_lines[6], &m->dma);
     cmos_init(&m->cmos, m->core_hz, &m->irq_lines[8]);  
+
     u32 ram_kb = cfg->ram_mb * 1024;
     cmos_set_memory_sizes(&m->cmos, 640, ram_kb > 1024 ? ram_kb - 1024 : 0);
     vga_init(&m->vga);
+
+    speaker_init(&m->speaker, &m->pit);
+    pit_set_speaker_callback(&m->pit, speaker_set_pit_out, &m->speaker);
 
     // Register timers
     m->pit_timer = machine_add_timer(m, pit_timer_fn, m, "pit");
@@ -218,7 +222,7 @@ int machine_create(Machine *m, const Config *cfg) {
     if(iobus_register(&m->io, 0x3F0, 0x08, fdc_port_read, fdc_port_write, m, "FDC") != 0) goto fail;
     if(iobus_register(&m->io, 0x3B0, 0x30, vga_io_read, vga_io_write, &m->vga, "VGA") != 0) goto fail;
     if(iobus_register(&m->io, 0xE9, 0x01, debug_port_read, debug_port_write, NULL, "debug console") != 0) goto fail;
-
+    if(iobus_register(&m->io, 0x61, 1, speaker_io_read, speaker_io_write, &m->speaker, "speaker") != 0) goto fail;
     // MMIO
     if(mem_map_mmio(&m->mem, 0xA0000, 0x20000, vga_mmio_read, vga_mmio_write, &m->vga, "VGA") != 0) goto fail;
 
@@ -290,6 +294,7 @@ void machine_reset(Machine *m) {
     vga_reset(&m->vga);
     mem_set_a20(&m->mem, false);
     fdc_reset(&m->fdc, true);
+    speaker_reset(&m->speaker);
 
     // rearm device timers
     machine_arm_timer(m, m->pit_timer,  pit_next_deadline(&m->pit));
