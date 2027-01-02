@@ -206,16 +206,14 @@ void cpu_linear_write(CPU *cpu, u32 linear, u8 size, u32 value, bool user_mode) 
         mem_write8(cpu->mem, p, (u8)(value >> (8 * i)));
     }
 }
-void cpu_linear_read_bytes(CPU *cpu, u32 linear, void *dst, u32 len, bool user_mode) {
-    O386_STUB_TODO(M1);
-}
-void cpu_linear_write_bytes(CPU *cpu, u32 linear, const void *src, u32 len, bool user_mode) {
-    // Every page must be writable before anything is written
+/* Copy len bytes between guest memory and a host buffer, src is set for a write and dst for a read */
+static void cpu_linear_access_bytes(CPU *cpu, u32 linear, const void *src, void *dst, u32 len, bool user_mode, enum mem_access access) {
+    // Every page must allow the access before anything is copied
     // Translate page per chunk
     if(paging_enabled(cpu)) {
         for(u32 done=0; done<len; ) {
             u32 chunk = MIN(len - done, PAGE_SIZE - PAGE_OFFSET(linear + done));
-            paging_translate(cpu, linear + done, ACCESS_WRITE, user_mode);
+            paging_translate(cpu, linear + done, access, user_mode);
             done += chunk;
         }
     }
@@ -223,11 +221,20 @@ void cpu_linear_write_bytes(CPU *cpu, u32 linear, const void *src, u32 len, bool
     for(u32 done=0; done<len; ) {
         u32 chunk = MIN(len - done, PAGE_SIZE - PAGE_OFFSET(linear + done));
         u32 phys  = paging_enabled(cpu) ? 
-                        paging_translate(cpu, linear + done, ACCESS_WRITE, user_mode) : 
+                        paging_translate(cpu, linear + done, access, user_mode) : 
                         linear + done;
-        mem_write_block(cpu->mem, phys, (const u8 *) src + done, chunk);
+        if(access == ACCESS_WRITE)
+            mem_write_block(cpu->mem, phys, (const u8 *) src + done, chunk);
+        else
+            mem_read_block(cpu->mem, phys, (u8 *) dst + done, chunk);
         done += chunk;
     }
+}
+void cpu_linear_read_bytes(CPU *cpu, u32 linear, void *dst, u32 len, bool user_mode) {
+    cpu_linear_access_bytes(cpu, linear, NULL, dst, len, user_mode, ACCESS_READ);
+}
+void cpu_linear_write_bytes(CPU *cpu, u32 linear, const void *src, u32 len, bool user_mode) {
+    cpu_linear_access_bytes(cpu, linear, src, NULL, len, user_mode, ACCESS_WRITE);
 }
 u32 cpu_sys_read(CPU *cpu, u32 linear, u8 size) {
     return cpu_linear_read(cpu, linear, size, false, ACCESS_READ);

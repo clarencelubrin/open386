@@ -199,7 +199,7 @@ bool paging_translate_nofault(CPU *cpu, u32 linear, enum mem_access access, bool
     if(!paging_access_allowed(cpu, pde & pte, access, user_mode)) return false;
 
     *phys_out = (pte & PTE_FRAME_MASK) | PAGE_OFFSET(linear);
-    return false;
+    return true;
 }
 void paging_on_cr0_write(CPU *cpu, u32 old_cr0, u32 new_cr0) {
     O386_STUB_TODO(M3);
@@ -215,7 +215,7 @@ bool paging_access_allowed(const CPU *cpu, u32 combined_bits, enum mem_access ac
     // Check present bit
     if(!present) return false;
     // supervisor, everything is readable and writable
-    if(!cpu_is_user_mode(cpu)) return true;
+    if(!user_mode) return true;
 
     // User mode checks
     if(!user_ok) return false;
