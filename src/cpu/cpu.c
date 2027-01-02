@@ -215,8 +215,7 @@ void cpu_set_cpl(CPU *cpu, u8 cpl) {
     cpu->cpl = cpl;
 }
 bool cpu_is_user_mode(const CPU *cpu) {
-    O386_STUB_TODO(M3);
-    return false;
+    return cpu_get_cpl(cpu) == 3;
 }
 u8 cpu_default_opsize(const CPU *cpu) {
     // For CPU_MODE_REAL and CPU_MODE_V8086, default is 16 bits
@@ -249,7 +248,8 @@ void cpu_write_cr0(CPU *cpu, u32 value) {
     if((old ^ new) & CR0_PG) tlb_flush_all(cpu);
 }
 void cpu_write_cr3(CPU *cpu, u32 value) {
-    O386_STUB_TODO(M3);
+    cpu->cr[CREG_CR3] = value & CR3_PDBR_MASK;
+    tlb_flush_all(cpu);
 }
 void cpu_write_cr4(CPU *cpu, u32 value) {
     O386_STUB_TODO(M7);
