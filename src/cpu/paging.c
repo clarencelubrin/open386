@@ -85,7 +85,11 @@ void tlb_flush_nonglobal(CPU *cpu) {
     O386_STUB_TODO(M7);
 }
 void tlb_flush_page(CPU *cpu, u32 linear) {
-    O386_STUB_TODO(M3);
+    u32 page = linear & PAGE_MASK;
+    u32 index = (linear >> PAGE_SHIFT) & (TLB_ENTRIES - 1);
+    TLBEntry *e = &cpu->tlb.entries[index];
+    if(e->valid && e->linear_page == page)
+        e->valid = false;
 }
 static O386_NORETURN void paging_fault(CPU *cpu, u32 linear, bool present, enum mem_access access, bool user_mode) {
     u32 err = 0;
@@ -113,8 +117,23 @@ static void tlb_fill(CPU *cpu, TLBEntry *e, u32 linear, enum mem_access access, 
         paging_fault(cpu, linear, false, access, user_mode);
 
     u32 combined = pde & pte;
-    // A2 - set accessed in the PDE and the PTE here
+    // Set access bits for PDE and PTE
+    if(!paging_access_allowed(cpu, combined, access, user_mode))
+        paging_fault(cpu, linear, true, access, user_mode);
 
+    if(!(pde & PTE_A)) {
+        pde |= PTE_A;
+        mem_write32(cpu->mem, pde_addr, pde);
+    }
+    if(!(pte & PTE_A)) {
+        pte |= PTE_A;
+        mem_write32(cpu->mem, pte_addr, pte);
+    }
+    // Set dirty bits for access writes
+    if(access == ACCESS_WRITE && !(pte & PTE_D)) {
+        pte |= PTE_D;
+        mem_write32(cpu->mem, pte_addr, pte);
+    }
     // Fill up the tlb entry
     e->valid = true;
     e->linear_page = linear & PAGE_MASK; 
@@ -135,6 +154,11 @@ u32 paging_translate(CPU *cpu, u32 linear, enum mem_access access, bool user_mod
     TLBEntry *e = &cpu->tlb.entries[index];
     bool hit = e->valid && e->linear_page == page;
 
+    // First write to a page cached as clean
+    // walk again so the walk sets Dirty
+    if(hit && access == ACCESS_WRITE && !e->dirty)
+        hit = false;
+
     if(hit)
         cpu->tlb.hits++;
     else {
@@ -151,8 +175,6 @@ u32 paging_translate(CPU *cpu, u32 linear, enum mem_access access, bool user_mod
         e->valid = false;
         paging_fault(cpu, linear, true, access, user_mode);
     }
-
-    // A2 - on ACCESS_WRITE with e.dirty == false, set dirty i nthe PTE
 
     return e->phys_page | PAGE_OFFSET(linear);
 }
