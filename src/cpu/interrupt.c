@@ -502,14 +502,21 @@ void cpu_push_interrupt_frame(CPU *cpu, bool to_32bit_gate, bool privilege_chang
     // Push the frame, the error code goes last so it sits on top
     // Old stack pointer first, so it ends up deepest
     if(privilege_change) {
-        cpu_push(cpu, old_ss, size);
-        cpu_push(cpu, old_esp, size);
+        cpu_push_sys(cpu, old_ss, size);
+        cpu_push_sys(cpu, old_esp, size);
+        cpu_push_sys(cpu, cpu_get_eflags(cpu), size);
+        cpu_push_sys(cpu, cpu->seg[SEG_CS].selector, size);     // upper half zero in a dword slot
+        cpu_push_sys(cpu, cpu->eip, size);
+        if(has_error_code)
+            cpu_push_sys(cpu, error_code, size);
     }
-    cpu_push(cpu, cpu_get_eflags(cpu), size);
-    cpu_push(cpu, cpu->seg[SEG_CS].selector, size);     // upper half zero in a dword slot
-    cpu_push(cpu, cpu->eip, size);
-    if(has_error_code)
-        cpu_push(cpu, error_code, size);
+    else {
+        cpu_push(cpu, cpu_get_eflags(cpu), size);
+        cpu_push(cpu, cpu->seg[SEG_CS].selector, size);     // upper half zero in a dword slot
+        cpu_push(cpu, cpu->eip, size);
+        if(has_error_code)
+            cpu_push(cpu, error_code, size);
+    }
 }
 void cpu_iret(CPU *cpu, u8 opsize) {
     switch(cpu_get_mode(cpu)) {

@@ -276,12 +276,13 @@ void prot_call_gate_transfer(CPU *cpu, u16 gate_selector, const GateDescriptor *
         segment_cache_from_descriptor(&cpu->seg[SEG_SS], new_ss, &ss_desc);
         cpu_set_reg(cpu, REG_ESP, SIZE_DWORD, new_esp);
 
-        // Build the frame: old stack pointer, the parameters in the caller's order, return address
-        cpu_push(cpu, old_ss,  size);
-        cpu_push(cpu, old_esp, size);
+        // Build the frame
+        // old stack pointer, the parameters in the caller's order, return address
+        cpu_push_sys(cpu, old_ss,  size);
+        cpu_push_sys(cpu, old_esp, size);
         prot_copy_gate_parameters(cpu, params, count, size);
-        cpu_push(cpu, old_cs,  size);
-        cpu_push(cpu, old_eip, size);
+        cpu_push_sys(cpu, old_cs,  size);
+        cpu_push_sys(cpu, old_eip, size);
 
         // Commit the new descriptor, the CPL becomes the DPL of the target
         cs_desc.type |= DESC_TYPE_ACCESSED;
@@ -407,8 +408,9 @@ u32 prot_validate_outer_stack(CPU *cpu, u16 ss_selector, u8 new_cpl, SegmentDesc
     return addr;
 }
 void prot_copy_gate_parameters(CPU *cpu, const u32 *params, u8 count, u8 size) {    // params[0] was on top of the old stack, so it must be pushed last
+    // The inner stack is written as supervisor, whatever the CPL of the caller
     for(int i=count-1; i>=0; i--)
-        cpu_push(cpu, params[i], size);
+        cpu_push_sys(cpu, params[i], size);
 }
 /* false for null or outside the table, never raises */
 bool prot_validate_descriptor(CPU *cpu, u16 selector, SegmentDescriptor *out, DescriptorRaw *raw) {

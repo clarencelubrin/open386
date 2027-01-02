@@ -61,5 +61,5 @@ void cpu_linear_write_bytes(CPU *cpu, u32 linear, const void *src, u32 len, bool
 /* Supervisor-level linear access used for descriptor tables, TSS and IDT walks. */
 u32 cpu_sys_read(CPU *cpu, u32 linear, u8 size);
 void cpu_sys_write(CPU *cpu, u32 linear, u8 size, u32 value);
-
+void cpu_push_sys(CPU *cpu, u32 value, u8 size);
 #endif /* open386_CPU_MEMACCESS_H */

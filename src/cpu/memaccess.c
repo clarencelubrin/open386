@@ -242,3 +242,13 @@ u32 cpu_sys_read(CPU *cpu, u32 linear, u8 size) {
 void cpu_sys_write(CPU *cpu, u32 linear, u8 size, u32 value) {
     cpu_linear_write(cpu, linear, size, value, false);
 }
+void cpu_push_sys(CPU *cpu, u32 value, u8 size) {
+    u32 mask = cpu_stack_mask(cpu);
+    u32 sp = cpu_get_reg(cpu, REG_ESP, SIZE_DWORD);
+    // Calculate the new sp
+    u32 new_sp = (sp - size) & mask;
+    // Push the value then set the new sp register
+    u32 linear = cpu_logical_to_linear(cpu, SEG_SS, new_sp, size, ACCESS_WRITE);
+    cpu_sys_write(cpu, linear, size, value);
+    cpu_set_reg(cpu, REG_ESP, SIZE_DWORD, (sp & ~mask) | new_sp);
+}
