@@ -45,6 +45,7 @@ void bios_int10_video(BIOS *bios, CPU *cpu) {
     u8 cl = cpu_get_reg(cpu, REG_CL,  SIZE_BYTE);
     u8 dh = cpu_get_reg(cpu, REG_DH,  SIZE_BYTE);
     u8 dl = cpu_get_reg(cpu, REG_DL,  SIZE_BYTE);
+    u16 dx = cpu_get_reg(cpu, REG_EDX, SIZE_WORD);
     u16 cx = cpu_get_reg(cpu, REG_ECX, SIZE_WORD);
     
     // Dispatch on AH, none of these use CF
@@ -294,6 +295,61 @@ void bios_int10_video(BIOS *bios, CPU *cpu) {
                     u8 reg = bios_bda_read8(bios, BDA_VIDEO_MODE_REG);
                     reg = blink ? (reg | 0x20) : (reg & ~0x20);
                     bios_bda_write8(bios, BDA_VIDEO_MODE_REG, reg);
+                    break;
+                }
+                // Set one color register
+                case 0x10: {
+                    // BX = color number, DH = red, CH = green, CL = blue
+                    io_write(&m->io, 0x3C8, SIZE_BYTE, bl);
+                    io_write(&m->io, 0x3C9, SIZE_BYTE, dh);     // red
+                    io_write(&m->io, 0x3C9, SIZE_BYTE, ch);     // green
+                    io_write(&m->io, 0x3C9, SIZE_BYTE, cl);     // blue
+                    break;
+                }
+                // Set a block of color registers
+                case 0x12: {
+                    // first colour, CX = count, ES:DX = table of 3 bytes per colour (red, green, blue)
+                    u32 base = cpu->seg[SEG_ES].base;
+                    u16 offset = dx;
+                    io_write(&m->io, 0x3C8, SIZE_BYTE, bl);
+
+                    for(u16 i=0; i<cx && i < 256 - bl; i++) {
+                        // For each red, green, and blue
+                        for(int c=0; c<3; c++) {
+                            u8 byte = mem_read8(cpu->mem, base + offset);
+                            io_write(&m->io, 0x3C9, SIZE_BYTE, byte);
+                            offset++;
+                        }
+                    }
+                    break;
+                }
+                // Read one color register
+                case 0x15: {
+                    // BL = colour number
+                    io_write(&m->io, 0x3C7, SIZE_BYTE, bl);
+                    // Set the following registers from port 0x3C9
+                    // DH = red, CH = green, CL = blue
+                    cpu_set_reg(cpu, REG_DH, SIZE_BYTE, io_read(&m->io, 0x3C9, SIZE_BYTE));
+                    cpu_set_reg(cpu, REG_CH, SIZE_BYTE, io_read(&m->io, 0x3C9, SIZE_BYTE));
+                    cpu_set_reg(cpu, REG_CL, SIZE_BYTE, io_read(&m->io, 0x3C9, SIZE_BYTE));
+                    break;
+                }
+                // Read a block of color registers
+                case 0x17: {
+                    // BX = first colour, CX = count, ES:DX = buffer
+                    u32 base = cpu->seg[SEG_ES].base;
+                    u16 offset = dx;
+                    io_write(&m->io, 0x3C7, SIZE_BYTE, bl);
+
+                    for(u16 i=0; i<cx && i < 256 - bl; i++) {
+                        // For each red, green, and blue
+                        for(int c=0; c<3; c++) {
+                            u8 byte = io_read(&m->io, 0x3C9, SIZE_BYTE);
+                            mem_write8(cpu->mem, base + offset, byte);
+                            offset++;
+                        }
+                    }
+                    // Out buffer filled, 3 bytes per color
                     break;
                 }
                 default: {
