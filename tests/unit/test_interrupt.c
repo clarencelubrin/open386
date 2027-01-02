@@ -150,6 +150,19 @@ static bool ring3_untouched(CPU *cpu) {
     return cpu_get_cpl(cpu) == 3 && cpu->seg[SEG_CS].selector == 0x2B && cpu->seg[SEG_SS].selector == 0x43 &&
            cpu->gpr[REG_ESP] == 0x00007FF0 && cpu->eip == 0x00011234;
 }
+/* identity map of the first megabyte as user pages, directory at 0x20000 and table at 0x21000, paging on */
+static void map_low_memory(CPU *cpu) {
+    mem_write32(cpu->mem, 0x20000, 0x00021000 | PTE_P | PTE_RW | PTE_US);
+    for(u32 i=0; i<0x100; i++)
+        mem_write32(cpu->mem, 0x21000 + i * 4, (i << PAGE_SHIFT) | PTE_P | PTE_RW | PTE_US);
+    cpu->cr[CREG_CR0] |= CR0_PG;
+    cpu_write_cr3(cpu, 0x20000);
+}
+/* change the flags of one page of map_low_memory */
+static void set_page_flags(CPU *cpu, u32 linear, u32 flags) {
+    mem_write32(cpu->mem, 0x21000 + (linear >> PAGE_SHIFT) * 4, (linear & PAGE_MASK) | flags);
+    cpu_write_cr3(cpu, 0x20000);
+}
 /* handler state at CPL 0 on the ring 0 stack with a five-slot return frame on top, uses load_ring3_idt */
 static void set_outer_iret_frame(CPU *cpu, u8 opsize, u32 eip, u16 cs, u32 eflags, u32 esp, u16 ss) {
     load_ring3_idt(cpu);
@@ -1129,6 +1142,70 @@ TEST_CASE(inner_deliver_sets_accessed_on_cs_and_ss) {
     TEST_ASSERT(cpu.seg[SEG_SS].db);
     fixture_destroy();
 }
+TEST_CASE(inner_deliver_pushes_frame_on_supervisor_page) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_ring3_idt(&cpu);
+    map_low_memory(&cpu);
+    set_page_flags(&cpu, 0x8000, PTE_P | PTE_RW);       // ring 0 stack page, supervisor only
+
+    RaisedException exc = deliver(0x20, EVENT_EXTERNAL_INTR);
+
+    // Expected: the frame is pushed although the interrupted code is CPL 3
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu_get_cpl(&cpu), 0);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESP], 0x8FEC);
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x8FFC), 0x00000043);    // old SS
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x8FF8), 0x00007FF0);    // old ESP
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x8FEC), 0x00011234);    // old EIP
+    fixture_destroy();
+}
+TEST_CASE(inner_deliver_error_code_goes_on_supervisor_page) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_ring3_idt(&cpu);
+    map_low_memory(&cpu);
+    set_page_flags(&cpu, 0x8000, PTE_P | PTE_RW);       // ring 0 stack page, supervisor only
+    DeliverArgs args = {.vector=0x20, .source=EVENT_EXCEPTION, .has_error_code=true, .error_code=0x00000005};
+
+    RaisedException exc = exception_wrapper(deliver_wrapper, (void *) &args);
+
+    // Expected: six dwords, the error code on top
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESP], 0x8FE8);
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x8FE8), 0x00000005);    // error code
+    fixture_destroy();
+}
+TEST_CASE(inner_deliver_stack_page_not_present_raises_pf_as_supervisor) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_ring3_idt(&cpu);
+    map_low_memory(&cpu);
+    set_page_flags(&cpu, 0x8000, 0);                    // ring 0 stack page, not present
+
+    RaisedException exc = deliver(0x20, EVENT_EXTERNAL_INTR);
+
+    // Expected: a supervisor write although the interrupted code is CPL 3
+    TEST_ASSERT(exc.raised);
+    TEST_ASSERT_EQ_U32(exc.vector, EXC_PF);
+    TEST_ASSERT_EQ_U32(exc.error_code, PF_ERR_WR);      // P=0 W=1 U=0
+    TEST_ASSERT_EQ_U32(cpu.cr[CREG_CR2], 0x00008FFC);   // first slot of the frame
+    TEST_ASSERT_EQ_U32(cpu_get_cpl(&cpu), 3);
+    fixture_destroy();
+}
+TEST_CASE(same_level_frame_at_cpl3_is_a_user_write) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_ring3_idt(&cpu);
+    map_low_memory(&cpu);
+    set_page_flags(&cpu, 0x7000, PTE_P | PTE_RW);       // ring 3 stack page, supervisor only
+    FrameArgs args = {.to_32bit_gate=true, .has_error_code=false};
+
+    RaisedException exc = exception_wrapper(push_frame_wrapper, (void *) &args);
+
+    // Expected: no stack switch, so the push is checked as the user's own
+    TEST_ASSERT(exc.raised);
+    TEST_ASSERT_EQ_U32(exc.vector, EXC_PF);
+    TEST_ASSERT_EQ_U32(exc.error_code, PF_ERR_P | PF_ERR_WR | PF_ERR_US);   // P=1 W=1 U=1
+    TEST_ASSERT_EQ_U32(cpu.cr[CREG_CR2], 0x00007FEC);   // EFLAGS slot
+    fixture_destroy();
+}
 TEST_CASE(inner_deliver_software_int_needs_gate_dpl3) {
     fixture_init(MEM_EXTENDED_BASE);
     load_ring3_idt(&cpu);
@@ -1913,6 +1990,10 @@ TEST_RUN(inner_deliver_error_code_is_on_top);
 TEST_RUN(inner_deliver_trap_gate_keeps_if);
 TEST_RUN(inner_deliver_gate16_pushes_five_words);
 TEST_RUN(inner_deliver_sets_accessed_on_cs_and_ss);
+TEST_RUN(inner_deliver_pushes_frame_on_supervisor_page);
+TEST_RUN(inner_deliver_error_code_goes_on_supervisor_page);
+TEST_RUN(inner_deliver_stack_page_not_present_raises_pf_as_supervisor);
+TEST_RUN(same_level_frame_at_cpl3_is_a_user_write);
 TEST_RUN(inner_deliver_software_int_needs_gate_dpl3);
 TEST_RUN(inner_deliver_stack_outside_tss_raises_ts);
 TEST_RUN(inner_deliver_null_ss0_raises_gp_ext);

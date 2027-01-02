@@ -206,6 +206,19 @@ static void set_gate_caller(CPU *cpu, u8 cpl) {
     mem_write32(cpu->mem, 0x4FFC, 0x22222222);
     cpu->eip = 0x1234;
 }
+/* identity map of the first megabyte as user pages, directory at 0x20000 and table at 0x21000, paging on */
+static void map_low_memory(CPU *cpu) {
+    mem_write32(cpu->mem, 0x20000, 0x00021000 | PTE_P | PTE_RW | PTE_US);
+    for(u32 i=0; i<0x100; i++)
+        mem_write32(cpu->mem, 0x21000 + i * 4, (i << PAGE_SHIFT) | PTE_P | PTE_RW | PTE_US);
+    cpu->cr[CREG_CR0] |= CR0_PG;
+    cpu_write_cr3(cpu, 0x20000);
+}
+/* change the flags of one page of map_low_memory */
+static void set_page_flags(CPU *cpu, u32 linear, u32 flags) {
+    mem_write32(cpu->mem, 0x21000 + (linear >> PAGE_SHIFT) * 4, (linear & PAGE_MASK) | flags);
+    cpu_write_cr3(cpu, 0x20000);
+}
 /* far CALL to this selector, the offset of the instruction is 0xDEAD */
 static RaisedException call_gate(u16 selector) {
     FarCallArgs args = {.selector=selector, .offset=0xDEAD, .opsize=SIZE_DWORD};
@@ -2355,6 +2368,60 @@ TEST_CASE(call_gate_inward_frame_layout) {
     TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x4FF4), 0xCCCCCCCC);    // old stack untouched
     fixture_destroy();
 }
+TEST_CASE(call_gate_inward_pushes_frame_on_supervisor_page) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_gate_gdt(&cpu);
+    set_gate_caller(&cpu, 3);
+    map_low_memory(&cpu);
+    set_page_flags(&cpu, 0x5000, PTE_P | PTE_RW);       // ring 0 stack page, supervisor only
+
+    RaisedException exc = call_gate(0x103);
+
+    // Expected: old stack pointer, both parameters and the return address, although the caller is CPL 3
+    TEST_ASSERT(!exc.raised);
+    TEST_ASSERT_EQ_U32(cpu_get_cpl(&cpu), 0);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ESP], 0x5FE8);
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x5FFC), 0x0000004B);    // old SS
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x5FF8), 0x00004FF8);    // old ESP
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x5FF4), 0x22222222);    // second parameter
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x5FF0), 0x11111111);    // first parameter
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x5FEC), 0x0000002B);    // old CS
+    TEST_ASSERT_EQ_U32(mem_read32(cpu.mem, 0x5FE8), 0x00001234);    // old EIP
+    fixture_destroy();
+}
+TEST_CASE(call_gate_inward_stack_page_not_present_raises_pf_as_supervisor) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_gate_gdt(&cpu);
+    set_gate_caller(&cpu, 3);
+    map_low_memory(&cpu);
+    set_page_flags(&cpu, 0x5000, 0);                    // ring 0 stack page, not present
+
+    RaisedException exc = call_gate(0x103);
+
+    // Expected: a supervisor write although the caller is CPL 3
+    TEST_ASSERT(exc.raised);
+    TEST_ASSERT_EQ_U32(exc.vector, EXC_PF);
+    TEST_ASSERT_EQ_U32(exc.error_code, PF_ERR_WR);      // P=0 W=1 U=0
+    TEST_ASSERT_EQ_U32(cpu.cr[CREG_CR2], 0x00005FFC);   // first slot of the frame
+    TEST_ASSERT_EQ_U32(cpu_get_cpl(&cpu), 3);
+    fixture_destroy();
+}
+TEST_CASE(call_gate_parameters_are_read_as_the_caller) {
+    fixture_init(MEM_EXTENDED_BASE);
+    load_gate_gdt(&cpu);
+    set_gate_caller(&cpu, 3);
+    map_low_memory(&cpu);
+    set_page_flags(&cpu, 0x4000, PTE_P | PTE_RW);       // caller stack page, supervisor only
+
+    RaisedException exc = call_gate(0x103);
+
+    // Expected: the old stack is the user's own, a user read
+    TEST_ASSERT(exc.raised);
+    TEST_ASSERT_EQ_U32(exc.vector, EXC_PF);
+    TEST_ASSERT_EQ_U32(exc.error_code, PF_ERR_P | PF_ERR_US);       // P=1 W=0 U=1
+    TEST_ASSERT_EQ_U32(cpu_get_cpl(&cpu), 3);
+    fixture_destroy();
+}
 TEST_CASE(call_gate_inward_sets_accessed_bits) {
     fixture_init(MEM_EXTENDED_BASE);
     load_gate_gdt(&cpu);
@@ -3747,6 +3814,9 @@ TEST_RUN(inner_stack_ext_bit_is_added_to_error_codes);
 TEST_RUN(inner_stack_type_is_checked_before_present);
 TEST_RUN(call_gate_inward_enters_ring0_on_new_stack);
 TEST_RUN(call_gate_inward_frame_layout);
+TEST_RUN(call_gate_inward_pushes_frame_on_supervisor_page);
+TEST_RUN(call_gate_inward_stack_page_not_present_raises_pf_as_supervisor);
+TEST_RUN(call_gate_parameters_are_read_as_the_caller);
 TEST_RUN(call_gate_inward_sets_accessed_bits);
 TEST_RUN(call_gate16_inward_pushes_words);
 TEST_RUN(call_gate_without_parameters_pushes_four_slots);
