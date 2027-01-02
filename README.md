@@ -5,10 +5,10 @@
     <img src="assets/open386-logo-light.svg" alt="Open386" height="72">
   </picture>
 </p>  
-  
-https://github.com/user-attachments/assets/60e7365f-372c-4a02-82b6-1c287745c61f
 
-<sub>Open386 demo of BASIC interpreter running next to the instruction trace, F-Bird and Space Invaders-style game. </sub>
+https://github.com/user-attachments/assets/249d47f7-b481-42aa-bea7-5c28ba04ed05
+
+<sub>Open386 web demo of DOOM, Civilization, and SimCity game running on FreeDOS. </sub>
 
 [![License: GPL v2](https://img.shields.io/badge/license-GPLv2-blue.svg)](LICENSE)
 ![Language: C](https://img.shields.io/badge/language-C-00599C.svg?logo=c)
