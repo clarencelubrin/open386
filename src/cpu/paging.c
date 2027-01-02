@@ -179,7 +179,26 @@ u32 paging_translate(CPU *cpu, u32 linear, enum mem_access access, bool user_mod
     return e->phys_page | PAGE_OFFSET(linear);
 }
 bool paging_translate_nofault(CPU *cpu, u32 linear, enum mem_access access, bool user_mode, u32 *phys_out) {
-    O386_STUB_TODO(M3);
+    if(!paging_enabled(cpu)) {
+        *phys_out = linear;
+        return true;
+    }
+
+    // Get the PDE address from the linear address and PTBR
+    u32 pde_addr = (cpu->cr[CREG_CR3] & CR3_PDBR_MASK) + PDE_INDEX(linear) * 4;
+    u32 pde = mem_read(cpu->mem, pde_addr, SIZE_DWORD);
+
+    if(!(pde & PTE_P)) return false;
+    
+    // Get the PTE address from the pde and linear address
+    u32 pte_addr = (pde & PTE_FRAME_MASK) + PTE_INDEX(linear) * 4;
+    u32 pte = mem_read32(cpu->mem, pte_addr);
+
+    if(!(pte & PTE_P)) return false;
+
+    if(!paging_access_allowed(cpu, pde & pte, access, user_mode)) return false;
+
+    *phys_out = (pte & PTE_FRAME_MASK) | PAGE_OFFSET(linear);
     return false;
 }
 void paging_on_cr0_write(CPU *cpu, u32 old_cr0, u32 new_cr0) {
