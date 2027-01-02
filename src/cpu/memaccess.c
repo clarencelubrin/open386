@@ -163,26 +163,71 @@ void cpu_check_segment_type(CPU *cpu, const SegCache *sc, u8 seg, enum mem_acces
     }
 }
 u32 cpu_linear_read(CPU *cpu, u32 linear, u8 size, bool user_mode, enum mem_access access) {
-    u32 physical_addr;
-    if(paging_enabled(cpu))
-        physical_addr = paging_translate(cpu, linear, access, user_mode);
-    else
-        physical_addr = linear;
-    return mem_read(cpu->mem, physical_addr, size);
+    if(!paging_enabled(cpu))
+        return mem_read(cpu->mem, linear, size);
+
+    u32 first = PAGE_SIZE - PAGE_OFFSET(linear);    // bytes left in this page
+    if(size <= first)
+        return mem_read(cpu->mem, paging_translate(cpu, linear, access, user_mode), size);
+
+    // Handle reads that cross a page
+    // Each page is translated in its own and assembled byte by byte.
+    // Second translate uses the first address of the next page. CR2 names the page that actually faulted
+    u32 phys_lo = paging_translate(cpu, linear, access, user_mode);
+    u32 phys_hi = paging_translate(cpu, linear + first, access, user_mode);
+
+    u32 value = 0;
+    for(u8 i=0; i<size; i++) {
+        u32 p = (i < first) ? phys_lo + i : phys_hi + (i - first);
+        value |= (u32) mem_read8(cpu->mem, p) << (8 * i);
+    }
+
+    return value;
 }
 void cpu_linear_write(CPU *cpu, u32 linear, u8 size, u32 value, bool user_mode) {
-    u32 physical_addr;
-    if(paging_enabled(cpu))
-        physical_addr = paging_translate(cpu, linear, ACCESS_WRITE, user_mode);
-    else
-        physical_addr = linear;
-    mem_write(cpu->mem, physical_addr, size, value);
+    if(!paging_enabled(cpu)) {
+        mem_write(cpu->mem, linear, size, value);
+        return;
+    }
+    u32 first = PAGE_SIZE - PAGE_OFFSET(linear);    // bytes left in this page
+    if(size <= first) {
+        mem_write(cpu->mem, paging_translate(cpu, linear, ACCESS_WRITE, user_mode), size, value);
+        return;
+    }
+    // Handle write that cross a page
+    // If second page faults, memory is unchanged and instruction can restart
+    // but first page access and dirty bits are already set in this case.
+    u32 phys_lo = paging_translate(cpu, linear, ACCESS_WRITE, user_mode);
+    u32 phys_hi = paging_translate(cpu, linear + first, ACCESS_WRITE, user_mode);
+
+    
+    for(u8 i=0; i<size; i++) {
+        u32 p = (i < first) ? phys_lo + i : phys_hi + (i - first);
+        mem_write8(cpu->mem, p, (u8)(value >> (8 * i)));
+    }
 }
 void cpu_linear_read_bytes(CPU *cpu, u32 linear, void *dst, u32 len, bool user_mode) {
     O386_STUB_TODO(M1);
 }
 void cpu_linear_write_bytes(CPU *cpu, u32 linear, const void *src, u32 len, bool user_mode) {
-    O386_STUB_TODO(M1);
+    // Every page must be writable before anything is written
+    // Translate page per chunk
+    if(paging_enabled(cpu)) {
+        for(u32 done=0; done<len; ) {
+            u32 chunk = MIN(len - done, PAGE_SIZE - PAGE_OFFSET(linear + done));
+            paging_translate(cpu, linear + done, ACCESS_WRITE, user_mode);
+            done += chunk;
+        }
+    }
+    // Copy page by page
+    for(u32 done=0; done<len; ) {
+        u32 chunk = MIN(len - done, PAGE_SIZE - PAGE_OFFSET(linear + done));
+        u32 phys  = paging_enabled(cpu) ? 
+                        paging_translate(cpu, linear + done, ACCESS_WRITE, user_mode) : 
+                        linear + done;
+        mem_write_block(cpu->mem, phys, (const u8 *) src + done, chunk);
+        done += chunk;
+    }
 }
 u32 cpu_sys_read(CPU *cpu, u32 linear, u8 size) {
     return cpu_linear_read(cpu, linear, size, false, ACCESS_READ);
