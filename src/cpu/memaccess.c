@@ -21,17 +21,45 @@ void cpu_write(CPU *cpu, u8 seg, u32 offset, u8 size, u32 value) {
     cpu_linear_write(cpu, linear, size, value, cpu_is_user_mode(cpu));
 }
 u64 cpu_read64(CPU *cpu, u8 seg, u32 offset) {
-    O386_STUB_TODO(M3);
-    return 0;
+    u32 linear = cpu_logical_to_linear(cpu, seg, offset, 8, ACCESS_READ);
+    bool user = cpu_is_user_mode(cpu);
+    
+    // Read the raw bytes
+    u8 bytes[8];
+    cpu_linear_read_bytes(cpu, linear, bytes, 8, user);
+
+    // Construct into a u64 value
+    u64 value = 0;
+    for(u8 i=0; i<8; i++) 
+        value |= (u64) bytes[i] << (i * 8);
+
+    return value;
 }
 void cpu_write64(CPU *cpu, u8 seg, u32 offset, u64 value) {
-    O386_STUB_TODO(M3);
+    u32 linear = cpu_logical_to_linear(cpu, seg, offset, 8, ACCESS_WRITE);
+    bool user = cpu_is_user_mode(cpu);
+    
+    // Split into 8 bytes
+    u8 bytes[8];
+    for(u8 i=0; i<8; i++) 
+        bytes[i] = (u8) (value >> (i * 8));
+
+    // Write the split 8 bytes
+    cpu_linear_write_bytes(cpu, linear, bytes, 8, user);
 }
 void cpu_read_bytes(CPU *cpu, u8 seg, u32 offset, void *dst, u32 len) {
-    O386_STUB_TODO(M1);
+    if(len == 0) return;
+    cpu_check_access(cpu, seg, offset, len, ACCESS_READ);
+
+    u32 linear = cpu->seg[seg].base + offset;
+    cpu_linear_read_bytes(cpu, linear, dst, len, cpu_is_user_mode(cpu));
 }
 void cpu_write_bytes(CPU *cpu, u8 seg, u32 offset, const void *src, u32 len) {
-    O386_STUB_TODO(M1);
+    if(len == 0) return;
+    cpu_check_access(cpu, seg, offset, len, ACCESS_WRITE);
+
+    u32 linear = cpu->seg[seg].base + offset;
+    cpu_linear_write_bytes(cpu, linear, src, len, cpu_is_user_mode(cpu));
 }
 void cpu_check_access(CPU *cpu, u8 seg, u32 offset, u32 len, enum mem_access access) {
     SegCache *sc = &cpu->seg[seg];
