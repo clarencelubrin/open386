@@ -55,6 +55,8 @@ static u8  pic_isr, pic_mask;               // what the fake master PIC answers 
 static u8  kbc_status;                      // what the fake keyboard controller answers on port 64h
 static u8  ac[32], ac_index;                // the fake attribute controller behind ports 3C0h and 3C1h
 static bool ac_data;                        // the next write to 3C0h is data, not an index
+static u8  dac[256][3];                     // the fake colour registers behind ports 3C7h, 3C8h and 3C9h
+static u8  dac_index, dac_part;             // the register in turn, and which of its three levels
 
 static u32 fake_io_read(void *ctx, u16 port, u8 size) {
     (void) ctx;
@@ -66,6 +68,11 @@ static u32 fake_io_read(void *ctx, u16 port, u8 size) {
         case 0x64:  return kbc_status;
         case 0x71:  return rtc[rtc_index & 0x7F];
         case 0x3C1: return ac[ac_index];
+        case 0x3C9: {
+            u8 level = dac[dac_index][dac_part];
+            if(++dac_part == 3) { dac_part = 0; dac_index++; }
+            return level;
+        }
         case 0x3D5: return crtc[crtc_index];
         case 0x3DA: ac_data = false; return 0x00;   // reading the status resets the flip flop
         default:    return 0xFF;
@@ -85,6 +92,12 @@ static void fake_io_write(void *ctx, u16 port, u8 size, u32 value) {
             if(ac_data) ac[ac_index] = (u8) value;
             else        ac_index = (u8) value & 0x1F;
             ac_data = !ac_data;
+            break;
+        case 0x3C7:
+        case 0x3C8: dac_index = (u8) value; dac_part = 0;   break;
+        case 0x3C9:
+            dac[dac_index][dac_part] = (u8) value;
+            if(++dac_part == 3) { dac_part = 0; dac_index++; }
             break;
         case 0x3D4: crtc_index = (u8) value;        break;
         case 0x3D5: crtc[crtc_index] = (u8) value;  break;
@@ -254,6 +267,8 @@ static void fresh(void) {
     ac[0x10] = 0x0C;                                // mode 03h, line graphics and blink
     ac_index = 0;
     ac_data  = false;
+    memset(dac, 0, sizeof dac);
+    dac_index = dac_part = 0;
     image_path[0] = '\0';
     stub = 0;
 
@@ -1795,7 +1810,7 @@ TEST_CASE(int10_1003_works_with_the_flip_flop_on_data) {
 }
 TEST_CASE(int10_10_unknown_subfunction_changes_nothing) {
     fresh_ready();
-    u8 subfunctions[4] = {0x00, 0x02, 0x10, 0x12};
+    u8 subfunctions[4] = {0x00, 0x02, 0x13, 0x1B};
 
     u32 count_wrong = 0;
     for(u8 i=0; i<4; i++) {
@@ -1809,6 +1824,170 @@ TEST_CASE(int10_10_unknown_subfunction_changes_nothing) {
     TEST_ASSERT_EQ_U32(count_wrong, 0);
     TEST_ASSERT_EQ_U32(writes_to(0x3C0), 0);
     TEST_ASSERT_EQ_U32(ac[0x10], 0x0C);
+}
+/* level of a colour table at 5000h 0100h, a different value for every byte */
+static u8 colour_level(u32 i) {
+    return (u8) ((i * 7 + 3) & 0x3F);
+}
+/* ES:DX on a table of count colours at 5000h 0100h, BX and CX as the block functions take them */
+static void colour_block(u16 first, u16 count, bool filled) {
+    segment_load_real_mode(&m.cpu, SEG_ES, 0x5000);
+    for(u32 i=0; i<(u32) count * 3 && i<768; i++)
+        mem_write8(&m.mem, 0x50100 + i, filled ? colour_level(i) : 0xEE);
+    set16(REG_EBX, first);
+    set16(REG_ECX, count);
+    set16(REG_EDX, 0x0100);
+}
+TEST_CASE(int10_1010_sets_one_colour) {
+    // Initial values
+    fresh_ready();
+    set16(REG_EBX, 0x0021);
+    set8(REG_DH, 0x3F);
+    set8(REG_CH, 0x15);
+    set8(REG_CL, 0x2A);
+    TEST_ASSERT(video(0x10, 0x10));
+
+    // Expected: red, green, blue in that order, and no other register
+    TEST_ASSERT_EQ_U32(dac[0x21][0], 0x3F);
+    TEST_ASSERT_EQ_U32(dac[0x21][1], 0x15);
+    TEST_ASSERT_EQ_U32(dac[0x21][2], 0x2A);
+    TEST_ASSERT_EQ_U32(dac[0x20][2], 0x00);
+    TEST_ASSERT_EQ_U32(dac[0x22][0], 0x00);
+    TEST_ASSERT_EQ_U32(writes_to(0x3C8), 1);
+    TEST_ASSERT_EQ_U32(writes_to(0x3C9), 3);
+}
+TEST_CASE(int10_1010_keeps_the_registers) {
+    fresh_ready();
+    set16(REG_EBX, 0x0005);
+    set16(REG_ECX, 0x1122);
+    set16(REG_EDX, 0x3344);
+    video(0x10, 0x10);
+    TEST_ASSERT_EQ_U32(get16(REG_EAX), 0x1010);
+    TEST_ASSERT_EQ_U32(get16(REG_EBX), 0x0005);
+    TEST_ASSERT_EQ_U32(get16(REG_ECX), 0x1122);
+    TEST_ASSERT_EQ_U32(get16(REG_EDX), 0x3344);
+}
+TEST_CASE(int10_1012_sets_a_block_of_colours) {
+    // Initial values
+    fresh_ready();
+    colour_block(0x10, 32, true);
+    TEST_ASSERT(video(0x10, 0x12));
+
+    // Expected
+    u32 count_wrong = 0;
+    for(u32 i=0; i<32 * 3; i++)
+        if(dac[0x10 + i / 3][i % 3] != colour_level(i))
+            count_wrong++;
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    TEST_ASSERT_EQ_U32(dac[0x0F][2], 0x00);         // the register before the block
+    TEST_ASSERT_EQ_U32(dac[0x30][0], 0x00);         // and the one after it
+    TEST_ASSERT_EQ_U32(nth_write(0x3C8, 0), 0x10);
+    TEST_ASSERT_EQ_U32(writes_to(0x3C8), 1);        // the register number goes up by itself
+    TEST_ASSERT_EQ_U32(writes_to(0x3C9), 96);
+}
+TEST_CASE(int10_1012_sets_all_256_colours) {
+    fresh_ready();
+    colour_block(0, 256, true);
+    video(0x10, 0x12);
+    u32 count_wrong = 0;
+    for(u32 i=0; i<768; i++)
+        if(dac[i / 3][i % 3] != colour_level(i))
+            count_wrong++;
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+}
+TEST_CASE(int10_1012_with_no_colours_writes_nothing) {
+    fresh_ready();
+    colour_block(0x10, 0, true);
+    video(0x10, 0x12);
+    TEST_ASSERT_EQ_U32(writes_to(0x3C9), 0);
+}
+TEST_CASE(int10_1012_stops_at_the_last_register) {
+    fresh_ready();
+    colour_block(0xFE, 8, true);                    // only two registers are left
+    video(0x10, 0x12);
+    TEST_ASSERT_EQ_U32(writes_to(0x3C9), 6);
+    TEST_ASSERT_EQ_U32(dac[0xFF][2], colour_level(5));
+    TEST_ASSERT_EQ_U32(dac[0x00][0], 0x00);         // did not wrap to the first register
+}
+TEST_CASE(int10_1012_keeps_the_registers) {
+    fresh_ready();
+    colour_block(0x10, 4, true);
+    video(0x10, 0x12);
+    TEST_ASSERT_EQ_U32(get16(REG_EAX), 0x1012);
+    TEST_ASSERT_EQ_U32(get16(REG_EBX), 0x0010);
+    TEST_ASSERT_EQ_U32(get16(REG_ECX), 4);
+    TEST_ASSERT_EQ_U32(get16(REG_EDX), 0x0100);
+}
+TEST_CASE(int10_1015_reads_one_colour) {
+    // Initial values
+    fresh_ready();
+    dac[0x42][0] = 0x11;
+    dac[0x42][1] = 0x22;
+    dac[0x42][2] = 0x33;
+    set16(REG_EBX, 0x0042);
+    set16(REG_ECX, 0xFFFF);
+    set16(REG_EDX, 0xFFAA);
+    TEST_ASSERT(video(0x10, 0x15));
+
+    // Expected: DL is not part of the answer
+    TEST_ASSERT_EQ_U32(get8(REG_DH), 0x11);
+    TEST_ASSERT_EQ_U32(get8(REG_CH), 0x22);
+    TEST_ASSERT_EQ_U32(get8(REG_CL), 0x33);
+    TEST_ASSERT_EQ_U32(get8(REG_DL), 0xAA);
+    TEST_ASSERT_EQ_U32(nth_write(0x3C7, 0), 0x42);
+    TEST_ASSERT_EQ_U32(writes_to(0x3C9), 0);
+}
+TEST_CASE(int10_1015_reads_back_what_1010_set) {
+    fresh_ready();
+    set16(REG_EBX, 0x0007);
+    set8(REG_DH, 0x01);
+    set8(REG_CH, 0x02);
+    set8(REG_CL, 0x03);
+    video(0x10, 0x10);
+    set16(REG_ECX, 0x0000);
+    set16(REG_EDX, 0x0000);
+    video(0x10, 0x15);
+    TEST_ASSERT_EQ_U32(get8(REG_DH), 0x01);
+    TEST_ASSERT_EQ_U32(get16(REG_ECX), 0x0203);
+}
+TEST_CASE(int10_1017_reads_a_block_of_colours) {
+    // Initial values
+    fresh_ready();
+    for(u32 i=0; i<768; i++)
+        dac[i / 3][i % 3] = colour_level(i);
+    colour_block(0x20, 16, false);
+    TEST_ASSERT(video(0x10, 0x17));
+
+    // Expected
+    u32 count_wrong = 0;
+    for(u32 i=0; i<16 * 3; i++)
+        if(mem_read8(&m.mem, 0x50100 + i) != colour_level(0x20 * 3 + i))
+            count_wrong++;
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
+    TEST_ASSERT_EQ_U32(mem_read8(&m.mem, 0x50100 + 48), 0x00);  // nothing past the block
+    TEST_ASSERT_EQ_U32(nth_write(0x3C7, 0), 0x20);
+    TEST_ASSERT_EQ_U32(writes_to(0x3C9), 0);
+}
+TEST_CASE(int10_1017_stops_at_the_last_register) {
+    fresh_ready();
+    dac[0xFF][2] = 0x2B;
+    dac[0x00][0] = 0x19;
+    colour_block(0xFF, 4, false);                   // only one register is left
+    video(0x10, 0x17);
+    TEST_ASSERT_EQ_U32(mem_read8(&m.mem, 0x50102), 0x2B);
+    TEST_ASSERT_EQ_U32(mem_read8(&m.mem, 0x50103), 0xEE);   // untouched
+}
+TEST_CASE(int10_1017_reads_back_what_1012_set) {
+    fresh_ready();
+    colour_block(0x40, 8, true);
+    video(0x10, 0x12);
+    segment_load_real_mode(&m.cpu, SEG_ES, 0x6000);
+    video(0x10, 0x17);
+    u32 count_wrong = 0;
+    for(u32 i=0; i<8 * 3; i++)
+        if(mem_read8(&m.mem, 0x60100 + i) != colour_level(i))
+            count_wrong++;
+    TEST_ASSERT_EQ_U32(count_wrong, 0);
 }
 
 /* ---------------------------------------------------------------- keyboard */
@@ -5229,6 +5408,18 @@ TEST_RUN(int10_1a_unknown_subfunction_changes_nothing);
 TEST_RUN(int10_1003_bl_0_gives_sixteen_backgrounds);
 TEST_RUN(int10_1003_bl_1_turns_blink_back_on);
 TEST_RUN(int10_1003_works_with_the_flip_flop_on_data);
+TEST_RUN(int10_1010_sets_one_colour);
+TEST_RUN(int10_1010_keeps_the_registers);
+TEST_RUN(int10_1012_sets_a_block_of_colours);
+TEST_RUN(int10_1012_sets_all_256_colours);
+TEST_RUN(int10_1012_with_no_colours_writes_nothing);
+TEST_RUN(int10_1012_stops_at_the_last_register);
+TEST_RUN(int10_1012_keeps_the_registers);
+TEST_RUN(int10_1015_reads_one_colour);
+TEST_RUN(int10_1015_reads_back_what_1010_set);
+TEST_RUN(int10_1017_reads_a_block_of_colours);
+TEST_RUN(int10_1017_stops_at_the_last_register);
+TEST_RUN(int10_1017_reads_back_what_1012_set);
 TEST_RUN(int10_10_unknown_subfunction_changes_nothing);
 TEST_RUN(kbd_buffer_holds_15_keys_in_order);
 TEST_RUN(kbd_buffer_peek_leaves_the_key);
