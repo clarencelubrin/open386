@@ -94,6 +94,19 @@ static void map_page(CPU *cpu, u32 linear, u32 frame, u32 pde_flags, u32 pte_fla
     mem_write32(cpu->mem, pte_addr(linear), frame | pte_flags);
 }
 
+/* wrapper function for cpu_write_cr0 used for exception_wrapper func arg */
+static void write_cr0_wrapper(CPU *cpu, void *_args) {
+    u32 *value = (u32 *) _args;
+    cpu_write_cr0(cpu, *value);
+}
+/* number of times the fetch hook was called */
+static int hook_calls;
+/* fetch hook that claims every address it is asked about */
+static bool counting_fetch_hook(void *ctx, u32 phys_eip) {
+    hook_calls++;
+    return true;
+}
+
 TEST_CASE(two_level_walk_produces_frame_plus_offset) {
     fixture_init(MEM_EXTENDED_BASE);
     enable_paging(&cpu, 0);
@@ -799,6 +812,201 @@ TEST_CASE(read_bytes_across_pages_collects_from_each_frame) {
     TEST_ASSERT_EQ_U32(count_wrong, 0);
     fixture_destroy();
 }
+TEST_CASE(cr0_keeps_only_the_386_bits) {
+    fixture_init(MEM_EXTENDED_BASE);
+
+    cpu_write_cr0(&cpu, 0xFFFFFFFF);
+
+    // Expected: PE, MP, EM, TS and PG, the model has no coprocessor so ET stays clear
+    TEST_ASSERT_EQ_U32(cpu.cr[CREG_CR0], CR0_PE | CR0_MP | CR0_EM | CR0_TS | CR0_PG);
+    fixture_destroy();
+}
+TEST_CASE(cr0_pg_without_pe_raises_gp_0_and_keeps_cr0) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values
+    u32 before = cpu.cr[CREG_CR0];
+    u32 value = CR0_PG;
+
+    // Expected
+    RaisedException exc = exception_wrapper(write_cr0_wrapper, (void *) &value);
+
+    // Assert
+    TEST_ASSERT(exc.raised);
+    TEST_ASSERT_EQ_U32(exc.vector, EXC_GP);
+    TEST_ASSERT_EQ_U32(exc.error_code, 0);
+    TEST_ASSERT_EQ_U32(cpu.cr[CREG_CR0], before);
+    fixture_destroy();
+}
+TEST_CASE(cr0_write_that_keeps_pg_keeps_the_tlb) {
+    fixture_init(MEM_EXTENDED_BASE);
+    enable_paging(&cpu, 0);
+    // Initial values
+    map_page(&cpu, LIN, FRAME, SUP_RW, SUP_RW);
+    translate(LIN, ACCESS_READ, false);
+    mem_write32(cpu.mem, pte_addr(LIN), FRAME2 | SUP_RW);
+    u64 flushes = cpu.tlb.flushes;
+
+    // Expected: TS changes, PG does not
+    cpu_write_cr0(&cpu, cpu.cr[CREG_CR0] | CR0_TS);
+    translate(LIN, ACCESS_READ, false);
+
+    // Assert
+    TEST_ASSERT(cpu.tlb.flushes == flushes);
+    TEST_ASSERT_EQ_U32(last_phys, FRAME + 0xF10);       // still the cached frame
+    fixture_destroy();
+}
+TEST_CASE(reset_drops_cached_translations) {
+    fixture_init(MEM_EXTENDED_BASE);
+    enable_paging(&cpu, 0);
+    // Initial values
+    map_page(&cpu, LIN, FRAME, SUP_RW, SUP_RW);
+    translate(LIN, ACCESS_READ, false);
+    mem_write32(cpu.mem, pte_addr(LIN), FRAME2 | SUP_RW);
+
+    // Expected: paging is off after the reset, and on again without a control register write
+    cpu_reset(&cpu);
+    bool paging_after_reset = paging_enabled(&cpu);
+    enable_paging(&cpu, 0);
+    translate(LIN, ACCESS_READ, false);
+
+    // Assert
+    TEST_ASSERT(!paging_after_reset);
+    TEST_ASSERT_EQ_U32(cpu.cr[CREG_CR3], PD_BASE);
+    TEST_ASSERT_EQ_U32(last_phys, FRAME2 + 0xF10);      // walked again
+    fixture_destroy();
+}
+TEST_CASE(mov_to_cr3_loads_the_base_and_flushes) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values
+    cpu.gpr[REG_EAX] = 0x00012FFF;
+    u64 flushes = cpu.tlb.flushes;
+    load_code(&cpu, 0x100, (u8[]){0x0F, 0x22, 0xD8}, 3);    // MOV CR3, EAX
+
+    cpu_step(&cpu);
+
+    // Assert
+    TEST_ASSERT_EQ_U32(cpu.eip, 0x103);
+    TEST_ASSERT_EQ_U32(cpu.cr[CREG_CR3], 0x00012000);       // low 12 bits dropped
+    TEST_ASSERT(cpu.tlb.flushes == flushes + 1);
+    fixture_destroy();
+}
+TEST_CASE(mov_from_cr_reads_cr0_cr2_and_cr3) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values
+    cpu.cr[CREG_CR0] |= CR0_MP | CR0_TS;
+    cpu.cr[CREG_CR2] = 0x1234ABCD;
+    cpu.cr[CREG_CR3] = 0x00045000;
+    u32 cr0 = cpu.cr[CREG_CR0];
+    load_code(&cpu, 0x100, (u8[]){0x0F, 0x20, 0xC0,         // MOV EAX, CR0
+                                  0x0F, 0x20, 0xD3,         // MOV EBX, CR2
+                                  0x0F, 0x20, 0xD9}, 9);    // MOV ECX, CR3
+
+    cpu_step(&cpu);
+    cpu_step(&cpu);
+    cpu_step(&cpu);
+
+    // Assert
+    TEST_ASSERT_EQ_U32(cpu.eip, 0x109);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_EAX], cr0);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_EBX], 0x1234ABCD);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_ECX], 0x00045000);
+    fixture_destroy();
+}
+TEST_CASE(mov_to_cr2_writes_all_32_bits) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values
+    cpu.gpr[REG_EDX] = 0xDEADBEEF;
+    load_code(&cpu, 0x100, (u8[]){0x0F, 0x22, 0xD2}, 3);    // MOV CR2, EDX
+
+    cpu_step(&cpu);
+
+    // Assert
+    TEST_ASSERT_EQ_U32(cpu.eip, 0x103);
+    TEST_ASSERT_EQ_U32(cpu.cr[CREG_CR2], 0xDEADBEEF);
+    fixture_destroy();
+}
+TEST_CASE(mov_cr_ignores_the_mod_bits) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values, mod=00 would be a memory operand anywhere else
+    cpu.gpr[REG_EAX] = 0x00067000;
+    load_code(&cpu, 0x100, (u8[]){0x0F, 0x22, 0x18}, 3);    // MOV CR3, EAX with mod=00
+
+    cpu_step(&cpu);
+
+    // Assert
+    TEST_ASSERT_EQ_U32(cpu.eip, 0x103);
+    TEST_ASSERT_EQ_U32(cpu.cr[CREG_CR3], 0x00067000);
+    fixture_destroy();
+}
+TEST_CASE(mov_cr1_raises_ud) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values
+    cpu.gpr[REG_ESP] = 0x1000;
+    cpu.idtr.base = 0x0;
+    cpu.idtr.limit = 0x3FF;
+    write_ivt_entry(&cpu, 0x0, 0x0500, 0x6);
+    load_code(&cpu, 0x100, (u8[]){0x0F, 0x20, 0xC8}, 3);    // MOV EAX, CR1
+
+    cpu_step(&cpu);
+
+    // Expected: the invalid opcode handler, return address is the instruction itself
+    TEST_ASSERT_EQ_U32(cpu.eip, 0x500);
+    TEST_ASSERT_EQ_U32(mem_read16(cpu.mem, 0x0FFA), 0x0100);
+    fixture_destroy();
+}
+TEST_CASE(mov_cr0_sets_pg_and_the_next_fetch_is_translated) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values, linear page 0 maps to another frame once paging is on
+    cpu.cr[CREG_CR3] = PD_BASE;
+    map_page(&cpu, 0x00000000, FRAME, SUP_RW, SUP_RW);
+    mem_write8(cpu.mem, FRAME + 0x103, 0x40);               // INC AX, seen through the tables
+    cpu.gpr[REG_EAX] = CR0_PE | CR0_PG;
+    load_code(&cpu, 0x100, (u8[]){0x0F, 0x22, 0xC0,         // MOV CR0, EAX
+                                  0x90}, 4);                // NOP, seen without the tables
+
+    cpu_step(&cpu);
+    bool paging_after_mov = paging_enabled(&cpu);
+    cpu_step(&cpu);
+
+    // Assert
+    TEST_ASSERT(paging_after_mov);
+    TEST_ASSERT_EQ_U32(cpu.eip, 0x104);
+    TEST_ASSERT_EQ_U32(cpu.gpr[REG_EAX] & 0xFFFF, 0x0002);  // AX was 0x0001, the INC ran
+    fixture_destroy();
+}
+TEST_CASE(fetch_hook_is_asked_in_the_rom_range_with_paging_off) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values
+    hook_calls = 0;
+    cpu.hooks.code_fetch_hook = counting_fetch_hook;
+    segment_load_real_mode(&cpu, SEG_CS, 0xF000);
+    cpu.eip = 0x0100;
+
+    cpu_step(&cpu);
+
+    // Expected: the hook stands in for the instruction
+    TEST_ASSERT_EQ_U32(hook_calls, 1);
+    TEST_ASSERT_EQ_U32(cpu.eip, 0x0100);
+    fixture_destroy();
+}
+TEST_CASE(fetch_hook_is_not_asked_with_paging_on) {
+    fixture_init(MEM_EXTENDED_BASE);
+    // Initial values, the same linear address now maps to ordinary memory
+    hook_calls = 0;
+    cpu.hooks.code_fetch_hook = counting_fetch_hook;
+    segment_load_real_mode(&cpu, SEG_CS, 0xF000);
+    cpu.eip = 0x0100;
+    enable_paging(&cpu, 0);
+    map_page(&cpu, 0x000F0000, FRAME, SUP_RW, SUP_RW);
+    mem_write8(cpu.mem, FRAME + 0x100, 0x90);               // NOP
+
+    cpu_step(&cpu);
+
+    // Expected: the instruction in the mapped frame runs
+    TEST_ASSERT_EQ_U32(hook_calls, 0);
+    TEST_ASSERT_EQ_U32(cpu.eip, 0x0101);
+    fixture_destroy();
+}
 TEST_CASE(reserved_bits_ignored_on_i386_fault_when_gated) {
     TEST_SKIP(M7);
 }
@@ -852,6 +1060,18 @@ TEST_RUN(linear_access_with_paging_off_uses_the_address_as_is);
 TEST_RUN(write_bytes_across_pages_lands_in_each_frame);
 TEST_RUN(write_bytes_changes_nothing_when_a_later_page_faults);
 TEST_RUN(read_bytes_across_pages_collects_from_each_frame);
+TEST_RUN(cr0_keeps_only_the_386_bits);
+TEST_RUN(cr0_pg_without_pe_raises_gp_0_and_keeps_cr0);
+TEST_RUN(cr0_write_that_keeps_pg_keeps_the_tlb);
+TEST_RUN(reset_drops_cached_translations);
+TEST_RUN(mov_to_cr3_loads_the_base_and_flushes);
+TEST_RUN(mov_from_cr_reads_cr0_cr2_and_cr3);
+TEST_RUN(mov_to_cr2_writes_all_32_bits);
+TEST_RUN(mov_cr_ignores_the_mod_bits);
+TEST_RUN(mov_cr1_raises_ud);
+TEST_RUN(mov_cr0_sets_pg_and_the_next_fetch_is_translated);
+TEST_RUN(fetch_hook_is_asked_in_the_rom_range_with_paging_off);
+TEST_RUN(fetch_hook_is_not_asked_with_paging_on);
 TEST_RUN(reserved_bits_ignored_on_i386_fault_when_gated);
 TEST_RUN(invlpg_flushes_single_entry_when_gated);
 TEST_MAIN_END()
