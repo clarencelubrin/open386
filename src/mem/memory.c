@@ -242,7 +242,10 @@ void mem_write(PhysicalMemory *mem, u32 paddr, u8 size, u32 value) {
     if(p) {
         p[0] = (u8) value;
         if(size >= 2) p[1] = (u8) (value >> 8);
-        if(size == 4) { p[2] = (u8) (value >> 16); p[3] = (u8) (value >> 24); }
+        if(size == 4) { 
+            p[2] = (u8) (value >> 16); 
+            p[3] = (u8) (value >> 24); 
+        }
         return;
     }
     write_access(mem, paddr, size, value);
