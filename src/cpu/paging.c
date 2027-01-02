@@ -202,10 +202,12 @@ bool paging_translate_nofault(CPU *cpu, u32 linear, enum mem_access access, bool
     return true;
 }
 void paging_on_cr0_write(CPU *cpu, u32 old_cr0, u32 new_cr0) {
-    O386_STUB_TODO(M3);
+    u32 changed = old_cr0 ^ new_cr0;
+    if(changed & CR0_PG)
+        tlb_flush_all(cpu);    
 }
 void paging_on_cr3_write(CPU *cpu, u32 new_cr3) {
-    O386_STUB_TODO(M3);
+    tlb_flush_all(cpu);
 }
 bool paging_access_allowed(const CPU *cpu, u32 combined_bits, enum mem_access access, bool user_mode) {
     bool present  = (combined_bits & PTE_P)  != 0;

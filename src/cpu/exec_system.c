@@ -103,7 +103,7 @@ void op_mov_cr(CPU *cpu, X86Insn *insn) {
         u32 v = cpu_get_reg(cpu, reg, SIZE_DWORD);
         if(n == 0) cpu_write_cr0(cpu, v);
         if(n == 3) cpu_write_cr3(cpu, v);
-        if(n == 2) cpu->cr[2] = v;
+        if(n == 2) cpu->cr[CREG_CR2] = v;
     }
 }
 void op_mov_dr(CPU *cpu, X86Insn *insn) {

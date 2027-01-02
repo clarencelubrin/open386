@@ -59,6 +59,9 @@ void cpu_reset(CPU *cpu) {
     cpu->cr[CREG_CR3] = 0;
     cpu->cr[CREG_CR4] = 0;
 
+    // Initialize the TLB
+    tlb_init(&cpu->tlb);
+    
     // Reset dr
     cpu->dr[DREG_DR6] = cpu->model->dr6_reset;
     cpu->dr[DREG_DR7] = cpu->model->dr7_reset;
@@ -118,7 +121,8 @@ u32 cpu_step_armed(CPU *cpu) {
     if(cpu->shutdown) return 0;
     u32 lin = cpu->seg[SEG_CS].base + cpu->eip;
     // Check if the linear EIP is inside F0000-FFFFF -> it is inside the BIOS
-    if(cpu->hooks.code_fetch_hook && (lin >= 0xF0000 && lin <= 0xFFFFF))
+    bool in_rom = lin >= 0xF0000 && lin <= 0xFFFFF;
+    if(cpu->hooks.code_fetch_hook && in_rom && !paging_enabled(cpu))
         if(cpu->hooks.code_fetch_hook(cpu->hooks.ctx, lin)) {
             // The trap stands in for one instruction, so interrupts are sampled after it too
             // Without this a BIOS service that waits on its stub (INT 16h) never sees IRQ1
@@ -146,7 +150,8 @@ u32 cpu_step_armed(CPU *cpu) {
 /* The rest of a step whose instruction raised an exception: called where setjmp returned nonzero */
 u32 cpu_step_caught(CPU *cpu) {
     cpu->exc_jmp_valid = false;
-    switch(exception_class_of(cpu->exc.vector)) {   // Check exception_class_off(exc.vector)
+    // Check exception_class_off(exc.vector)
+    switch(exception_class_of(cpu->exc.vector)) {   
         // If fault, set EIP back to cur.start_eip, restore whatever else step 1 snapshots
         case EXC_CLASS_FAULT:
             cpu->eip = cpu->cur.start_eip;
@@ -240,16 +245,19 @@ u8 cpu_stack_addrsize(const CPU *cpu) {
 }
 void cpu_write_cr0(CPU *cpu, u32 value) {
     u32 old = cpu->cr[0];
-    if((value & CR0_PG) && !(value & CR0_PE)) cpu_raise_exception(cpu, EXC_GP, 0);
-    u32 new = value & CR0_I386_WRITABLE;
+    if((value & CR0_PG) && !(value & CR0_PE)) 
+        cpu_raise_exception(cpu, EXC_GP, 0);
+    
+    u32 new = value & cpu->model->cr0_writable_mask;
     new |= old & CR0_ET;
-    cpu->cr[0] = new;
+    cpu->cr[CREG_CR0] = new;
+
     if((old ^ new) & CR0_PE) cpu_set_cpl(cpu, 0);
-    if((old ^ new) & CR0_PG) tlb_flush_all(cpu);
+    paging_on_cr0_write(cpu, old, new);
 }
 void cpu_write_cr3(CPU *cpu, u32 value) {
     cpu->cr[CREG_CR3] = value & CR3_PDBR_MASK;
-    tlb_flush_all(cpu);
+    paging_on_cr3_write(cpu, cpu->cr[CREG_CR3]);
 }
 void cpu_write_cr4(CPU *cpu, u32 value) {
     O386_STUB_TODO(M7);
